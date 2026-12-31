@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.1
+
+- **No more freeze when a project with large CAD parts opens.** The window stopped answering until every CAD part was drawn, for example 8 seconds for 22 detailed parts. Now the parts appear one after the other, all are there sooner, and you can work in the meantime.
+
 ## v0.1.0
 
 **LabSetup is now called OptoTable.** It is the same program for the same projects, now written in the Blood language. It has all functions of v0.0.27 and opens the same project files, in both directions. This is an early version: keep copies of important projects.

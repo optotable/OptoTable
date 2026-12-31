@@ -704,6 +704,39 @@ test "the scene list has the rows of LabSetup" {
     }
 }
 
+test "a mesh that arrives changes only its own parts, also while something is carried" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let d = lab_core.demo_document()
+        let p = lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive }
+        for i in 0..2u64 {
+            let got = lab_import.stored(lab_step.convert(std.sys.Fs.read(["testdata/step/box.step", "testdata/step/tube.step"][i])?, lab_step.Wish { y_up: false })?)
+            let def = lab_core.PartDef { id: "imported:$i", name: "$i", category: "imported", geometry: .Mesh { asset: got.asset.clone() } }
+            d.nodes[i].part = def.id.clone()
+            p.extras.push(lab_file.EmbeddedFile { name: "parts/$i.toml", data: std.bytes.of_str(lab_catalog.part_text(def)) })
+            p.extras.push(lab_file.EmbeddedFile { name: "parts/meshes/${got.asset[7..]}.glb", data: got.glb.clone() })
+        }
+        let id = d.nodes[4].id
+        p.doc = move d
+        for carried in [false, true] {
+            let s = State.new(lab_core.demo_document(), lab_catalog.load_builtin().catalog.parts.clone())
+            s.put(p.clone())
+            let came = [fetch(e) for e in std.mem.replace(mut s.errands, [])]
+            assert came.len() == 2
+            s.waiting = 2
+            let birth = s.scene.view.birth
+            if carried { s.picked = lab_core.Selection.of_nodes([id]); s.drag_round(1); s.drag_round(5); assert s.carried.is_some() }
+            while came.len() > 0 {
+                s.receive(came.remove(0)?)
+                if carried { s.drag_round(6 + came.len()) } else { assert why_differ(s) == "" }
+            }
+            if carried { s.put_down() }
+            assert why_differ(s) == "" && s.scene.view.casts.len() == 2 && s.scene.missing == 0
+            // The scene was never made new.
+            assert s.scene.view.birth == birth
+        }
+    }
+}
+
 test "a project with CAD parts brings its parts and meshes, and tells when one is missing" {
     provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
         let m = lab_step.convert(std.sys.Fs.read("testdata/step/box.step")?, lab_step.Wish { y_up: false })?

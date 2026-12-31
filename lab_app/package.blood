@@ -1,6 +1,6 @@
 Package {
     name: "lab_app"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "lab_app.main"
     // `lab_cuda` calls the driver of an NVIDIA card by addresses (`std.Unsafe`). No C code here. On Windows a program with a
     // window gets no console window beside it.

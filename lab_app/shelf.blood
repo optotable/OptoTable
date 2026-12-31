@@ -138,12 +138,14 @@ pub fn State.receive(mut s: State, move f: Fetched) {
         s.trouble("$name cannot be shown: ${f.trouble}")
         return
     }
-    if std.mem.replace(mut f.model, .None) is .Some(m) { s.parts.learn(f.asset, m.points()); s.parts_rev += 1; s.shelf.models.push((f.asset.clone(), move m)) }
+    if std.mem.replace(mut f.model, .None) is .Some(m) { s.parts.learn(f.asset, m.points()); s.parts_rev += 1; s.shelf.models.push((f.asset.clone(), move m)); s.scene.mesh_came(s.project.doc, s.parts, f.asset) }
     if s.placing != "" { s.ghost_look = .Some(s.ghost_shape(s.placing)); s.ghosts += 1 }
     if s.wizard_waits != "" { let id = s.wizard_waits.clone(); s.define_connectors(id) }
     // The shapes are all there: now the parts can be compared, and stop beams.
     // Beams that were up to date are followed again, for the new shape may stand in one.
+    // Only the parts with this mesh are made new: a project can have millions of triangles.
     if s.carried.is_none() {
+        s.edited = true
         if s.waiting > 0 { s.build(); s.page_due = s.page_waits(); if !s.page_due { s.sheet = s.page_sheet() }; s.repage(); return }
         let again = s.store.fresh.clone()
         s.renew()

@@ -194,7 +194,7 @@ priv fn Step.of(m: Step, p: math.Vec3) -> math.Vec3 { m.now.add(m.turn.of(p.sub(
 
 /// Shows the parts where `d` has them.
 pub fn Carry.put(c: Carry, mut s: Scene3, d: lab_core.Document) {
-    s.touched = [p.0 for p in c.parts]
+    for p in c.parts { if !s.touched.contains(p.0) { s.touched.push(p.0) } }
     let moves: Vec<Step> = []
     for p in c.parts {
         let to = d.world_pose(p.0) ?? (p.1, p.2)

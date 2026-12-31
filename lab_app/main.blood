@@ -646,7 +646,9 @@ pub fn main() -> u8 {
             if frame.watched() >= 0 { sh.fd(frame.watched(), .Woken) }
         }, { _, s, mut v => let q = std.perf.now_ns(); draw(s, mut v); viewed += std.perf.now_ns() - q }, { mut s, move m, mut c => on(mut s, move m, mut c) }) {
             s.frames += 1
-            while (done.try_recv()).ok() is .Some(f) {
+            // Meshes come one after the other; between them the window answers.
+            let taken = std.perf.now_ns()
+            while std.perf.now_ns() < taken + 20000000 && (done.try_recv()).ok() is .Some(f) {
                 if f is .File(n) { let c = ui.Cmds.new<Msg>(); s.take_file_news(n.clone()); follow_up(mut s, mut c); s.offer_recovery(); s.keep_settings() } else { s.take_news(move f) }
                 s.plot(); r.invalidate_all(); r.wake_now()
             }
