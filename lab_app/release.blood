@@ -5,16 +5,16 @@ namespace lab_app
 /// Where releases come from. The tests give an address on this PC.
 @derive(Eq)
 pub struct Source {
-    list: str = "https://api.github.com/repos/narongrit1053/OptoTable/releases?per_page=20"
+    list: str = "https://api.github.com/repos/optotable/OptoTable/releases?per_page=20"
     /// How the address of an installer begins. Any other one is refused.
-    files: str = "https://github.com/narongrit1053/OptoTable/releases/download/"
+    files: str = "https://github.com/optotable/OptoTable/releases/download/"
     scheme: str = "https"
 }
 
-pub const HOME: str = "github.com/narongrit1053/OptoTable"
-pub const RELEASE_PAGE: str = "https://github.com/narongrit1053/OptoTable/releases"
+pub const HOME: str = "github.com/optotable/OptoTable"
+pub const RELEASE_PAGE: str = "https://github.com/optotable/OptoTable/releases"
 /// A new report. The page is only opened: what is sent is for the person to write.
-pub fn bug_page() -> str { "https://github.com/narongrit1053/OptoTable/issues/new?body=OptoTable%20${lab_system.VERSION}%0A%0AWhat%20happened%3A%0A" }
+pub fn bug_page() -> str { "https://github.com/optotable/OptoTable/issues/new?body=OptoTable%20${lab_system.VERSION}%0A%0AWhat%20happened%3A%0A" }
 /// Seconds between two checks that nobody asked for.
 const DAY_S: u64 = 86400
 /// An installer is never larger than this.

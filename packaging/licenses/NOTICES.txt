@@ -5,7 +5,7 @@ Each licence text named here lies in this folder.
 
 OptoTable itself
   Copyright (C) 2026 narongrit1053. GNU Affero General Public License, version 3. OptoTable-LICENSE.txt.
-  It comes without any warranty. Source: https://github.com/narongrit1053/OptoTable
+  It comes without any warranty. Source: https://github.com/optotable/OptoTable
 
 Blood: its library, its window toolkit, and lab_dialogs, a changed copy of a part of it
   MIT. Blood-LICENSE.txt. https://github.com/anomalyco/blood

@@ -151,7 +151,7 @@ test "an installer counts only with its size, its digest and an address of this 
     assert asked_for(ok, "7", "\"sha256:$hex\"") is .Some(a) && a is .Some(r) && r.file == ok && r.size == 7 && r.sha256 == hex
     let bad: Vec<(str, str, str)> = [
         (ok.clone(), "0", "\"sha256:$hex\""), (ok.clone(), "null", "\"sha256:$hex\""), (ok.clone(), "7", "null"), (ok.clone(), "7", "\"sha256:12\""), (ok.clone(), "7", "\"md5:$hex\""), (ok.clone(), "7", "\"sha256:${std.text.repeat("x", 64)}\"")
-        (ok.replace("https:", "http:"), "7", "\"sha256:$hex\""), (ok.replace("narongrit1053", "somebody"), "7", "\"sha256:$hex\""), (ok.replace("github.com", "github.com.example.org"), "7", "\"sha256:$hex\"")
+        (ok.replace("https:", "http:"), "7", "\"sha256:$hex\""), (ok.replace("com/optotable/", "com/somebody/"), "7", "\"sha256:$hex\""), (ok.replace("github.com", "github.com.example.org"), "7", "\"sha256:$hex\"")
         ("${Source {}.files}../../../../other/x/releases/download/v1/a.msi", "7", "\"sha256:$hex\""), ("${Source {}.files}v0.2.0/a.exe", "7", "\"sha256:$hex\""), ("${ok}?x=.msi", "7", "\"sha256:$hex\"")
     ]
     for b in bad { assert asked_for(b.0, b.1, b.2) is .Some(a) && a is .Some(r) && r.version == "0.2.0" && r.file == "" }

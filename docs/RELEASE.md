@@ -50,17 +50,21 @@ On a PC or virtual machine with Windows 10 or 11 that is not needed for work:
 
 ## 3. The repository
 
-OptoTable gets a new repository, `narongrit1053/OptoTable`, as one first commit: the owner wants no older history in it (2026-12-31). `QOR-Quantum-Optics-Room` keeps its code, tags and releases:
-LabSetup 0.0.x looks for updates only there.
+OptoTable has a new repository, `optotable/OptoTable`, private at first. It begins with one commit: the owner wants no older history in it (2026-12-31). `QOR-Quantum-Optics-Room` keeps its code, tags and releases:
+LabSetup 0.0.x looks for updates only there. It is private since 2026-12-31, so nobody is offered anything until it is public again.
 
 ```powershell
 # in the folder of this project
 gh auth login -s workflow
-gh repo create OptoTable --public --source=. --remote=origin --push --description "Plan optical tables and photonics setups in 3D and 2D"
+gh repo create optotable/OptoTable --private --description "Plan optical tables and photonics setups in 3D and 2D"
+git remote set-url origin https://github.com/optotable/OptoTable.git
+git push -u origin main
+# later, to show it to everybody:
+gh repo edit optotable/OptoTable --visibility public --accept-visibility-change-consequences
 ```
 
-- `--private` instead of `--public` keeps it hidden. Then *Check for Updates* says that it could not check, because the program asks without an account.
-- Everything that is committed becomes public with `--public`. On 2026-12-31 a search of all files found no private address, key or path.
+- While it is private, *Check for Updates* says that it could not check, because the program asks without an account.
+- Everything that is committed becomes public with the last command. On 2026-12-31 a search of all files found no private address, key or path.
 - `.github/workflows/macos.yml` starts by hand only. A push does not start it.
 - `docs/logo/social-preview.png` is for *Settings > Social preview* of the new repository.
 - The website is on the branch `gh-pages` of the old repository. Its texts and pictures still show the Rust version.

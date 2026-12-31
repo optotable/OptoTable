@@ -7,5 +7,6 @@ The Rust LabSetup v0.0.27 (repository `QOR-Quantum-Optics-Room`) is the old vers
   Before a package also `python scripts/try_outside.py`, and the tests on Linux as an ordinary user.
 - **Package:** `scripts/package_windows.ps1`, then `scripts/check_windows_package.ps1`; `sh scripts/package_linux.sh` on Ubuntu 22.04; `sh scripts/package_macos.sh` on a Mac.
   Never install the `.msi` on a PC in use: it replaces the LabSetup there. docs/RELEASE.md is a draft; publishing needs the owner's word each time.
+- **Repository:** `optotable/OptoTable` on GitHub. All new work goes there. It gets no older history, and no co-author lines in commits.
 - **Version:** `lab_system/version.blood`, the manifests of `lab_app` and `lab_cli`, and a heading in `library/CHANGELOG.md`. A test compares them.
 - **Tests and trials** set `LABSETUP_BLOOD_DATA`, `LABSETUP_BLOOD_CACHE` and `LABSETUP_BLOOD_THEIRS` to temporary folders, so that no settings of the user change.
