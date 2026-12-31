@@ -1,0 +1,66 @@
+namespace lab_draw
+
+priv fn named(all: Vec<Symbol>, part: str, kind: str, shape: str, lens: str) -> str { if symbol_for(all, part, kind, shape, lens) is .Some(i) { all[i].id.clone() } else { "" } }
+
+priv fn p(x: f64, y: f64) -> math.DVec2 { math.DVec2.new(x, y) }
+
+test "each kind of optic has its own symbol" {
+    let all = symbols()
+    assert all.len() >= 70
+    assert named(all, "x", "mirror", "mirror", "convex") == "mirror" && named(all, "x", "mirror", "mirror", "concave") == "mirror-concave"
+    assert named(all, "x", "lens", "lens", "convex") == "lens-convex" && named(all, "x", "lens", "lens", "plano-concave") == "lens-plano-concave"
+    assert named(all, "x", "pbs", "cube", "convex") == "cube-pbs" && named(all, "x", "hwp", "waveplate", "convex") == "plate-wave"
+    assert named(all, "x", "", "post", "convex") == ""
+    assert lens_shape("Plano-concave lens", "", .None) == "plano-concave" && lens_shape("Lens", "", .Some(-50.0)) == "concave"
+    for s in all {
+        assert s.hi.x > s.lo.x && s.hi.y > s.lo.y
+        assert svg.render(std.bytes.of_str(s.thumbnail()), 74, 44)?.pixels.len() == 74 * 44 * 4
+    }
+}
+
+test "short names: the author's own first, else the usual one with a number" {
+    assert own_tag("L1 (f = 100 mm)") == "L1" && own_tag("PBS") == "PBS" && own_tag("Broadband mirror") == "" && own_tag("Post") == ""
+    assert usual_tag("mirror", "mirror", "x") == ("M", true) && usual_tag("plate-wave", "qwp", "x") == ("λ/4", false)
+    assert usual_tag("", "", "Photodetector big") == ("Photodet", false)
+}
+
+test "a cavity is drawn as long as it is" {
+    let all = symbols()
+    let c = all[symbol_at(all, "cavity") ?? 0].clone()
+    assert c.length > 0.0 && c.stretched(c.length) == c.drawing && c.stretched(c.length * 2.0) != c.drawing
+}
+
+test "a beam is cut at the edge of the page, and a miss is dropped" {
+    let lo = math.DVec2.new(0.0, 0.0)
+    let hi = math.DVec2.new(10.0, 10.0)
+    assert clip_line(math.DVec2.new(-5.0, 5.0), math.DVec2.new(15.0, 5.0), lo, hi) == .Some((math.DVec2.new(0.0, 5.0), math.DVec2.new(10.0, 5.0)))
+    assert clip_line(math.DVec2.new(-5.0, 11.0), math.DVec2.new(15.0, 11.0), lo, hi) == .None
+    assert nice_length(260.0) == 200.0 && nice_length(99.0) == 50.0 && nice_length(1000.0) == 1000.0
+}
+
+test "the outline of a part" {
+    let ring = hull([p(0.0, 0.0), p(10.0, 0.0), p(5.0, 5.0), p(10.0, 10.0), p(0.0, 10.0)])
+    assert ring.len() == 4 && in_convex(p(5.0, 5.0), ring) && !in_convex(p(11.0, 5.0), ring)
+    assert centroid(ring).distance(p(5.0, 5.0)) < 1e-9
+    assert clip_convex(p(-10.0, 5.0), p(10.0, 5.0), ring) is .Some(k) && (k.0 - 0.5).abs() < 1e-9
+    assert !convex_overlap(ring, hull([p(20.0, 0.0), p(30.0, 0.0), p(30.0, 9.0)]))
+}
+
+test "a Gaussian beam is widest at its ends" {
+    let zr = std.f64.PI * 0.5 * 0.5 / (780.0e-6)
+    let k = 780.0e-6
+    assert (beam_radius(0.0, zr, k, 0.0) - 0.5).abs() < 1e-9
+    let g = gaussian(-1000.0, zr, k, 0.0, 2000.0)
+    assert g[0].0 == 0.0 && g[g.len() - 1].0 == 1.0 && g[0].1 > g[g.len() / 2].1
+}
+
+test "colours follow the wavelength" {
+    assert wavelength_color(780.0) == Rgb { r: 163, g: 0, b: 0 }
+    assert wavelength_color(532.0).g > wavelength_color(532.0).r
+    assert beam_look(780.0, 1, .BlackWhite).1.len() == 2 && beam_look(780.0, 1, .Dark).0.r > 163
+}
+
+test "names that a spreadsheet could run or an SVG could break are made safe" {
+    assert csv_field("=1+1") == "'=1+1" && csv_field("a,\"b\"") == "\"a,\"\"b\"\"\""
+    assert escape("<a & \"b\">") == "&lt;a &amp; &quot;b&quot;&gt;"
+}

@@ -1,0 +1,110 @@
+/// The user's own library on disk, and the parts that travel inside a project file.
+namespace lab_catalog
+
+/// Why something of the library could not be written.
+@derive(Eq, Show)
+pub struct StoreError { text: str }
+
+/// Writes a file, with a copy beside it first, so that never half a file is left.
+pub fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    if (try std.path.parent(path)).ok() is .Some(p) { let _ = try std.sys.Fs.make_dir_all(p) }
+    if (try std.sys.Fs.write_atomic(path, bytes)).ok().is_none() { fail StoreError { text: "$path could not be written." } }
+}
+
+/// The file under `parts` that holds the part `id`.
+fn part_file(library: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(found) = (try std.fs_ops.walk_dir("$library/parts")).ok() else { return .None }
+    for f in found {
+        if f.is_dir || !std.text.lower(f.path).ends_with(".toml") { continue }
+        let .Some(text) = (try std.sys.Fs.read_text(f.path)).ok() else { continue }
+        if (try toml.parse(text)).ok() is .Some(t) && t.get_str("id") == .Some(id.clone()) { return .Some(f.path.clone()) }
+    }
+    .None
+}
+
+/// Puts a part in the library, in place of an older one with the same id.
+pub fn write_part(library: str, def: lab_core.PartDef) needs { std.sys.Fs } fails { StoreError } {
+    if library == "" { fail StoreError { text: "There is no folder for your library." } }
+    let plain = "$library/parts/imported/${safe_name(def.id)}"
+    // Two ids can give the same file name; the part that is there already keeps its file.
+    let free = if (try std.sys.Fs.exists("$plain.toml")).ok() ?? false { "$plain-${short_hash(def.id)}.toml" } else { "$plain.toml" }
+    let path = part_file(library, def.id) ?? free
+    put_file(path, std.bytes.of_str(part_text(def)))?
+}
+
+/// The 64 signs behind `blake3:`, when the name of a mesh is a proper one.
+pub fn asset_hex(asset: str) -> Option<str> {
+    if asset.len() != 71 || !asset.starts_with("blake3:") { return .None }
+    let hex = std.text.lower(asset[7..])
+    if std.bytes.of_str(hex).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) { .Some(hex) } else { .None }
+}
+
+/// A file inside a project. `part` is the id of the part that it defines; empty for a mesh.
+pub struct Packed { name: str, data: Vec<u8>, part: str = "" }
+
+/// What a project needs of the user's libraries: the definition of each part it uses and its mesh, read from the
+/// first of `libraries` that has it. `had` names the files of the project, each with the part that it defines; a
+/// newer definition of a part takes the name of the old one. The names of parts whose mesh was not found come second.
+pub fn collect(d: lab_core.Document, c: Catalog, libraries: [str], had: [(str, str)]) -> (Vec<Packed>, Vec<str>) needs { std.sys.Fs } {
+    let out: Vec<Packed> = []
+    let lost: Vec<str> = []
+    let seen: Vec<str> = []
+    for n in d.nodes {
+        if seen.contains(n.part) { continue }
+        seen.push(n.part.clone())
+        let .Some(def) = c.get(n.part) else { continue }
+        let from = c.origin(n.part)
+        if from != .Some(.User) && from != .Some(.LabSetup) { continue }
+        if def.geometry is .Mesh { asset } {
+            let .Some(hex) = asset_hex(asset) else { lost.push(def.name.clone()); continue }
+            let file = "parts/meshes/$hex.glb"
+            if !had.any({ h => std.text.lower(h.0) == file }) && !out.any({ p => p.name == file }) {
+                let data: Vec<u8> = []
+                for l in libraries { if data.len() == 0 && l != "" && (try std.sys.Fs.read("$l/meshes/$hex.glb")).ok() is .Some(b) { data = b.clone() } }
+                if data.len() == 0 { lost.push(def.name.clone()); continue }
+                out.push(Packed { name: file, data })
+            }
+        }
+        let stem = safe_name(def.id)
+        let name = "parts/$stem.toml"
+        // Another part of the project has this file already.
+        if had.any({ h => h.0 == name && h.1 != def.id }) || out.any({ p => p.name == name }) { name = "parts/$stem-${short_hash(def.id)}.toml" }
+        out.push(Packed { name: move name, data: bytes_of(part_text(def)), part: def.id.clone() })
+    }
+    (move out, move lost)
+}
+
+/// The definitions that a project brings, one for each part, and what is wrong with the others. `files` are its `.toml`
+/// files. A part can have two: a save that was killed leaves the old file beside the new one. Then the one counts that
+/// has the name which `collect` gives.
+pub fn project_parts(files: [(str, Vec<u8>)]) -> (Vec<lab_core.PartDef>, Vec<str>) {
+    let out: Vec<lab_core.PartDef> = []
+    let ranks: Vec<u64> = []
+    let wrong: Vec<str> = []
+    for f in files {
+        let .Some(text) = (try std.text.from_utf8_slice(f.1)).ok() else { wrong.push("${f.0}: it is not readable text"); continue }
+        let def = try { parse_part(text)? } catch { PartError { text: why } => { wrong.push("${f.0}: $why"); continue } }
+        let stem = safe_name(def.id)
+        let rank: u64 = if f.0 == "parts/$stem.toml" { 0 } else if f.0 == "parts/$stem-${short_hash(def.id)}.toml" { 1 } else { 2 }
+        let i: u64 = 0
+        while i < out.len() && out[i].id != def.id { i += 1 }
+        if i == out.len() { out.push(move def); ranks.push(rank) } else if rank < ranks[i] { out[i] = move def; ranks[i] = rank }
+    }
+    (move out, move wrong)
+}
+
+/// The part that a file of a project defines; empty when it is no definition.
+pub fn part_in(name: str, data: [u8]) -> str {
+    if !name.ends_with(".toml") { return "" }
+    let .Some(text) = (try std.text.from_utf8_slice(data)).ok() else { return "" }
+    if (try parse_part(text)).ok() is .Some(def) { def.id.clone() } else { "" }
+}
+
+fn bytes_of(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(std.bytes.of_str(s)); move out }
+
+/// Eight signs that follow from a text.
+fn short_hash(text: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(text))
+    std.text.to_hex(h.finish().to_vec())[0..8].clone()
+}

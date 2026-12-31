@@ -1,0 +1,311 @@
+namespace lab_file
+
+priv fn project(path: str, format: Format) -> Project { Project { doc: lab_core.demo_document(), path: path.clone(), format } }
+
+priv fn why(bytes: [u8]) -> str {
+    try {
+        let _ = decode(bytes, "x")?
+        "opened"
+    } catch { FileError { text } => text }
+}
+
+test "a project survives save and open, as a file and as a folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for format in [Format.Archive, Format.Folder] {
+            let p = project("/work.labsetup-${format.label()}", format)
+            p.extras.push(EmbeddedFile { name: "thumbnail.png", data: [1, 2, 3] })
+            save(p)?
+            let back = open(p.path)?
+            assert back.doc.content_eq(p.doc) && back.lossless && back.repairs.len() == 0 && back.format == format
+            assert back.extras.len() == 1 && back.extras[0].data == [1, 2, 3]
+            // Saving over a file that this program can keep whole is fine.
+            p.doc.name = "Second"
+            save(p)?
+            assert open(p.path)?.doc.name == "Second"
+        }
+    }
+}
+
+test "a file that holds more than this program knows is never overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let json = lab_core.demo_document().to_json().replace("\"Legs\":{", "\"Legs\":{\"wheels\":true,")
+        std.sys.Fs.write("/new.labsetup", std.bytes.of_str(json))?
+        let p = open("/new.labsetup")?
+        assert !p.lossless
+        assert (try save(p)).ok().is_none()
+        assert std.sys.Fs.read_text("/new.labsetup")? == json
+        p.path = "/copy.labsetup"
+        save(p)?
+    }
+}
+
+test "files that are not projects are refused with a reason" {
+    assert why(std.bytes.of_str("hello")) == "not an OptoTable project (it is neither an OptoTable archive nor project JSON)"
+    assert why(std.bytes.of_str("  {}")) == "not an OptoTable project (the format version is missing)"
+    let whole = encode(lab_core.demo_document(), [])?
+    assert why(whole) == "opened"
+    assert why(whole[0..whole.len() / 2]).starts_with("the project file is damaged")
+    let other = zip.Archive.new()
+    other.put("readme.txt", [65u8], .Stored)?
+    assert why(other.to_bytes()) == "not an OptoTable project (the archive has no project.json)"
+    provide { std.sys.MemFs } { assert (try open("/nothing.labsetup")).ok().is_none() }
+}
+
+test "only LabSetup's own embedded files are kept" {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for good in ["thumbnail.png", "parts/mine.toml", "parts/meshes/$hex.glb"] { assert is_extra_name(good) }
+    for wrong in ["project.json", "parts/../x.toml", "parts/.toml", "parts/a/b.toml", "parts/meshes/abc.glb", "x.png"] { assert !is_extra_name(wrong) }
+}
+
+test "a save that fails leaves the old file whole, and an old format keeps a copy" {
+    provide { std.sys.Host } {
+        let root = "build/test-files"
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.make_dir_all("$root/a")?
+        let old = std.sys.Fs.read("testdata/demo_v1.json")?
+        std.sys.Fs.write("$root/a/old.labsetup", old)?
+        let p = open("$root/a/old.labsetup")?
+        assert p.migrated_from == .Some(1u64) && p.lossless && p.repairs == ["Converted from an older format."]
+        p.doc.name = "Newer"
+        p.mark = save_marked(p)?.own
+        save(p)?
+        assert std.sys.Fs.read("$root/a/old.labsetup.v1.bak")? == old && open(p.path)?.doc.name == "Newer" && open(p.path)?.migrated_from.is_none()
+        // Nothing but the project and its copy: no half files.
+        assert std.sys.Fs.list("$root/a")?.len() == 2
+        // A name that is taken by a folder, a folder that is not there, and a folder with other things in it.
+        std.sys.Fs.make_dir_all("$root/b.labsetup")?
+        p.path = "$root/b.labsetup"
+        assert (try save(p)).ok().is_none()
+        p.path = "$root/none/c.labsetup"
+        let why = try { save(p)?; "" } catch { FileError { text } => text }
+        assert why == "$root/none/c.labsetup: the file or folder does not exist"
+        // The mark belongs to the old place.
+        p.mark = 0
+        p.format = .Folder
+        p.path = "$root/a"
+        let full = try { save(p)?; "" } catch { FileError { text } => text }
+        assert full == "$root/a: the folder is not empty and is not an OptoTable project folder"
+        // A folder loses the parts that the project no longer has.
+        p.path = "$root/folder"
+        p.extras.push(EmbeddedFile { name: "parts/mine.toml", data: [65] })
+        save(p)?
+        p = open("$root/folder/project.json")?
+        assert p.extras.len() == 1
+        p.extras.clear()
+        save(p)?
+        assert open("$root/folder")?.extras.len() == 0 && !std.sys.Fs.exists("$root/folder/parts/mine.toml")?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+/// Makes a file unreadable, or read-only, with a small program of the system.
+fn hide(file: str, on: bool) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if lab_system.here() != .Windows { run("/bin/chmod", [if on { "000" } else { "644" }, file.clone()])?; return }
+    run("C:\\Windows\\System32\\icacls.exe", if on { [lab_system.shown(file), "/deny", "*S-1-1-0:(RD)"] } else { [lab_system.shown(file), "/reset"] })?
+}
+
+fn protect(file: str, on: bool) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if lab_system.here() != .Windows { run("/bin/chmod", [if on { "444" } else { "644" }, file.clone()])?; return }
+    run("C:\\Windows\\System32\\attrib.exe", [if on { "+r" } else { "-r" }, lab_system.shown(file)])?
+}
+
+fn run(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn refusal(p: Project) -> str needs { std.sys.Fs, std.sys.Clock } { try { save(p)?; "" } catch { FileError { text } => text } }
+
+test "part files that could not be read, or came later, are never deleted or written over" {
+    provide { std.sys.Host } {
+        let root = "build/test-unread"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let p = project("$root/bench", .Folder)
+        p.extras = [EmbeddedFile { name: "parts/mine.toml", data: [65] }, EmbeddedFile { name: "parts/other.toml", data: [66] }, EmbeddedFile { name: "parts/meshes/$hex.glb", data: [67] }]
+        save(p)?
+        // Another program holds one part file while the project opens.
+        hide("$root/bench/parts/mine.toml", true)?
+        let got = (try open("$root/bench")).ok()
+        hide("$root/bench/parts/mine.toml", false)?
+        let .Some(q) = got else { assert false; return }
+        assert q.extras.len() == 2 && q.unread == ["parts/mine.toml"] && q.repairs.len() == 1 && q.repairs[0].contains("parts/mine.toml")
+        std.sys.Fs.write("$root/bench/parts/later.toml", [68])?
+        // The project drops one part, and brings another version of the one that was not read.
+        q.extras.retain({ e => e.name != "parts/other.toml" })
+        q.extras.push(EmbeddedFile { name: "parts/mine.toml", data: [90] })
+        save(q)?
+        assert std.sys.Fs.read("$root/bench/parts/mine.toml")? == [65] && std.sys.Fs.read("$root/bench/parts/later.toml")? == [68]
+        assert std.sys.Fs.exists("$root/bench/parts/meshes/$hex.glb")? && !std.sys.Fs.exists("$root/bench/parts/other.toml")?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a read-only file is not written over, and half files go away" {
+    provide { std.sys.Host } {
+        let root = "build/test-held"
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.make_dir_all(root)?
+        let p = project("$root/a.labsetup", .Archive)
+        save(p)?
+        let was = std.sys.Fs.read(p.path)?
+        p.doc.name = "Other"
+        for sign in ["+r", "-r"] {
+            protect("$root/a.labsetup", sign == "+r")?
+            if sign == "+r" {
+                assert refusal(p).contains("read-only") && std.sys.Fs.read(p.path)? == was
+                assert (try write_whole(p.path, [1])).ok().is_none() && std.sys.Fs.read(p.path)? == was
+            }
+        }
+        // What a killed program left: old ones go, one that may still be written stays.
+        std.sys.Fs.write("$root/.a.labsetup.blood-tmp-5-1", [1])?
+        std.sys.Fs.write("$root/.b.labsetup.blood-tmp-5-1", [1])?
+        save(p)?
+        assert std.sys.Fs.list(root)?.len() == 3
+        sweep(p.path, -60000)
+        assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.exists("$root/.b.labsetup.blood-tmp-5-1")?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a file that another window changed is not overwritten without a word" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for format in [Format.Archive, Format.Folder] {
+            let at = "/shared-${format.label()}"
+            save(project(at, format))?
+            let a = open(at)?
+            let b = open(at)?
+            a.doc.name = "By A"
+            let m = save_marked(a)?
+            a.mark = m.own
+            a.seen = move m.parts
+            b.doc.name = "By B"
+            assert refusal(b).ends_with(CHANGED) && open(at)?.doc.name == "By A"
+            // A goes on; B may still say that it wants its own.
+            a.doc.name = "By A again"
+            save(a)?
+            b.mark = 0
+            save(b)?
+            assert open(at)?.doc.name == "By B"
+        }
+    }
+}
+
+/// A window that autosaves a project, and is then gone without a word. Tells what others found while it still ran.
+priv fn crash(root: str, pid: u64, p: Option<Project>, title: str, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = (try begin_session(root, 1000, pid, "Untitled")).ok() else { return 99 }
+    let bad: u64 = 0
+    if p is .Some(q) { if (try autosave(mut s, q, title, now)).ok().is_none() || s.info.autosaved_ms != .Some(now) { bad = 50 } }
+    let found = find_recoverable(root, "")
+    bad += found.len()
+    Vec.drain_with(move found) { move c => let_go(move c, false) }
+    abandon_session(move s)
+    std.sys.Clock.sleep(std.time.millis(20))
+    bad
+}
+
+/// What the next window finds, and what others find meanwhile. Those with a folder that ends with `drop` are deleted.
+priv fn offered(root: str, drop: str) -> (Vec<Candidate>, u64) needs { std.sys.Fs } {
+    let found = find_recoverable(root, "$root/s-mine")
+    let out: Vec<Candidate> = [c.what.clone() for c in found]
+    let again = find_recoverable(root, "")
+    let twice = again.len()
+    Vec.drain_with(move again) { move c => let_go(move c, false) }
+    Vec.drain_with(move found) { move c => let gone = drop != "" && c.what.dir.ends_with(drop); let_go(move c, gone) }
+    (move out, twice)
+}
+
+test "what a window left behind is offered once, newest first" {
+    provide { std.sys.Host } {
+        let root = "build/test-sessions"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let p = project("", .Archive)
+        p.doc.name = "First"
+        let q = project("C:/Labs/Bench.labsetup", .Archive)
+        q.mark = 0xFFFFFFFFFFFFFFF1
+        q.extras = [EmbeddedFile { name: "parts/mine.toml", data: [65] }, EmbeddedFile { name: "thumbnail.png", data: [1] }]
+        // While a window runs, its folder is not offered to others.
+        assert crash(root, 11, .Some(p.clone()), "First", 5000) == 0
+        // The second one sees what the first left.
+        assert crash(root, 12, .Some(q.clone()), "Bench", 6000) == 1
+        // A window that left nothing is only cleaned away.
+        assert crash(root, 13, .None, "", 0) == 2
+        std.sys.Fs.write("$root/s-1000-12/half.tmp", [1])?
+        let got = offered(root, "")
+        assert got.1 == 0 && got.0.len() == 2
+        let names: Vec<str> = [if c.info is .Some(i) { "${i.title} ${i.path}" } else { "?" } for c in got.0]
+        assert names == ["Bench C:/Labs/Bench.labsetup", "First "] && !std.sys.Fs.exists("$root/s-1000-13")? && !std.sys.Fs.exists("$root/s-1000-12/half.tmp")?
+        let back = recover(got.0[0])?
+        assert back.path == "C:/Labs/Bench.labsetup" && back.extras.len() == 1 && back.mark == q.mark && back.doc.content_eq(q.doc)
+        assert recover(got.0[1])?.path == ""
+        // One is thrown away, the other kept for later; a damaged one keeps its files too.
+        let _ = offered(root, "-12")
+        assert !std.sys.Fs.exists("$root/s-1000-12")? && std.sys.Fs.exists("$root/s-1000-11")?
+        std.sys.Fs.write("$root/s-1000-11/autosave.labsetup", [80, 75, 3, 4, 9])?
+        std.sys.Fs.write("$root/s-1000-11/session.json", [9])?
+        let bad = offered(root, "").0
+        assert bad.len() == 1 && bad[0].info.is_none() && (try recover(bad[0])).ok().is_none() && std.sys.Fs.exists("$root/s-1000-11/autosave.labsetup")?
+        // A window that closes as it should leaves nothing.
+        if (try begin_session(root, 2000, 14, "Me")).ok() is .Some(me) { let _ = try autosave(mut me, p, "Me", 1); clear_autosave(mut me); end_session(move me) }
+        assert std.sys.Fs.list(root)?.len() == 1
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "settings are kept, and a damaged file is put aside" {
+    provide { std.sys.MemFs } {
+        assert load_settings("/none/settings.json") == Settings {}
+        assert !Settings {}.check_updates && !Settings {}.allow_agents && Settings {}.reopen_last
+        let s = Settings { inch: true, walls: "Hidden", last_dir: "C:/Labs", theme: "light", show_beams: false, reopen_last: false, show_builtin: false, quality: .Low, smooth: .X4, shadows: .Some(false), painter: .Cuda, check_updates: true, last_check: 77, last_seen: "0.0.27", allow_agents: true, taken_over: true, rest: [("future", "{\"a\":[1,2]}")] }
+        // Windows has two signs between folders, and does not tell capital letters from small ones.
+        let ms = lab_system.here() == .Windows
+        for i in 0..12 { s.push_recent(if ms { "C:\\Labs\\p$i.labsetup" } else { "/Labs/p$i.labsetup" }) }
+        let again = if ms { "c:/labs/P5.labsetup" } else { "/Labs/p5.labsetup" }
+        s.push_recent(again)
+        assert s.recent.len() == 10 && s.recent[0] == again && s.recent[1] == if ms { "C:/Labs/p11.labsetup" } else { "/Labs/p11.labsetup" }
+        let old = if ms { "C:/Labs/p5.labsetup" } else { again }
+        for i in 1..10 { assert s.recent[i] != old }
+        save_settings("/data/settings.json", s)?
+        assert load_settings("/data/settings.json") == s
+        // LabSetup's own file reads as well, and values that make no sense fall back.
+        let .Some(o) = settings_from("{\"display_unit\":\"Inch\",\"theme\":\"pink\",\"recent_files\":[\"a\",3],\"reopen_last\":5}") else { assert false; return }
+        assert o.inch && o.theme == "dark" && o.recent == ["a"] && o.reopen_last
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"theme\":"))?
+        assert load_settings("/data/settings.json") == Settings {}
+        assert std.sys.Fs.read_text("/data/settings.json.corrupt")? == "{\"theme\":" && !std.sys.Fs.exists("/data/settings.json")?
+    }
+}
+
+test "the choices of LabSetup 0.0.27 fill only what is still usual here, and let no agent in" {
+    // As 0.0.27 writes it.
+    let .Some(old) = settings_from("{\"display_unit\":\"Inch\",\"wall_display\":\"Always\",\"last_dir\":\"C:/Labs\",\"theme\":\"high_contrast\",\"show_beams\":false,\"recent_files\":[\"C:/Labs/new.labsetup\",\"C:/Labs/old.labsetup\"],\"reopen_last\":false,\"show_builtin_parts\":false,\"render_quality\":\"Low\",\"gpu\":\"PowerSaving\",\"msaa\":\"X8\",\"shadows\":false,\"check_updates\":true,\"last_update_check\":5,\"last_seen_version\":\"0.0.27\",\"allow_agents\":true}") else { assert false; return }
+    let s = Settings {}
+    s.take_over(old)
+    assert s == Settings { inch: true, walls: "Always", last_dir: "C:/Labs", theme: "high_contrast", show_beams: false, recent: ["C:/Labs/new.labsetup", "C:/Labs/old.labsetup"], reopen_last: false, show_builtin: false, quality: .Low, smooth: .X4, shadows: .Some(false), check_updates: true }
+    let mine = Settings { walls: "Hidden", last_dir: "D:/Mine", theme: "light", recent: ["D:/Mine/a.labsetup"], quality: .High, smooth: .Off, shadows: .Some(true), painter: .Processor }
+    let now = mine.clone()
+    now.take_over(old)
+    assert now.walls == "Hidden" && now.last_dir == "D:/Mine" && now.theme == "light" && now.recent == mine.recent && now.quality == .High && now.smooth == .Off && now.shadows == .Some(true) && now.painter == .Processor && now.inch && !now.allow_agents
+}
+
+test "on Linux and macOS a private file stays private, and a link stays a link" {
+    if lab_system.here() == .Windows { return }
+    provide { std.sys.Host } {
+        let root = "build/test-links"
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.make_dir_all("$root/own")?
+        write_whole("$root/own/keys.json", [1])?
+        assert std.sys.Fs.stat("$root/own/keys.json")?.mode & 511 == 420
+        run("/bin/chmod", ["600", "$root/own/keys.json"])?
+        run("/bin/ln", ["-s", "own/keys.json", "$root/keys.json"])?
+        write_whole("$root/keys.json", [1, 2])?
+        assert std.sys.Fs.stat("$root/keys.json")?.kind == .Symlink && std.sys.Fs.read("$root/own/keys.json")? == [1, 2]
+        assert std.sys.Fs.stat("$root/own/keys.json")?.mode & 511 == 384 && std.sys.Fs.list("$root/own")?.len() == 1
+        // A link that leads nowhere yet: the file is made there.
+        run("/bin/ln", ["-s", "own/new.json", "$root/new.json"])?
+        write_whole("$root/new.json", [3])?
+        assert std.sys.Fs.read("$root/own/new.json")? == [3]
+        std.sys.Fs.remove_tree(root)?
+    }
+}

@@ -1,0 +1,107 @@
+/// Joints: a part whose place follows from two origins and a few numbers, without a solver.
+namespace lab_mates
+
+/// One freedom of a joint, in the frame of its origin on the parent.
+@derive(Copy, Eq)
+pub enum Dof { RotZ, SlideZ, SlideX, SlideY, RotX, RotY }
+
+/// The freedoms of a kind, in the order of the values of a joint.
+pub fn dofs(kind: lab_core.JointKind) -> Vec<Dof> {
+    match kind {
+        .Rigid => []
+        .Revolute => [.RotZ]
+        .Slider => [.SlideZ]
+        .Cylindrical => [.RotZ, .SlideZ]
+        .PinSlot => [.RotZ, .SlideX]
+        .Planar => [.SlideX, .SlideY, .RotZ]
+        .Ball => [.RotX, .RotY, .RotZ]
+    }
+}
+
+pub fn Dof.turns(d: Dof) -> bool { d is .RotX | .RotY | .RotZ }
+
+/// The direction of a freedom in the room, for the turn of the frame of the joint.
+pub fn Dof.axis(d: Dof, r: math.DQuat) -> math.DVec3 { r.mul_vec3(match d { .SlideX | .RotX => X3, .SlideY | .RotY => Y3, .SlideZ | .RotZ => UP }) }
+
+/// The joint with its values inside their limits.
+pub fn within_limits(j: lab_core.Joint) -> lab_core.Joint {
+    let out = j.clone()
+    for i in 0..dofs(j.kind).len() { if j.limits[i] is .Some(l) { out.values[i] = j.values[i].max(l.min.min(l.max)).min(l.max.max(l.min)) } }
+    move out
+}
+
+priv fn slide_part(j: lab_core.Joint) -> math.DVec3 {
+    let out = ZERO3
+    let have = dofs(j.kind)
+    for i in 0..have.len() { match have[i] { .SlideX => out.x = j.values[i], .SlideY => out.y = j.values[i], .SlideZ => out.z = j.values[i], _ => {} } }
+    out
+}
+
+/// The place of the part in its parent.
+pub fn joint_pose(joint: lab_core.Joint) -> (math.DVec3, math.DQuat) {
+    let j = within_limits(joint)
+    let turn = ZERO3
+    let have = dofs(j.kind)
+    for i in 0..have.len() { match have[i] { .RotX => turn.x = j.values[i], .RotY => turn.y = j.values[i], .RotZ => turn.z = j.values[i], _ => {} } }
+    let motion = math.DQuat.from_rotation_x(turn.x).mul(math.DQuat.from_rotation_y(turn.y)).mul(math.DQuat.from_rotation_z(turn.z))
+    let flip = if j.flip { math.DQuat.from_rotation_x(std.f64.PI) } else { math.DQuat.IDENTITY }
+    let p = pose_of_frame(j.parent)
+    let c = pose_of_frame(j.child)
+    let by = math.DQuat.from_rotation_z(j.angle)
+    let q = p.1.mul(by).mul(motion).mul(flip).mul(c.1.inverse())
+    let at = p.0.add(p.1.mul_vec3(j.offset.add(by.mul_vec3(slide_part(j)))))
+    (at.sub(q.mul_vec3(c.0)), q.normalize_or_identity())
+}
+
+/// Where the origin of a joint is in the room, with its z along the axis and its slides as they are now.
+pub fn joint_origin(d: lab_core.Document, n: lab_core.Node, j: lab_core.Joint) -> Option<(math.DVec3, math.DQuat)> {
+    let .Some(w) = frame_of(d, n.parent) else { return .None }
+    let p = pose_of_frame(j.parent)
+    let r = p.1.mul(math.DQuat.from_rotation_z(j.angle))
+    .Some((w.0.add(w.1.mul_vec3(p.0.add(p.1.mul_vec3(j.offset)).add(r.mul_vec3(slide_part(j))))), w.1.mul(r)))
+}
+
+/// Joins a part to `parent`. It keeps its number in the order of the joints, or gets the next one.
+pub fn join(d: lab_core.Document, id: u64, parent: lab_core.Parent, joint: lab_core.Joint) -> Option<lab_core.Command> {
+    let .Some(n) = d.node(id) else { return .None }
+    if frame_of(d, parent).is_none() { return .None }
+    let j = within_limits(joint)
+    if j.seq == 0 { j.seq = if n.attach is .Joint { joint: old } && old.seq != 0 { old.seq } else { next_joint(d) } }
+    let at = joint_pose(j)
+    .Some(.SetAttach { id, parent, attach: .Joint { joint: move j }, position: at.0, rotation: at.1 })
+}
+
+/// Rigid joints from the other parts to the first one, where they are now, as one edit. Parts that carry the
+/// first one are left out.
+pub fn rigid_group(d: lab_core.Document, ids: [u64]) -> Option<lab_core.Command> {
+    if ids.len() == 0 { return .None }
+    let first = ids[0]
+    let .Some(b) = d.world_pose(first) else { return .None }
+    let inv = b.1.inverse()
+    let out: Vec<lab_core.Command> = []
+    for id in ids {
+        if id == first || d.descendants(id).contains(first) { continue }
+        let .Some(p) = d.world_pose(id) else { continue }
+        let at = inv.mul_vec3(p.0.sub(b.0))
+        let turn = inv.mul(p.1).normalize_or_identity()
+        let j = lab_core.Joint { parent: lab_core.Frame { origin: at, z: turn.mul_vec3(UP), x: turn.mul_vec3(X3) }, seq: next_joint(d) + out.len() }
+        out.push(.SetAttach { id, parent: .Node(first), attach: .Joint { joint: move j }, position: at, rotation: turn })
+    }
+    if out.len() == 0 { .None } else { .Some(.Batch(move out)) }
+}
+
+/// One more than the largest number of a joint.
+pub fn next_joint(d: lab_core.Document) -> u64 {
+    let most: u64 = 0
+    for n in d.nodes { if n.attach is .Joint { joint } && joint.seq > most { most = joint.seq } }
+    most + 1
+}
+
+/// A frame as a place and a turn; its x is made square to its z.
+pub fn pose_of_frame(f: lab_core.Frame) -> (math.DVec3, math.DQuat) {
+    let z = f.z.normalize_or_zero()
+    if z == ZERO3 { z = UP }
+    let x = f.x.sub(z.scale(f.x.dot(z))).normalize_or_zero()
+    if x == ZERO3 { x = any_across(z) }
+    (f.origin, math.DQuat.from_mat3(math.DMat3.from_cols(x, z.cross(x), z)))
+}

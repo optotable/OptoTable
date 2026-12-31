@@ -1,0 +1,68 @@
+/// What the name of a CAD file says about the part. LabSetup's rules.
+namespace lab_import
+
+/// A file name read as an entry of the library.
+@derive(Eq)
+pub struct Named { vendor: str, part: str, name: str, category: str }
+
+/// How part numbers begin, for each category. The longest beginning that fits wins.
+const BEGINNINGS: [(str, str); 9] = [
+    ("posts/posts", "TR RS MS"), ("posts/holders", "PH"), ("posts/clamps", "RA SWC"), ("mounts/kinematic", "KM KS KC K5X K6X POLARIS")
+    ("mounts/fixed", "VM LM LRM CL HMM SCP SPT ST1XY CXY CT SM05 SM16 SSP"), ("stages", "DT DTS DDR XR XRN XYR XYT LX MT MVS PT T12 GM AMA MMP OCT RB MK")
+    ("fiber", "ADAFC CAPF CAPN PM20 SM1FC SM1SMA SFL FC-"), ("hardware", "F19 F6M LN6"), ("optics/lenses", "LA LC LE AC BE")
+]
+
+/// The category of a part number, or "imported". A set ring ("-Stellring") goes with its part.
+pub fn category_of(part: str) -> str {
+    let p = std.text.upper(part.trim())
+    if p.starts_with("THORLABS - ") { p = p[11..].clone() }
+    if p.ends_with("-STEP") { p = p[0..p.len() - 5].clone() }
+    p = std.text.split(p, "-STELLRING")[0].clone()
+    let best = "imported"
+    let long: u64 = 0
+    for c in BEGINNINGS { for b in std.text.split(c.1, " ") { if b.len() >= long && p.starts_with(b) { long = b.len(); best = c.0.clone() } } }
+    move best
+}
+
+/// The name of a file without folders and without its ending.
+pub fn stem_of(path: str) -> str {
+    let file = std.path.file_name(lab_system.plain(path)) ?? path.clone()
+    let dot = (try file.rfind(".")).ok() ?? file.len()
+    file[0..dot].clone()
+}
+
+/// The part number in a stem: Thorlabs writes "<part>-Step", with `_` for a stroke.
+pub fn part_of(stem: str) -> str {
+    let s = stem.clone()
+    while s.ends_with("-Step") || s.ends_with("-step") { s = s[0..s.len() - 5].clone() }
+    s.replace("_", "/")
+}
+
+/// Vendor and part number of a file that is inserted without the form.
+pub fn names_from_file(path: str) -> (str, str) {
+    let stem = stem_of(path)
+    (if stem.ends_with("-Step") || stem.ends_with("-step") { "Thorlabs" } else { "Imported" }, part_of(stem))
+}
+
+/// The entries for the files of a folder. "ThorLabs - F6MSS12 (Fine Hex Adjusters)" gives the vendor, the part
+/// number and the name; where two files have the same number, the words in brackets go into it.
+pub fn names_from_stems(stems: [str]) -> Vec<Named> {
+    let marked = [std.text.lower(s.trim()).starts_with("thorlabs - ") for s in stems]
+    let other = if marked.any({ m => m }) { "Thorlabs" } else { "Other" }
+    let out: Vec<Named> = []
+    let extra: Vec<str> = []
+    for i in 0..stems.len() {
+        let stem = stems[i].trim().clone()
+        let rest = if marked[i] { stem[11..].trim().clone() } else { stem }
+        let part = rest.clone()
+        let words = ""
+        if (try rest.find("(")).ok() is .Some(a) && (try rest.rfind(")")).ok() is .Some(b) && b > a { part = rest[0..a].trim().clone(); words = rest[a + 1..b].trim().clone() }
+        out.push(Named { vendor: if marked[i] { "Thorlabs" } else { other.clone() }, name: if words == "" { part.clone() } else { words.clone() }, category: category_of(part), part })
+        extra.push(words)
+    }
+    let twice = [(out.count({ m => m.vendor == n.vendor && m.part == n.part })) > 1 for n in out]
+    for i in 0..out.len() { if twice[i] && extra[i] != "" { out[i].part = "${out[i].part} (${extra[i]})" } }
+    move out
+}
+
+pub fn Named.id(n: Named) -> str { "${std.text.lower(n.vendor)}:${n.part}" }

@@ -1,0 +1,136 @@
+/// Drawing the areas of a table that have no holes, with the pointer from above.
+namespace lab_app
+
+/// What the zone tool works on: the table, the shape a drag draws, and the zone that has handles.
+pub struct Zoning { table: u64 = 0, round: bool = false, chosen: Option<u64> = .None, drag: Option<ZoneDrag> = .None }
+
+/// A zone in the hand: its number, how it was at the start, and how it is now.
+pub struct ZoneDrag { grip: lab_view.Grip, index: u64, start: Option<lab_core.ZoneShape>, last: Option<lab_core.ZoneShape> = .None }
+
+/// The table for the zones: the selected one, that of the selected part, else the first one with holes.
+fn State.zone_table(s: State) -> u64 {
+    let d = s.project.doc
+    let has = [p.id for p in d.platforms if p.hole_grid.is_some()]
+    let first = if s.table() != 0 { s.table() } else { d.root_platform(s.selected()) ?? 0 }
+    if has.contains(first) { first } else if has.len() > 0 { has[0] } else { 0 }
+}
+
+/// Looks at the table from above and waits for a drag.
+pub fn start_zone(mut s: State, round: bool) {
+    let table = s.zone_table()
+    if table == 0 { s.say("Add a table first: zones are hole-free areas of a table top."); return }
+    set_tool(mut s, .Select)
+    run_action(mut s, "view.top")
+    s.tool = .Zone
+    s.zoning = Zoning { table, round }
+    select_table(mut s, table)
+    let b = s.table_box(table)
+    s.frame(b.0, b.1)
+    s.message = ""
+}
+
+/// The first Escape puts a drag back, or takes the handles away. False when there was neither.
+fn Zoning.escape(mut z: Zoning) -> bool {
+    let had = z.drag.is_some() || z.chosen.is_some()
+    z.drag = .None
+    z.chosen = .None
+    had
+}
+
+priv fn State.zone_place(s: State, x: f64, y: f64) -> Option<math.DVec2> { let r = s.ray(x, y); lab_view.on_table(s.project.doc, s.zoning.table, r.from, r.dir) }
+
+priv fn State.zone_steps(s: State, free: bool) -> Option<lab_view.Lattice> { if free { .None } else if s.project.doc.platform(s.zoning.table) is .Some(p) { lab_view.lattice(p) } else { .None } }
+
+/// A press on the table: takes a handle or a zone, or begins a new one. False beside the table.
+fn State.zone_down(mut s: State, x: f64, y: f64, free: bool) -> bool {
+    let .Some(at) = s.zone_place(x, y) else { return false }
+    let .Some(p) = s.project.doc.platform(s.zoning.table) else { return false }
+    let b = p.outline.bounds()
+    if at.x < b.0.x || at.y < b.0.y || at.x > b.1.x || at.y > b.1.y { return false }
+    // Ten pixels of the page.
+    let near = if s.zone_place(x + 10.0, y) is .Some(q) { q.distance(at) } else { 10.0 }
+    let zones = lab_view.zones_of(s.project.doc, s.zoning.table)
+    let steps = s.zone_steps(free)
+    if lab_view.grab_zone(zones, s.zoning.chosen, at, near) is .Some(g) {
+        s.zoning.chosen = .Some(g.0)
+        s.zoning.drag = .Some(ZoneDrag { grip: g.1, index: g.0, start: .Some(zones[g.0]) })
+        return true
+    }
+    if zones.len() >= lab_core.MAX_ZONES { s.trouble("A table can have at most ${lab_core.MAX_ZONES} zones."); return true }
+    s.zoning.chosen = .None
+    s.zoning.drag = .Some(ZoneDrag { grip: .Draw(if s.zoning.round { lab_view.hole_at(steps, at) } else { lab_view.gap_at(steps, at) }), index: zones.len(), start: .None })
+    true
+}
+
+/// The zone follows the pointer. The project changes when the pointer lets go.
+fn State.zone_move(mut s: State, x: f64, y: f64, free: bool) {
+    let .Some(at) = s.zone_place(x, y) else { return }
+    let steps = s.zone_steps(free)
+    let .Some(g) = s.zoning.drag else { return }
+    let .Some(next) = lab_view.reshape_zone(g.grip, g.start, s.zoning.round, at, steps) else { return }
+    if g.last == .Some(next) || g.last.is_none() && g.start == .Some(next) { return }
+    // A shape that the table cannot have leaves the last one.
+    let .Some(c) = lab_core.set_zone(s.project.doc, s.zoning.table, g.index, next) else { return }
+    s.zoning.drag = .Some(ZoneDrag { grip: g.grip, index: g.index, start: g.start, last: .Some(next) })
+    if c is .UpdatePlatform { platform } { s.scene.regrid(platform); s.rev += 1 }
+}
+
+/// The pointer lets go: one edit, one undo step, and the zone has handles.
+fn State.zone_up(mut s: State) {
+    let .Some(g) = std.mem.replace(mut s.zoning.drag, .None) else { return }
+    let .Some(z) = g.last else { return }
+    let .Some(c) = lab_core.set_zone(s.project.doc, s.zoning.table, g.index, z) else { s.build(); return }
+    if s.edit_as(move c, "Edit Zone ${g.index + 1}") { s.zoning.chosen = .Some(g.index) } else { s.build() }
+}
+
+/// The zone with handles as it is now, and its name.
+fn State.zone_now(s: State) -> Option<(str, lab_core.ZoneShape)> {
+    if s.zoning.drag is .Some(g) && g.last is .Some(z) { return .Some((s.zone_name(g.index), z)) }
+    let zones = lab_view.zones_of(s.project.doc, s.zoning.table)
+    if s.zoning.chosen is .Some(i) && i < zones.len() { .Some((s.zone_name(i), zones[i])) } else { .None }
+}
+
+priv fn State.zone_name(s: State, i: u64) -> str {
+    if s.project.doc.platform(s.zoning.table) is .Some(p) && p.hole_grid is .Some(g) && i < g.exclusions.len() && g.exclusions[i].name != "" { g.exclusions[i].name.clone() } else { "Zone ${i + 1}" }
+}
+
+fn State.zone_hint(s: State) -> str {
+    if s.zone_now().is_some() { return "" }
+    "${if s.zoning.round { "Drag on the table from the centre to draw a round zone" } else { "Drag on the table to draw a zone corner to corner" }}; drag a zone to move it (Alt: no snap · Esc: back to Select)"
+}
+
+priv fn page_ring(s: State, camera: lab_render.Camera, z: lab_core.ZoneShape) -> Vec<Option<math.DVec2>> { let size = s.size(); [camera.place(lab_view.table_point(s.project.doc, s.zoning.table, p), size) for p in zone_ring(z)] }
+
+/// The outlines of all zones, and the handles of the one that is worked on.
+fn zone_lines(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32) {
+    let zones = lab_view.zones_of(s.project.doc, s.zoning.table)
+    let now = if s.zoning.drag is .Some(g) { Option.Some(g.index) } else { s.zoning.chosen }
+    if s.zoning.drag is .Some(g) && g.last is .Some(z) { if g.index < zones.len() { zones[g.index] = z } else { zones.push(z) } }
+    let size = s.size()
+    v.canvas_static("zones", ui.Size { w, h }) { mut c =>
+        for k in 0..zones.len() {
+            let mine = now == .Some(k)
+            let ink = if mine { handle_ink() } else { ui.Color.srgb(140, 148, 158, 1.0) }
+            let ring = page_ring(s, camera, zones[k])
+            for i in 0..ring.len() { if ring[i] is .Some(a) && ring[(i + 1) % ring.len()] is .Some(b) { c.line(ui.canvas.Pt.new(a.x.to_f32(), a.y.to_f32()), ui.canvas.Pt.new(b.x.to_f32(), b.y.to_f32()), ui.canvas.StrokeStyle { width: 1.5, ink }) } }
+            if !mine { continue }
+            for q in lab_view.zone_handles(zones[k]) {
+                let .Some(a) = camera.place(lab_view.table_point(s.project.doc, s.zoning.table, q.0), size) else { continue }
+                let x = a.x.to_f32()
+                let y = a.y.to_f32()
+                let r = (size.height * 0.005).to_f32().max(3.0)
+                let box = [ui.canvas.Pt.new(x - r, y - r), ui.canvas.Pt.new(x + r, y - r), ui.canvas.Pt.new(x + r, y + r), ui.canvas.Pt.new(x - r, y + r)]
+                for i in 0..4u64 { c.line(box[i], box[(i + 1) % 4], ui.canvas.StrokeStyle { width: 1.5, ink }) }
+            }
+        }
+    }
+}
+
+/// The size of the zone in a chip under it.
+fn zone_chip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, camera: lab_render.Camera, w: f32, h: f32) {
+    let .Some(z) = s.zone_now() else { return }
+    let text = match z.1 { .Rect { center: _, size } => "${s.long(size.x)} × ${s.long(size.y)}", .Circle { center: _, radius } => "Ø ${s.long(radius * 2.0)}" }
+    let below = match z.1 { .Rect { center, size } => math.DVec2.new(center.x, center.y - size.y / 2.0), .Circle { center, radius } => math.DVec2.new(center.x, center.y - radius) }
+    let at = camera.place(lab_view.table_point(s.project.doc, s.zoning.table, below), s.size()) ?? math.DVec2.new(w.to_f64() / 2.0, h.to_f64() - 80.0)
+    chip(mut v, "zone size", t, "${z.0}  $text  (Alt: no snap · Esc: done)", at.x.to_f32() + 14.0, at.y.to_f32() + 8.0, w, h)
+}

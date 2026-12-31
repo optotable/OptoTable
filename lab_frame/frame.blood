@@ -1,0 +1,105 @@
+/// The frame of the window, which each system does in its own way: the title bar, the pointer, and files that are
+/// dropped on it. Blood's toolkit has no functions for these.
+namespace lab_frame
+
+/// The pointer that the window shows: a crosshair, four arrows, or the one that the toolkit chooses.
+@derive(Copy, Eq)
+pub enum Pointer { Usual, Cross, Move }
+
+/// How the menu bar and the title bar share the top of the window.
+@derive(Copy, Eq)
+pub struct Bar {
+    /// The menu bar is the title bar, and the window is moved with it.
+    own: bool
+    /// Room at the left and right end for the buttons that the system draws there.
+    left: f32
+    right: f32
+}
+
+/// On Windows the three buttons are at the right end. On macOS the title bar of the system lies over the menu bar, with
+/// its three buttons at the left end. On Linux the desktop puts its own title bar above the window.
+pub fn bar_of(s: lab_system.System) -> Bar {
+    match s { .Windows => Bar { own: true, left: 0.0, right: 147.0 }, .MacOs => Bar { own: false, left: 72.0, right: 12.0 }, .Linux => Bar { own: false, left: 0.0, right: 12.0 } }
+}
+pub fn bar() -> Bar { bar_of(lab_system.here()) }
+
+/// The window as this package knows it.
+pub struct Frame { host: u64 = 0, shown: Pointer = .Usual, x: X }
+
+/// Call it before the first window opens. On Linux it chooses X11, also on a Wayland desktop that has it (most have):
+/// with Wayland itself the toolkit gets no title bar on GNOME and refuses dropped files everywhere.
+/// `LABSETUP_BLOOD_WAYLAND=1` asks for Wayland all the same.
+pub fn Frame.prepare() -> Frame needs { Shell, Xcb, std.sys.Env } {
+    let f = Frame { x: X {} }
+    if std.os.target() is .Linux && std.sys.Env.var_non_empty("LABSETUP_BLOOD_WAYLAND").is_none() && std.sys.Env.var_non_empty("DISPLAY").is_some() {
+        f.x = X.connect()
+        if f.x.is_there() { let _ = Xcb.forget(c"WAYLAND_DISPLAY") }
+    }
+    move f
+}
+
+/// Call it after each turn of the window's loop; `host` is the toolkit's number of the window.
+pub fn Frame.tend(mut f: Frame, host: u64) needs { Shell, Drops, Xcb } {
+    if host == 0 { return }
+    if std.os.target() is .Windows { f.host = Shell.hwnd_for_host(host); take_files(f.host) } else if std.os.target() is .Linux { f.host = host; f.x.tend() }
+}
+
+/// Something to watch for news of dropped files, or -1.
+pub fn Frame.watched(f: Frame) -> i32 { f.x.fd }
+
+/// Tells which places of the title bar take clicks; the rest of it moves the window.
+pub fn Frame.set_bar(f: Frame, height: f32, places: [Place]) needs { Shell } { if std.os.target() is .Windows { let _ = Shell.set_titlebar(f.host, height, 0, places) } }
+
+/// Whether the window fills the screen. `size` is that of the window and `screen` that of its screen.
+pub fn Frame.is_full(f: Frame, size: (f32, f32), screen: Option<(f32, f32)>) -> bool needs { Shell } {
+    if std.os.target() is .Windows { return Shell.window_long(f.host, -16) & 0x40000 == 0 }
+    if screen is .Some(s) { (size.0 - s.0).abs() < 1.5 && (size.1 - s.1).abs() < 1.5 } else { false }
+}
+
+/// Call it before the toolkit chooses its pointer: takes ours away when it is not wanted any more.
+pub fn Frame.free_pointer(f: Frame, p: Pointer) needs { Xcb } { if std.os.target() is .Linux && p == .Usual && f.shown != p { f.x.point(p) } }
+
+/// Call it after that.
+pub fn Frame.show_pointer(mut f: Frame, p: Pointer) needs { Drops, Xcb } {
+    if std.os.target() is .Windows { show_for(f.host, p) } else if std.os.target() is .Linux { if p != f.shown && p != .Usual { f.x.point(p) } }
+    f.shown = p
+}
+
+/// The files that were dropped since the last time, and where, in pixels from the corner of the window.
+pub fn Frame.dropped(mut f: Frame) -> (Vec<str>, i32, i32) needs { Drops } { if std.os.target() is .Windows { fallen(f.host) } else { (std.mem.replace(mut f.x.files, []), f.x.at[0], f.x.at[1]) } }
+
+/// The files in a list of addresses (text/uri-list), as other programs give them.
+pub fn files_of(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(list.replace("\r", ""), "\n") {
+        if !l.starts_with("file://") { continue }
+        let rest = l[7..].clone()
+        // Between the second and the third line there can be the name of this computer.
+        let from: u64 = 0
+        while from < rest.len() && rest.byte(from) != '/' { from += 1 }
+        let raw: Vec<u8> = []
+        let i = from
+        while i < rest.len() {
+            let c = rest.byte(i)
+            if c == '%' && i + 2 < rest.len() && hex(rest.byte(i + 1)) < 16 && hex(rest.byte(i + 2)) < 16 { raw.push((hex(rest.byte(i + 1)) * 16 + hex(rest.byte(i + 2))).to_u8()); i += 3; continue }
+            raw.push(c)
+            i += 1
+        }
+        if raw.contains(0u8) { continue }
+        if (try std.text.from_utf8_slice(raw)).ok() is .Some(p) { if p != "" { out.push(p.clone()) } }
+    }
+    move out
+}
+
+priv fn hex(c: u8) -> u32 { if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 99 } }
+
+test "a list of addresses becomes file names" {
+    let l = files_of("# from a file manager\r\nfile:///home/ann/Lab%20A/%E0%B9%82%E0%B8%95%E0%B9%8A%E0%B8%B0.labsetup\r\nfile://pc7/tmp/b.step\nhttps://example.org/x\nfile:///a%2\nfile:///no%00\n")
+    assert l == ["/home/ann/Lab A/โต๊ะ.labsetup", "/tmp/b.step", "/a%2"]
+    assert files_of("").len() == 0
+}
+
+test "the menu bar leaves room for the buttons of each system" {
+    assert bar_of(.Windows).own && bar_of(.Windows).right > 140.0 && !bar_of(.Linux).own && bar_of(.Linux).left == 0.0 && bar_of(.MacOs).left > 60.0
+    assert (Frame { x: X {} }).watched() == -1
+}

@@ -1,0 +1,55 @@
+/// Numbers about a beam in words: the light that goes into a fiber, and the height above the table.
+namespace lab_draw
+
+/// The width of the light in this part when it is a fiber coupler.
+priv fn fiber_width(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> Option<f64> {
+    if d.node(id) is .Some(n) && parts.get(n.part) is .Some(def) && def.optical_ports.any({ p => p.kind == "fiber" }) { .Some(lab_optics.fiber_mfd_mm(n, def)) } else { .None }
+}
+
+/// One line for each beam that ends on a fiber coupler: how much light goes in, and which lens would be best.
+pub fn coupling_readout(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, coupler: u64) -> Vec<str> {
+    let .Some(mfd) = fiber_width(d, parts, coupler) else { return [] }
+    let ports = lab_optics.scene(d, parts).ports
+    let out: Vec<str> = []
+    for i in 0..t.segments.len() {
+        if !(t.segments[i].hit is .Some(h) && h.node == coupler) { continue }
+        let nm = t.segments[i].wavelength_nm
+        let line = "Coupling ${f0(t.coupling(i, nm, mfd) * 100.0)} % into a ${two_digits(mfd)} mm fiber mode"
+        if t.best_lens(i, ports, nm, mfd) is .Some(m) { line.push(" · best focal length for ${if d.node(m.node) is .Some(n) { n.name.clone() } else { "the lens" }}: ${f0(m.focal_mm)} mm (${f0(m.coupling * 100.0)} %)") }
+        out.push(move line)
+    }
+    move out
+}
+
+/// The most light, 0 to 1, that any beam sends into a fiber coupler; none when no beam reaches one.
+pub fn best_coupling(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace) -> Option<f64> {
+    let best: Option<f64> = .None
+    for i in 0..t.segments.len() {
+        let .Some(h) = t.segments[i].hit else { continue }
+        let .Some(mfd) = fiber_width(d, parts, h.node) else { continue }
+        let c = t.coupling(i, t.segments[i].wavelength_nm, mfd)
+        best = .Some(if best is .Some(b) { b.max(c) } else { c })
+    }
+    best
+}
+
+/// How high a beam is at a point above the table of its laser, or above the table below the point, and the name of
+/// that table. None when no beam passes there.
+pub fn beam_height(d: lab_core.Document, t: lab_optics.Trace, at: math.DVec3) -> Option<(f64, str)> {
+    let r = t.probe(at, lab_optics.PROBE_TOL_MM)
+    if r.len() == 0 { return .None }
+    let table = d.root_platform(r[0].source) ?? 0
+    if d.platform(table).is_none() {
+        let top = -std.f64.INFINITY
+        table = 0
+        for p in d.platforms {
+            let .Some(pose) = d.platform_pose(p.id) else { continue }
+            let b = d.platform_footprint(p)
+            if at.x >= b.0.x && at.x <= b.1.x && at.y >= b.0.y && at.y <= b.1.y && pose.0.z <= at.z + 1e-6 && pose.0.z >= top { top = pose.0.z; table = p.id }
+        }
+        if table == 0 { if d.platforms.len() == 0 { return .None }; table = d.platforms[0].id }
+    }
+    let .Some(p) = d.platform(table) else { return .None }
+    let .Some(pose) = d.platform_pose(table) else { return .None }
+    .Some((at.z - pose.0.z, p.name.clone()))
+}

@@ -1,0 +1,236 @@
+namespace lab_cli
+
+priv fn read(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("testdata/cli/$name.txt")? }
+
+priv fn why(args: Vec<str>) -> str { try { let _ = parse(args)?; "" } catch { UsageError { text } => text } }
+
+test "the command line reads its arguments as labsetup-cli does" {
+    assert try { parse(["export-svg", "a.labsetup", "-o", "b.svg", "--theme", "bw", "--no-crop", "--arrows"])? is .ExportSvg { path: p, out: o, flags: x } && p == "a.labsetup" && o == "b.svg" && x.theme == .Some(.BlackWhite) && !x.crop && x.arrows && x.labels } catch { _ => false }
+    assert why([]) == "no command given"
+    assert why(["info"]) == "'info' needs a project file"
+    assert why(["export-svg", "a"]) == "'export-svg' needs -o <file.svg>"
+    assert why(["export-svg", "a", "--theme", "pink"]) == "--theme needs light, dark or bw"
+    assert why(["list", "a", "--holes"]) == "unknown option '--holes' for 'list'"
+    assert why(["info", "a", "b"]) == "unexpected argument 'b'"
+    assert why(["fly"]) == "unknown command 'fly'"
+    assert why(["live"]) == "'live' needs a command (try 'optotable-cli live --help')"
+    assert why(["live", "status", "x"]) == "unexpected argument 'x'" && why(["live", "status", "--doc"]) == "--doc needs a value"
+    assert why(["live", "status", "--pid", "q"]) == "--pid needs a number, got 'q'" && why(["live", "status", "--json", "[]"]) == "--json needs a JSON object"
+    assert why(["agents", "fly"]) == "'agents' needs install, uninstall or status"
+    assert usage().contains("export-svg")
+}
+
+test "info, list and validate print LabSetup's lines" {
+    provide { std.sys.Host } {
+        for name in ["demo", "new", "mixed", "bench", "bench27"] {
+            let path = "testdata/$name.labsetup"
+            assert run(.Info { path: path.clone() }).out == read("$name.info")?
+            assert run(.List { path: path.clone() }).out == read("$name.list")?
+            let v = run(.Validate { path, physics: false })
+            assert v.code == 0 && v.out == read("$name.validate")?
+        }
+        let none = run(.Info { path: "testdata/missing.labsetup" })
+        assert none.code == 2 && none.err.starts_with("optotable-cli: ")
+    }
+}
+
+test "the parts list of the demo equals LabSetup's, byte for byte" {
+    provide { std.sys.Host } {
+        for name in ["demo", "new", "mixed"] { assert run(.Bom { path: "testdata/$name.labsetup", out: "" }).out == read("$name.bom")? }
+    }
+}
+
+test "the catalog lists and finds the same parts as LabSetup" {
+    provide { std.sys.Host } {
+        assert run(.Catalog("")).out == read("catalog")?
+        assert run(.Catalog("post, mirror")).out == read("catalog.search")?
+    }
+}
+
+test "the function map on disk is the register" {
+    provide { std.sys.Host } {
+        let all = lab_live.features()
+        let n = lab_live.count_features(all)
+        let map = std.sys.Fs.read_text("docs/FUNCTION-MAP.md")?
+        assert map.contains("${all.len()} LabSetup functions: ${n.0} working, ${n.1} planned.")
+        let rows = 0u64
+        for line in std.text.lines(map) { if line.starts_with("| `") { rows += 1 } }
+        assert rows == all.len()
+        for f in all { assert map.contains("| `${f.id}` |") }
+        assert status_text(true).contains("${n.1} planned")
+    }
+}
+
+test "the setup check finds what LabSetup finds" {
+    provide { std.sys.Host } {
+        for name in ["demo", "mixed"] {
+            let r = run(.Validate { path: "testdata/$name.labsetup", physics: true })
+            let ours: Vec<str> = [l.clone() for l in std.text.lines("${r.out}${r.err}") if l != "" && !l.starts_with("note")]
+            ours.sort()
+            let theirs: Vec<str> = [l.clone() for l in std.text.lines(read("$name.physics")?) if l != ""]
+            theirs.sort()
+            assert ours == theirs
+            assert r.code == (if name == "demo" { 0u8 } else { 1 })
+        }
+    }
+}
+
+test "in a crowded room the overlaps and the blocked beams are those of LabSetup's window" {
+    provide { std.sys.Host } {
+        let r = run(.Validate { path: "testdata/crowded.labsetup", physics: true, shapes: true })
+        let ours: Vec<str> = [l["testdata/crowded.labsetup: ".len()..].clone() for l in std.text.lines("${r.out}${r.err}") if l != ""]
+        let theirs: Vec<str> = [l.clone() for l in std.text.lines(read("crowded.problems")?) if l != ""]
+        assert theirs.len() == 108
+        for l in theirs { assert ours.contains(l) }
+        // Four parts that lie inside others along the axes of the room: 0.0.27 rounds these away. One is wholly
+        // inside another without crossing it, which 0.0.27 does not look for.
+        let more: Vec<str> = [l.clone() for l in ours if !theirs.contains(l)]
+        assert more.len() == 5 && more.contains("Collision: HWP · base collides with P31")
+
+        let p = lab_file.open("testdata/crowded.labsetup")?
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let near = lab_view.Nearby {}
+        near.update(p.doc, parts, lab_view.Shelf {})
+        assert near.looked == 72
+        let t = lab_view.trace_blocked(p.doc, parts, near)
+        let rows: Vec<str> = [l.clone() for l in std.text.lines(std.sys.Fs.read_text("testdata/crowded.segments.tsv")?) if l != ""]
+        assert rows.len() == t.segments.len()
+        for i in 0..rows.len() {
+            let n: Vec<f64> = []
+            for x in std.text.split(rows[i], "\t") { n.push(std.num.parse_f64(x)?) }
+            let s = t.segments[i].clone()
+            assert s.source.to_f64() == n[0] && s.start.distance(math.DVec3.new(n[1], n[2], n[3])) < 0.01 && s.end.distance(math.DVec3.new(n[4], n[5], n[6])) < 0.01
+        }
+        // A second look at the same project finds nothing new to compare, and a moved part only itself.
+        let was = near.pairs.clone()
+        near.update(p.doc, parts, lab_view.Shelf {})
+        assert near.looked == 0 && near.pairs == was
+        let i = p.doc.node_index(103) ?? 0
+        p.doc.nodes[i].position.x += 5000.0
+        near.update(p.doc, parts, lab_view.Shelf {})
+        let anew = lab_view.Nearby {}
+        anew.update(p.doc, parts, lab_view.Shelf {})
+        assert near.looked == 1 && near.pairs == anew.pairs && !(near.pairs.any { q => q.0 == 103 || q.1 == 103 }) && near.pairs.len() < was.len()
+    }
+}
+
+test "the user's own library names the parts in the list, as in the window and in labsetup-cli" {
+    provide { std.sys.Host } {
+        let dir = "build/test-own-library"
+        std.sys.Fs.make_dir_all("$dir/library/parts")?
+        let theirs = std.sys.Fs.read_text("library/parts/mounts/kinematic/thorlabs-KM100.toml")?
+        std.sys.write_text("$dir/library/parts/km100.toml", theirs.replace("Kinematic Mirror Mount", "My mirror mount"))?
+        std.sys.write_text("$dir/library/parts/bad.toml", "nonsense")?
+        let bom = Cmd.Bom { path: "testdata/crowded.labsetup", out: "" }
+        let own = run_with(bom, lab_catalog.Folders { library: "$dir/library" })
+        assert own.err.contains("library: ") && own.err.contains("bad.toml")
+        assert own.out.contains("My mirror mount")
+        assert !run(.Bom { path: "testdata/crowded.labsetup", out: "" }).out.contains("My mirror mount")
+    }
+}
+
+priv fn said_line(a: Vec<str>) -> str { try { if parse(a)? is .Live { pid, line } { "${pid ?? 0} $line" } else { "?" } } catch { UsageError { text } => text } }
+
+test "live settings are read as labsetup-cli reads them" {
+    assert said_line(["live", "place", "--part", "12", "--platform", "1", "--hole", "[3,4]", "--turn-deg", "45", "--flip", "true", "--pid", "9", "--doc", "3"]) == "9 {\"args\":{\"flip\":true,\"hole\":[3,4],\"part\":\"12\",\"platform\":1,\"turn_deg\":45},\"cmd\":\"place\",\"doc\":\"3\",\"v\":1}"
+    assert said_line(["live", "rename", "--node", "4", "--name", "true", "--json", "{\"node\":5}"]) == "0 {\"args\":{\"name\":\"true\",\"node\":5},\"cmd\":\"rename\",\"v\":1}"
+    assert parse(["live", "place", "--help"])? is .LiveHelp && parse(["mcp"])? is .Mcp && parse(["agents", "status"])? is .Agents(_)
+}
+
+test "live and mcp ask the window through its pipe, and tell when there is none" {
+    provide { std.sys.Host, lab_pipe.Os, std.tasks.PoolTasks } {
+        let gone: u64 = 4294967
+        let r = live(.Some(gone), "{}")
+        assert r.code == 2 && r.err == "optotable-cli: $NOT_RUNNING\n"
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"optotable_status\",\"arguments\":{\"pid\":PID}}}"
+        assert mcp_turn(call.replace("PID", "$gone")).contains("\"isError\":true") && mcp_turn(call.replace("PID", "$gone")).contains("OptoTable isn't running")
+        assert (try pick_window(.None, [])).ok().is_none() && pick_window(.None, [(5, "a")])? == "a" && pick_window(.Some(6u64), [])? == lab_pipe.pipe_name(6)
+        let many = try { pick_window(.None, [(5, "a"), (6, "b")])? } catch { UsageError { text } => text }
+        assert many == "several OptoTable windows are running, pick one with --pid:\npid 5\npid 6"
+        let pid = lab_pipe.process_number()
+        let name = lab_pipe.pipe_name(pid)
+        scope {
+            let window = fork {
+                provide { std.sys.Host } {
+                    let s = try { lab_pipe.open_server(name)? } catch { _ => lab_pipe.Server {} }
+                    let seen: u64 = 0
+                    let turns: u64 = 0
+                    while seen < 3 && turns < 6000 {
+                        for l in s.poll() { seen += 1; s.answer(l.0, "{\"ok\":${l.1 != "bad"}}\n") }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        turns += 1
+                    }
+                    for i in 0..50 { let _ = s.poll(); std.sys.Clock.sleep(std.time.millis(1)) }
+                    s.close()
+                    seen
+                }
+            }
+            for i in 0..200 { if lab_pipe.windows().any({ w => w.0 == pid }) { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            let good = live(.Some(pid), "good")
+            let bad = live(.Some(pid), "bad")
+            let said = mcp_turn(call.replace("PID", "$pid"))
+            assert window.join().ok() == .Some(3)
+            assert good.code == 0 && good.out == "{\"ok\":true}\n" && bad.code == 1 && said.contains("{\\\"ok\\\":true}") && !said.contains("\"isError\":true")
+        }
+    }
+}
+
+test "agents install, status and uninstall change only the entry of this program" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let all = lab_agent.known_agents("$at/home", "$at/roaming", "$at/local/hermes")
+        std.sys.Fs.make_dir_all("$at/home/.claude")?
+        let file = "$at/home/.claude.json"
+        let was = "{\"theme\":\"dark\",\"mcpServers\":{\"mine\":{\"command\":\"mine.exe\"}}}"
+        std.sys.Fs.write(file, std.bytes.of_str(was))?
+        assert agents("status", "C:\\optotable-cli.exe", all).out.starts_with("Claude Code: not set\nClaude desktop app: not found\n")
+        let r = agents("install", "C:\\optotable-cli.exe", all)
+        assert r.code == 0 && r.out.starts_with("Claude Code: added\n") && r.out.contains("Other MCP-capable agents: add this to their MCP config:\n{")
+        assert agents("status", "C:\\optotable-cli.exe", all).out.starts_with("Claude Code: set\n")
+        let now = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+        // The form is the one that LabSetup 0.0.27 wrote; only the names are new.
+        assert now.get_view("mcpServers") is .Some(m) && m.len() == 2 && m.get_view("optotable") is .Some(l) && l.encode() == "{\"command\":\"C:\\\\optotable-cli.exe\",\"args\":[\"mcp\"]}"
+        assert parse(["mcp"])? is .Mcp
+        assert agents("uninstall", "C:\\optotable-cli.exe", all).out.starts_with("Claude Code: removed\n")
+        assert std.json.Value.parse(std.sys.Fs.read_text(file)?)?.encode() == std.json.Value.parse(was)?.encode()
+        // One that is damaged is told and left as it is.
+        std.sys.Fs.write(file, std.bytes.of_str("{"))?
+        let bad = agents("install", "C:\\optotable-cli.exe", all)
+        assert bad.code == 1 && bad.out.starts_with("Claude Code: failed") && std.sys.Fs.read_text(file)? == "{"
+    }
+}
+
+test "a project of an older version is read, and info tells its format" {
+    provide { std.sys.Host } {
+        let r = run(.Info { path: "testdata/demo_v1.json" })
+        assert r.code == 0 && r.out.contains("migrated from format 1")
+        assert run(.Validate { path: "testdata/demo_v1.json", physics: false }).err == "testdata/demo_v1.json: Converted from an older format.\n"
+    }
+}
+
+test "the made-up big rooms are those of LabSetup" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let theirs = lab_core.Document.from_json(std.sys.Fs.read_text("testdata/room-57.json")?)?.doc
+        let ours = lab_view.big_room(parts, 57)
+        assert ours.nodes.len() == 57 && ours.next_id == theirs.next_id && ours.platforms == theirs.platforms && ours.room == theirs.room
+        for i in 0..57u64 {
+            let a = ours.nodes[i].clone()
+            let b = theirs.nodes[i].clone()
+            assert (a.position.sub(b.position)).length() < 1e-9 && (a.rotation.x - b.rotation.x).abs() + (a.rotation.y - b.rotation.y).abs() + (a.rotation.z - b.rotation.z).abs() + (a.rotation.w - b.rotation.w).abs() < 1e-9
+            a.position = b.position
+            a.rotation = b.rotation
+            // The slide of a post is worked out from the height of the beam.
+            if a.attach is .Mate { self_conn, parent_conn, slide, twist } && b.attach is .Mate { slide: s, .. } && (slide - s).abs() < 1e-9 { a.attach = .Mate { self_conn: self_conn.clone(), parent_conn: parent_conn.clone(), slide: s, twist } }
+            assert a == b
+        }
+        // Every laser reaches its detector when nothing blocks it.
+        let big = lab_view.big_room(parts, 1000)
+        let t = lab_optics.trace_document(big, parts)
+        let ends: u64 = 0
+        for s in t.segments { if s.hit is .Some(h) && big.node(h.node) is .Some(n) && n.part == "thorlabs:PDA36A/M" { ends += 1 } }
+        assert big.nodes.len() == 1000 && ends == 10
+    }
+}

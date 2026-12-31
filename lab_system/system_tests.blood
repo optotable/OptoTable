@@ -1,0 +1,51 @@
+namespace lab_system
+
+priv fn named(all: [(str, str)], name: str) -> str { for e in all { if e.0 == name { return e.1.clone() } }; "" }
+
+test "each system has its own folders, and a named folder wins on all of them" {
+    let env: [(str, str); 4] = [("APPDATA", "C:\\Users\\ann\\AppData\\Roaming"), ("LOCALAPPDATA", "C:\\Users\\ann\\AppData\\Local"), ("USERPROFILE", "C:\\Users\\ann"), ("HOME", "/home/ann")]
+    let w = System.Windows.places({ n => named(env, n) })
+    assert w.data == "C:/Users/ann/AppData/Roaming/LabSetup-Blood" && w.config == w.data && w.cache == "C:/Users/ann/AppData/Local/LabSetup-Blood" && w.theirs == "C:/Users/ann/AppData/Roaming/LabSetup"
+    let l = System.Linux.places({ n => named(env, n) })
+    assert l.data == "/home/ann/.local/share/labsetup-blood" && l.config == "/home/ann/.config/labsetup-blood" && l.cache == "/home/ann/.cache/labsetup-blood" && l.theirs == ""
+    let m = System.MacOs.places({ n => named(env, n) })
+    assert m.data == "/home/ann/Library/Application Support/LabSetup-Blood" && m.config == m.data && m.cache == "/home/ann/Library/Caches/LabSetup-Blood"
+    assert System.Windows.agent_places({ n => named(env, n) }).2 == "C:\\Users\\ann\\AppData\\Local/hermes" && System.Linux.agent_places({ n => named(env, n) }).1 == "/home/ann/.config" && System.MacOs.agent_places({ n => named(env, n) }).1 == "/home/ann/Library/Application Support" && System.MacOs.agent_places({ n => named(env, n) }).2 == "/home/ann/.hermes"
+    // XDG: a folder counts only with its whole path.
+    let xdg: [(str, str); 4] = [("HOME", "/home/ann"), ("XDG_DATA_HOME", "/data"), ("XDG_CONFIG_HOME", "here"), ("LABSETUP_BLOOD_CACHE", "/tmp/c")]
+    let x = System.Linux.places({ n => named(xdg, n) })
+    assert x.data == "/data/labsetup-blood" && x.config == "/home/ann/.config/labsetup-blood" && x.cache == "/tmp/c"
+    for s in [System.Windows, System.Linux, System.MacOs] {
+        let own = s.places({ n => if n == "LABSETUP_BLOOD_DATA" { "/d" } else { "" } })
+        assert own.data == "/d" && own.config == "/d" && own.cache == ""
+        assert s.places({ _ => "" }) == Places {}
+    }
+}
+
+test "paths, keys and programs have the form of their system" {
+    assert System.Windows.shown("C:/a/b") == "C:\\a\\b" && System.Windows.plain("C:\\a\\b") == "C:/a/b"
+    // A backslash is a letter of a name here.
+    for s in [System.Linux, System.MacOs] { assert s.shown("/a/b") == "/a/b" && s.plain("/a/b\\c") == "/a/b\\c" }
+    assert System.MacOs.keys("Ctrl+Shift+S") == "Cmd+Shift+S" && System.MacOs.keys("Alt+arrows, Ctrl: x") == "Option+arrows, Cmd: x"
+    assert !System.MacOs.has_del() && System.Windows.has_del() && System.Linux.has_del()
+    assert System.Windows.keys("Ctrl+S") == "Ctrl+S" && System.Linux.keys("Ctrl+S") == "Ctrl+S"
+    assert System.Windows.program(CLI) == "optotable-cli.exe" && System.Linux.program(APP) == "optotable"
+    assert System.Windows.same("C:/A", "c:/a") && System.MacOs.same("/A", "/a") && !System.Linux.same("/A", "/a")
+    assert System.Windows.error_text(112) == "Windows error 112" && System.Linux.error_text(28) == "Linux error 28"
+    assert System.Windows.is_held(32) && !System.Linux.is_held(32)
+}
+
+test "the version is the same in the manifests of the programs, and higher than that of the Rust LabSetup" {
+    provide { std.sys.Host } {
+        for p in ["lab_app", "lab_cli"] { assert std.sys.Fs.read_text("$p/package.blood")?.contains("    version: \"$VERSION\"\n") }
+        let parts = [std.num.parse_u64(x)? for x in std.text.split(VERSION, ".")]
+        assert parts.len() == 3 && parts[0] == 0 && (parts[1], parts[2]) > (0u64, 27u64)
+        // What people see first when they open What's New.
+        assert std.sys.Fs.read_text("library/CHANGELOG.md")?.contains("## v$VERSION\n")
+    }
+}
+
+test "the running program knows where it is" {
+    let p = provide { std.sys.Host } { own_path() }
+    assert p != "" && !(here() != .Windows && !p.starts_with("/"))
+}

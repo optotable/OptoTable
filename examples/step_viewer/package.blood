@@ -1,0 +1,19 @@
+/// A small program made of OptoTable's libraries. It knows nothing of OptoTable itself.
+Package {
+    name: "step_viewer"
+    version: "0.1.0"
+    entry: "step_viewer.main"
+    caps: [.Fs, .Env, .Process, .Stdio, .Scheduler]
+    test_caps: [.Fs, .Env, .Process, .Stdio, .Scheduler, .Random, .Clock]
+    deps: [
+        Dep { name: "lab_geom", source: .Path { path: "../../lab_geom" } }
+        Dep { name: "lab_step", source: .Path { path: "../../lab_step" } }
+        Dep { name: "lab_render", source: .Path { path: "../../lab_render" }, caps: [.Scheduler] }
+        Dep { name: "lab_widgets", source: .Path { path: "../../lab_widgets" }, allow_ffi: true }
+        Dep { name: "lab_dialogs", source: .Path { path: "../../lab_dialogs" }, caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lab_system", source: .Path { path: "../../lab_system" }, caps: [.Env, .Fs] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

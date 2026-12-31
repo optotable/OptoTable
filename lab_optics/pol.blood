@@ -1,0 +1,107 @@
+namespace lab_optics
+
+/// Polarization of a beam. Angles count from the lab horizontal, counter-clockwise as the receiver
+/// sees it; positive ellipticity is right-handed. The complex field is `re + i im`.
+@derive(Copy, Eq)
+pub struct Field { re: math.DVec3, im: math.DVec3 }
+
+const ZERO3: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+const UP: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+pub fn Field.power(f: Field) -> f64 { f.re.length_sq() + f.im.length_sq() }
+pub fn Field.scale(f: Field, k: f64) -> Field { Field { re: f.re.scale(k), im: f.im.scale(k) } }
+/// Times i, as on reflection from a symmetric splitter.
+pub fn Field.phase_i(f: Field) -> Field { Field { re: f.im.neg(), im: f.re } }
+fn Field.turned(f: Field, q: math.DQuat) -> Field { Field { re: q.mul_vec3(f.re), im: q.mul_vec3(f.im) } }
+
+/// Azimuth of the long axis, 0 to 180, and ellipticity, -45 to 45, in degrees.
+@derive(Copy, Eq)
+pub struct Polarization { azimuth_deg: f64 = 0.0, ellipticity_deg: f64 = 0.0 }
+
+pub fn Polarization.label(p: Polarization) -> str {
+    let psi = std.text.fmt_f64_fixed(p.azimuth_deg.round().rem_euclid(180.0), 0)
+    let chi = p.ellipticity_deg
+    if chi.abs() > 44.5 { return if chi > 0.0 { "Circular R" } else { "Circular L" } }
+    if chi.abs() < 0.5 { "Linear $psi°" } else { "Elliptical $psi°, ${std.text.fmt_f64_fixed(chi, 0)}°" }
+}
+
+/// The level direction across a beam; a vertical beam uses `fallback`.
+pub fn horizontal(dir: math.DVec3, fallback: math.DVec3) -> math.DVec3 {
+    let h = UP.cross(dir)
+    if h.length() >= 1e-9 { return h.normalize_or_zero() }
+    fallback.sub(dir.scale(fallback.dot(dir))).normalize_or_zero()
+}
+
+/// A field of power 1 in state `p` for a beam along `dir` with horizontal `h`.
+pub fn field_from(p: Polarization, dir: math.DVec3, h: math.DVec3) -> Field {
+    let v = dir.cross(h)
+    let a = std.f64.sin_cos(lab_core.to_radians(p.azimuth_deg))
+    let b = std.f64.sin_cos(lab_core.to_radians(p.ellipticity_deg))
+    Field { re: h.scale(a.1 * b.1).add(v.scale(a.0 * b.1)), im: h.scale(a.0 * b.0).add(v.scale(-a.1 * b.0)) }
+}
+
+pub fn polarization_of(f: Field, dir: math.DVec3, h: math.DVec3) -> Polarization {
+    let v = dir.cross(h)
+    let xr = f.re.dot(h)
+    let xi = f.im.dot(h)
+    let yr = f.re.dot(v)
+    let yi = f.im.dot(v)
+    let s0 = xr * xr + xi * xi + yr * yr + yi * yi
+    let s1 = xr * xr + xi * xi - yr * yr - yi * yi
+    let s2 = 2.0 * (xr * yr + xi * yi)
+    let s3 = 2.0 * (xi * yr - xr * yi)
+    let psi = lab_core.to_degrees(0.5 * std.f64.atan2(s2, s1)).rem_euclid(180.0)
+    if psi > 180.0 - 1e-9 { psi = 0.0 }
+    let chi = if s0 > 0.0 { 0.5 * std.f64.asin((s3 / s0).clamp(-1.0, 1.0)) } else { 0.0 }
+    Polarization { azimuth_deg: psi, ellipticity_deg: lab_core.to_degrees(chi) }
+}
+
+priv fn flip(e: math.DVec3, n: math.DVec3) -> math.DVec3 { n.scale(2.0 * e.dot(n)).sub(e) }
+
+/// Reflection from a mirror with unit normal `n`.
+pub fn mirror(f: Field, n: math.DVec3) -> Field { Field { re: flip(f.re, n), im: flip(f.im, n) } }
+
+/// The axis of a plate at `angle_deg` from the lab horizontal, across the beam direction `d`.
+pub fn plate_axis(n: math.DVec3, frame_x: math.DVec3, angle_deg: f64, d: math.DVec3) -> math.DVec3 {
+    let hn = horizontal(n, frame_x)
+    let a = std.f64.sin_cos(lab_core.to_radians(angle_deg))
+    let axis = hn.scale(a.1).add(n.cross(hn).scale(a.0))
+    axis.sub(d.scale(axis.dot(d))).normalize_or_zero()
+}
+
+/// A wave plate: the slow axis lags by `retardance`.
+pub fn waveplate(f: Field, d: math.DVec3, fast: math.DVec3, retardance: f64) -> Field {
+    let s = d.cross(fast)
+    let sr = f.re.dot(s)
+    let si = f.im.dot(s)
+    let a = std.f64.sin_cos(retardance)
+    Field {
+        re: fast.scale(f.re.dot(fast)).add(s.scale(sr * a.1 - si * a.0)),
+        im: fast.scale(f.im.dot(fast)).add(s.scale(sr * a.0 + si * a.1)),
+    }
+}
+
+priv fn project(f: Field, x: math.DVec3) -> Field { Field { re: x.scale(f.re.dot(x)), im: x.scale(f.im.dot(x)) } }
+
+/// A polarizing splitter: the part that goes through, then the part that reflects.
+pub fn pbs(f: Field, d: math.DVec3, n: math.DVec3) -> (Field, Field) {
+    let s = d.cross(n)
+    if s.length() < 1e-9 { return (f, Field { re: ZERO3, im: ZERO3 }) }
+    let r = project(f, s.normalize_or_zero())
+    (Field { re: f.re.sub(r.re), im: f.im.sub(r.im) }, r)
+}
+
+pub fn polarizer(f: Field, d: math.DVec3, n: math.DVec3, frame_x: math.DVec3, angle_deg: f64) -> Field {
+    project(f, plate_axis(n, frame_x, angle_deg, d))
+}
+
+/// A Faraday isolator: passes forward, blocks the way back.
+pub fn isolator(f: Field, d: math.DVec3, n: math.DVec3, frame_x: math.DVec3, angle_deg: f64) -> Field {
+    let a = plate_axis(n, frame_x, angle_deg, d)
+    let b = plate_axis(n, frame_x, angle_deg + 45.0, d)
+    let forward = d.dot(n) >= 0.0
+    let g = project(f, if forward { a } else { b })
+    let t = std.f64.sin_cos(std.f64.PI / 4.0)
+    let turned = Field { re: g.re.scale(t.1).add(n.cross(g.re).scale(t.0)), im: g.im.scale(t.1).add(n.cross(g.im).scale(t.0)) }
+    project(turned, if forward { b } else { a })
+}

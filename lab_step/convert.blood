@@ -1,0 +1,122 @@
+/// STEP files become meshes: read, cut into triangles, coloured and turned upright.
+namespace lab_step
+
+/// How a STEP file is taken in.
+pub struct Wish {
+    /// The file has its y axis up, as SolidWorks and so Thorlabs write it. If not, z is up.
+    y_up: bool = true
+    fine: Fine = Fine {}
+    /// The look of faces without a colour. Black anodized when left out.
+    coat: Option<Coat> = .None
+}
+
+/// More triangles than this are not kept; the file is cut again with larger pieces.
+priv const MOST_TRIANGLES: u64 = 150000
+
+/// A mesh made from a STEP file, with one entry for each colour.
+pub struct Made {
+    pub name: str
+    pub coats: Vec<Coat>
+    pub parts: Vec<(u64, lab_geom.Mesh)>
+    /// False when the file has no colours at all.
+    pub coloured: bool
+    pub faces: u64
+    pub solids: u64
+    pub skipped: Vec<str>
+    /// The angle that was used in the end.
+    pub turn: f64
+}
+
+pub fn Made.triangles(m: Made) -> u64 { let n: u64 = 0; for p in m.parts { n += p.1.triangle_count() }; n }
+
+/// The lowest and the highest place of all parts.
+pub fn Made.bounds(m: Made) -> (math.DVec3, math.DVec3) { bounds_of(m.parts) }
+
+priv fn bounds_of(parts: [(u64, lab_geom.Mesh)]) -> (math.DVec3, math.DVec3) {
+    let out = (math.DVec3.ZERO, math.DVec3.ZERO)
+    let first = true
+    for p in parts {
+        if p.1.points.len() == 0 { continue }
+        let b = p.1.bounds()
+        out = if first { b } else { (out.0.min(b.0), out.1.max(b.1)) }
+        first = false
+    }
+    out
+}
+
+/// The mesh as the bytes of a GLB file, with one level of detail.
+pub fn Made.glb(m: Made) -> Vec<u8> { write_glb(m.coats, [m.parts.clone()]) }
+
+/// A conversion in small steps, so that a window can show how far it is and stop it.
+pub struct Conversion { priv work: Work, priv wish: Wish, priv turns: Vec<f64> }
+
+/// The smallest pieces that `start` takes: millimetres between a piece and the true shape, and radians that it may bend.
+/// Smaller ones would give millions of triangles for one round face.
+pub const LEAST_GAP: f64 = 0.001
+pub const LEAST_TURN: f64 = 0.01
+
+pub fn start(bytes: [u8], move wish: Wish) -> Conversion fails { StepError } {
+    // Written so that a value that is not a number is refused too.
+    if !(wish.fine.gap >= LEAST_GAP && wish.fine.gap.is_finite()) { fail StepError { text: "The gap must be a number from $LEAST_GAP mm, not ${wish.fine.gap}." } }
+    if !(wish.fine.turn >= LEAST_TURN && wish.fine.turn.is_finite()) { fail StepError { text: "The turn must be a number from $LEAST_TURN rad, not ${wish.fine.turn}." } }
+    let work = open(bytes)?
+    // Larger pieces for files with very many triangles.
+    let turns: Vec<f64> = [t for t in [0.5f64, 0.3, 0.2] if t > wish.fine.turn]
+    Conversion { work: move work, wish: move wish, turns: move turns }
+}
+
+/// Does the next small step. False when the mesh is ready.
+pub fn Conversion.next(mut c: Conversion) -> bool fails { StepError } {
+    let more = c.work.next(c.wish.fine)?
+    if more && (c.work.at % 64 != 0 || c.work.triangles() <= MOST_TRIANGLES || c.turns.len() == 0) { return true }
+    if c.turns.len() > 0 && c.work.triangles() > MOST_TRIANGLES {
+        c.wish.fine.turn = c.turns.pop() ?? 0.5
+        c.work.restart()
+        return true
+    }
+    more
+}
+
+/// How many faces are done.
+pub fn Conversion.done(c: Conversion) -> u64 { c.work.at }
+
+/// How much is done, from 0 to 1.
+pub fn Conversion.progress(c: Conversion) -> f64 { c.work.at.to_f64() / c.work.faces.to_f64().max(1.0) }
+
+/// The coat of a colour in stored values from 0 to 1.
+priv fn coat_of(c: Color) -> Coat {
+    Coat { color: [linear(c.r), linear(c.g), linear(c.b), c.a.to_f32()] }
+}
+priv fn linear(x: f64) -> f32 { let v = x.max(0.0).min(1.0); (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }).to_f32() }
+
+/// Black anodized, for faces without a colour.
+pub const PLAIN: Coat = Coat { color: [0.05, 0.05, 0.05, 1.0], metal: 0.6, rough: 0.45 }
+
+/// The whole mesh. Fails when `next` has not done every face yet.
+pub fn Conversion.finish(mut c: Conversion) -> Made fails { StepError } {
+    if c.work.at < c.work.faces { fail StepError { text: "Only ${c.work.at} of ${c.work.faces} faces are done: call next until it gives false." } }
+    let m = c.work.finish()?
+    let coats: Vec<Coat> = []
+    let parts: Vec<(u64, lab_geom.Mesh)> = []
+    let coloured = true
+    for g in m.groups {
+        if g.mesh.corners.len() == 0 { continue }
+        let coat = if g.color is .Some(k) { coat_of(k) } else { coloured = false; c.wish.coat ?? PLAIN }
+        let k = coats.len()
+        for i in 0..coats.len() { if coats[i] == coat { k = i } }
+        if k == coats.len() { coats.push(coat); parts.push((k, lab_geom.Mesh {})) }
+        let from = parts[k].1.points.len().to_u32()
+        for p in g.mesh.points { parts[k].1.points.push(if c.wish.y_up { math.DVec3.new(p.x, -p.z, p.y) } else { p }) }
+        for p in g.mesh.normals { parts[k].1.normals.push(if c.wish.y_up { math.DVec3.new(p.x, -p.z, p.y) } else { p }) }
+        for i in g.mesh.corners { parts[k].1.corners.push(i + from) }
+    }
+    if parts.len() == 0 { fail StepError { text: if m.skipped.len() > 0 { "No face of this STEP file could be used. ${m.skipped[0]}" } else { "The STEP file has no surfaces." } } }
+    Made { name: m.name.clone(), coats: move coats, parts: move parts, coloured, faces: m.faces, solids: m.solids, skipped: [s.clone() for s in m.skipped], turn: c.wish.fine.turn }
+}
+
+/// Converts the bytes of a STEP file in one go.
+pub fn convert(bytes: [u8], move wish: Wish) -> Made fails { StepError } {
+    let c = start(bytes, move wish)?
+    while c.next()? {}
+    c.finish()?
+}

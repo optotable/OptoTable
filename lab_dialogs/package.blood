@@ -1,0 +1,26 @@
+/// Native open and save dialogs: a copy of Blood's own `ui.desktop` package (MIT, see LICENSE).
+/// It is here only because the original does not link with Windows SDK 26100.
+/// The one changed line and the reason are in docs/BLOOD-NOTES.md. On Linux it uses the programs of the
+/// desktop (linux.blood); for the rest Blood has only a stub there.
+Package {
+    name: "lab_dialogs"
+    version: "0.1.0"
+    src: "."
+    caps: [.Env, .Fs, .Process]
+    deps: [Dep { name: "lab_system", caps: [.Env, .Fs] }]
+    ffi: Ffi {
+        symbols: ["blood_ui_desktop_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link {
+            c_sources: ["mac/desktop_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications"]
+        }
+        linux: Link { c_sources: ["desktop_stub.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        windows: Link {
+            c_sources: ["win/desktop_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            libs: ["shell32", "ole32", "oleaut32", "user32", "uuid"]
+        }
+    }
+}

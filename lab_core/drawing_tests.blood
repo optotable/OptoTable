@@ -1,0 +1,28 @@
+namespace lab_core
+
+test "a 2D page is saved and read with nothing lost" {
+    assert (PageSettings {}).to_json() == ""
+    let p = PageSettings {
+        symbols: true, holes: true, labels: false, margin: 7.5, theme: .BlackWhite, crop: false, arrows: true, wide: false, ratio: 12.5, page: 1
+        parts: [PartEdit { id: 7, dx: 1.5, dy: -2.0, rotation: 90.0, scale: 1.25, hidden: true, label_dx: 3.0, label_dy: 4.0, flip: true, label: "λ/2 \"a\"", label_place: .Left, group: 3 }]
+        notes: [
+            PageNote { text: "a\nb", x: 1.0, y: 2.0, size: 2.0, color: "#ab12cd" }, PageNote { kind: .Arrow, x2: 5.0 }, PageNote { kind: .Dimension, y2: 5.0, text: "gap" }
+            PageNote { shape: .Rect, fill: .Light, dash: true }, PageNote { shape: .Ellipse, fill: .Solid, behind: true }, PageNote { shape: .Line, width: 0.5 }
+            PageNote { shape: .Symbol, symbol: "from a newer version", rotation: 45.0, flip: true }, PageNote { shape: .Beam, wavelength: 532.0, d1: 2.0, d2: 9.0, focus: .Some(0.25), focus_d: 0.5, group: 3 }
+        ]
+        pages: [SheetPage {}, SheetPage { name: "B", area: .Some([1.0, 2.0, 300.0, 200.0]), scale: 5.0 }]
+    }
+    let d = Document.new("a")
+    let h = History {}
+    let _ = h.execute_labeled(mut d, set_drawing(p), "Edit diagram")?
+    assert d.drawing() == p
+    let _ = h.undo(mut d)?
+    assert d.svg_export == "" && d.drawing() == (PageSettings {})
+    // An entry that changes nothing need not be saved, one that belongs to a group must be.
+    assert (PartEdit { id: 1 }).is_neutral() && !(PartEdit { id: 1, group: 2 }).is_neutral() && !(PartEdit { id: 1, group: 2 }).is_edited()
+}
+
+test "a new 2D diagram has no 3D part and shows symbols" {
+    let d = new_diagram()
+    assert d.name == "Untitled" && d.platforms.len() == 0 && d.nodes.len() == 0 && !d.room.walls && d.drawing() == (PageSettings { symbols: true })
+}

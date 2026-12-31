@@ -1,0 +1,53 @@
+/// The sizes of the window, and the colours that only LabSetup has. The others are in lab_widgets.
+/// The numbers are LabSetup's own (crates/lab-ui/ui/theme.slint and chrome.slint).
+namespace lab_app
+
+pub const MENU_H: f32 = 28.0
+pub const TABS_H: f32 = 24.0
+pub const RIBBON_H: f32 = 64.0
+pub const BAR_H: f32 = 36.0
+pub const STATUS_H: f32 = 24.0
+/// Free space around the 2D page.
+pub const PAPER_GAP: f32 = 16.0
+
+pub const LEFT_W: f32 = 260.0
+pub const LEFT_2D_W: f32 = 280.0
+pub const RIGHT_W: f32 = 300.0
+pub const DOCK_H: f32 = 260.0
+/// The row of tabs of a panel.
+pub const TABS_ROW_H: f32 = 34.0
+
+/// The colour of the word that says how many beams there are.
+pub fn beam_ink(t: lab_widgets.Look) -> ui.Color { lab_widgets.paint(if !t.dark { 0xD70015FF } else if t.line > 1.0 { 0xFF6482FF } else { 0xFF375FFF }) }
+
+/// The lines of the handles in the 3D view.
+pub fn handle_ink() -> ui.Color { lab_widgets.paint(0x0A84FFFF) }
+
+/// The path that the Beam profile shows, in the 3D view and in its list, and the places of the Beam Camera.
+pub fn path_ink() -> ui.Color { lab_widgets.paint(0xFFD60AFF) }
+pub fn pin_ink() -> ui.Color { lab_widgets.paint(0xFF9F0AFF) }
+/// Apertures that the beam leaves room in.
+pub fn cap_ink() -> ui.Color { lab_widgets.paint(0x9AA3B2FF) }
+
+/// The colours of the other ways of "Overlay all".
+pub fn overlay_ink(i: u64) -> ui.Color { let all: [u32; 7] = [0x39C5E0FF, 0xFF5FA2FF, 0x5FD38DFF, 0xFFB340FF, 0xA0A8FFFF, 0xE0E05FFF, 0xFF7B5FFF]; lab_widgets.paint(all[i % 7]) }
+
+/// The colour of a wavelength, lighter, so that violet and deep red can be read on a dark panel.
+pub fn ray_ink(nm: f64) -> ui.Color {
+    let c = lab_draw.wavelength_color(nm)
+    lab_widgets.paint(lighter(c.r) * 0x1000000 + lighter(c.g) * 0x10000 + lighter(c.b) * 0x100 + 0xFF)
+}
+priv fn lighter(x: u8) -> u32 { (x.to_f64() + (255.0 - x.to_f64()) * 0.35).to_u32() }
+
+/// A colour as SVG writes it.
+pub fn svg_ink(c: ui.Color) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for x in [c.r, c.g, c.b] {
+        let v = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+        let b = std.f32.round(v.clamp(0.0, 1.0) * 255.0).to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    move out
+}

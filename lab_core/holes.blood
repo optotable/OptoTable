@@ -1,0 +1,227 @@
+namespace lab_core
+
+@derive(Copy, Eq)
+pub enum Thread { M4, M6, Unc8_32, Unc1_4_20 }
+
+pub fn Thread.label(t: Thread) -> str {
+    match t { .M4 => "M4", .M6 => "M6", .Unc8_32 => "8-32", .Unc1_4_20 => "1/4-20" }
+}
+
+/// Outer diameter of the thread, used to draw the hole.
+pub fn Thread.diameter(t: Thread) -> f64 {
+    match t { .M4 => 4.0, .M6 => 6.0, .Unc8_32 => 0.164 * INCH, .Unc1_4_20 => 0.25 * INCH }
+}
+
+pub fn Thread.radius(t: Thread) -> f64 { t.diameter() / 2.0 }
+
+/// Where hole number (0, 0) sits.
+@derive(Copy, Eq)
+pub enum GridOrigin { Auto, At(math.DVec2) }
+
+@derive(Copy, Eq)
+pub enum ZoneShape {
+    Rect { center: math.DVec2, size: math.DVec2 }
+    Circle { center: math.DVec2, radius: f64 }
+}
+
+/// The most zones that a table can have.
+pub const MAX_ZONES: u64 = 16
+
+/// An area of the top surface without holes.
+@derive(Eq)
+pub struct ExclusionZone { name: str, shape: ZoneShape }
+
+pub fn ZoneShape.distance(z: ZoneShape, p: math.DVec2) -> f64 {
+    match z {
+        .Rect { center, size } => {
+            let h = size.scale(0.5)
+            let ring: Vec<math.DVec2> = [
+                math.DVec2.new(center.x - h.x, center.y - h.y), math.DVec2.new(center.x + h.x, center.y - h.y),
+                math.DVec2.new(center.x + h.x, center.y + h.y), math.DVec2.new(center.x - h.x, center.y + h.y),
+            ]
+            lab_geom.distance_to_region(ring, p)
+        }
+        .Circle { center, radius } => (p.distance(center) - radius).max(0.0)
+    }
+}
+
+@derive(Eq)
+pub struct HoleGrid {
+    pitch: math.DVec2
+    thread: Thread
+    /// Least distance from a hole centre to the edge.
+    margin: f64
+    origin: GridOrigin = .Auto
+    exclusions: Vec<ExclusionZone> = []
+}
+
+/// M6 holes on 25 mm centres.
+pub fn HoleGrid.metric() -> HoleGrid { HoleGrid { pitch: math.DVec2.splat(25.0), thread: .M6, margin: 12.5 } }
+
+/// 1/4-20 holes on 1 inch centres.
+pub fn HoleGrid.imperial() -> HoleGrid { HoleGrid { pitch: math.DVec2.splat(INCH), thread: .Unc1_4_20, margin: 0.5 * INCH } }
+
+/// The lasting identity of a hole, counted from the grid origin.
+@derive(Copy, Eq)
+pub struct LatticeIndex { i: i64, j: i64 }
+
+/// A hole's label on screen: row letter and column number, such as C14. Both count from 0 here.
+@derive(Copy, Eq)
+pub struct HoleRef { col: u64, row: u64 }
+
+/// 0 is A, 25 is Z, 26 is AA.
+pub fn letters(n: u64) -> str {
+    let rest = n + 1
+    let out = ""
+    while rest > 0 {
+        rest -= 1
+        let c = std.text.from_scalar(65 + (rest % 26).to_u32())
+        out = "$c$out"
+        rest = rest / 26
+    }
+    move out
+}
+
+pub fn HoleRef.text(h: HoleRef) -> str { "${letters(h.row)}${h.col + 1}" }
+
+/// Reads a label such as "C14" or "aa3".
+pub fn HoleRef.parse(text: str) -> Option<HoleRef> {
+    let split: u64 = 0
+    while split < text.len() && std.text.is_ascii_alpha(text.byte(split)) { split += 1 }
+    if split == 0 || split > 7 || split == text.len() { return .None }
+    let n: u64 = 0
+    let a: u8 = 'A'
+    for k in 0..split { n = n * 26 + (std.text.ascii_upper(text.byte(k)) - a).to_u64() + 1 }
+    let col = text[split..].parse_u64() ?? 0
+    if col == 0 || col > 4294967296 || n - 1 > 4294967295 { return .None }
+    .Some(HoleRef { col: col - 1, row: n - 1 })
+}
+
+/// The holes that exist on one platform.
+pub struct HoleSet {
+    origin: math.DVec2 = math.DVec2.ZERO
+    pitch: math.DVec2 = math.DVec2.ZERO
+    thread_radius: f64 = 0.0
+    first: LatticeIndex = LatticeIndex { i: 0, j: 0 }
+    cols: u64 = 0
+    rows: u64 = 0
+    exists: Vec<bool> = []
+    count: u64 = 0
+}
+
+pub fn HoleSet.len(s: HoleSet) -> u64 { s.count }
+
+pub fn HoleSet.contains_label(s: HoleSet, h: HoleRef) -> bool {
+    h.col < s.cols && h.row < s.rows && s.exists[h.row * s.cols + h.col]
+}
+
+pub fn HoleSet.position(s: HoleSet, at: LatticeIndex) -> math.DVec2 {
+    math.DVec2.new(s.origin.x + at.i.to_f64() * s.pitch.x, s.origin.y + at.j.to_f64() * s.pitch.y)
+}
+
+/// The label of a grid point inside the grid's range, whether or not a hole is there.
+pub fn HoleSet.label(s: HoleSet, at: LatticeIndex) -> Option<HoleRef> {
+    let col = at.i - s.first.i
+    let row = at.j - s.first.j
+    if col < 0 || row < 0 || col >= s.cols.to_i64() || row >= s.rows.to_i64() { return .None }
+    .Some(HoleRef { col: col.to_u64(), row: row.to_u64() })
+}
+
+pub fn HoleSet.contains(s: HoleSet, at: LatticeIndex) -> bool { if s.label(at) is .Some(h) { s.contains_label(h) } else { false } }
+
+pub fn HoleSet.index_of(s: HoleSet, h: HoleRef) -> LatticeIndex {
+    LatticeIndex { i: s.first.i + h.col.to_i64(), j: s.first.j + h.row.to_i64() }
+}
+
+/// Where the hole with this label is, only if it exists.
+pub fn HoleSet.hole_at(s: HoleSet, h: HoleRef) -> Option<math.DVec2> {
+    if s.contains_label(h) { .Some(s.position(s.index_of(h))) } else { .None }
+}
+
+/// The nearest hole; the smallest row, then column, when several are as near.
+pub fn HoleSet.nearest(s: HoleSet, p: math.DVec2) -> Option<LatticeIndex> {
+    let best: f64 = std.f64.INFINITY
+    let found: Option<LatticeIndex> = .None
+    for row in 0..s.rows {
+        for col in 0..s.cols {
+            if !s.exists[row * s.cols + col] { continue }
+            let at = s.index_of(HoleRef { col, row })
+            let d = s.position(at).distance_sq(p)
+            if d < best {
+                best = d
+                found = .Some(at)
+            }
+        }
+    }
+    found
+}
+
+/// "1,716 holes · 48 × 36 grid", or "No holes".
+pub fn HoleSet.summary(s: HoleSet) -> str {
+    if s.count == 0 { return "No holes" }
+    let noun = if s.count == 1 { "hole" } else { "holes" }
+    "${format_count(s.count)} $noun · ${s.cols} × ${s.rows} grid"
+}
+
+priv const EPS_KEEP: f64 = 1e-6
+
+priv fn axis_origin(lo: f64, hi: f64, pitch: f64, margin: f64) -> f64 {
+    let usable = (hi - lo) - 2.0 * margin
+    if usable < -EPS_KEEP { return (lo + hi) / 2.0 }
+    let n = (usable / pitch + 1e-9).floor() + 1.0
+    lo + ((hi - lo) - (n - 1.0) * pitch) / 2.0
+}
+
+/// Where hole (0, 0) sits for an outline with these bounds.
+pub fn lattice_origin(grid: HoleGrid, bounds: (math.DVec2, math.DVec2)) -> math.DVec2 {
+    match grid.origin {
+        .At(p) => p
+        .Auto => math.DVec2.new(
+            axis_origin(bounds.0.x, bounds.1.x, grid.pitch.x, grid.margin),
+            axis_origin(bounds.0.y, bounds.1.y, grid.pitch.y, grid.margin),
+        )
+    }
+}
+
+/// First and last column and row that can hold a hole: `(i0, i1, j0, j1)`.
+pub fn candidate_range(grid: HoleGrid, bounds: (math.DVec2, math.DVec2)) -> (i64, i64, i64, i64) {
+    let o = lattice_origin(grid, bounds)
+    let c = grid.margin
+    (
+        ((bounds.0.x + c - o.x) / grid.pitch.x - 1e-9).ceil().to_i64(),
+        ((bounds.1.x - c - o.x) / grid.pitch.x + 1e-9).floor().to_i64(),
+        ((bounds.0.y + c - o.y) / grid.pitch.y - 1e-9).ceil().to_i64(),
+        ((bounds.1.y - c - o.y) / grid.pitch.y + 1e-9).floor().to_i64(),
+    )
+}
+
+pub fn range_len(first: i64, last: i64) -> u64 { if last < first { 0 } else { (last - first + 1).to_u64() } }
+
+/// The holes of a platform. A point holds a hole when it is inside the outline, at least the
+/// margin from its edge, and its whole thread is outside every zone.
+pub fn compute_holes(p: Platform) -> HoleSet fails { PlatformError } {
+    let .Some(grid) = p.hole_grid else { return HoleSet {} }
+    let path = p.outline.flatten()?
+    let bounds = p.outline.bounds()
+    validate_grid(grid, bounds)?
+    let r = candidate_range(grid, bounds)
+    let set = HoleSet {
+        origin: lattice_origin(grid, bounds), pitch: grid.pitch, thread_radius: grid.thread.radius(),
+        first: LatticeIndex { i: r.0, j: r.2 }, cols: range_len(r.0, r.1), rows: range_len(r.2, r.3),
+    }
+    if set.cols == 0 || set.rows == 0 { return HoleSet { cols: 0, rows: 0, ..set } }
+    let keep_edge = grid.margin - EPS_KEEP
+    let keep_zone = set.thread_radius - EPS_KEEP
+    for row in 0..set.rows {
+        for col in 0..set.cols {
+            let q = set.position(set.index_of(HoleRef { col, row }))
+            let here = lab_geom.point_in_polygon(path, q) && lab_geom.distance_to_boundary(path, q) >= keep_edge
+            if here {
+                for z in grid.exclusions { if z.shape.distance(q) < keep_zone { here = false } }
+            }
+            set.exists.push(here)
+            if here { set.count += 1 }
+        }
+    }
+    move set
+}

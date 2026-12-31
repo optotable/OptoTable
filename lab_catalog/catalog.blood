@@ -1,0 +1,330 @@
+namespace lab_catalog
+
+/// Where a part definition came from.
+@derive(Copy, Eq)
+pub enum Origin {
+    BuiltIn
+    User
+    /// From the library of the user's own LabSetup, which is only read.
+    LabSetup
+    /// Came with the open project.
+    Project
+}
+
+struct Entry { origin: Origin, words: Vec<str> }
+
+/// The part library, sorted by category and then name.
+pub struct Catalog { parts: lab_core.Parts = lab_core.Parts {}, entries: Vec<Entry> = [] }
+
+pub struct Warning { path: str, message: str }
+
+/// Why a part definition was not read.
+@derive(Eq, Show)
+pub struct PartError { text: str }
+
+priv fn bad(text: str) -> PartError { PartError { text: "The part definition is invalid: $text." } }
+
+priv fn need_text(t: toml.Value, key: str) -> str fails { PartError } {
+    let .Some(s) = t.get_str(key) else { fail bad("missing field `$key`") }
+    s
+}
+
+priv fn number_of(v: toml.Value) -> Option<f64> {
+    match v { .Float(x) => .Some(x), .Int(i) => .Some(i.to_f64()), _ => .None }
+}
+
+priv fn number_at(t: toml.Value, key: str) -> f64 fails { PartError } {
+    if t is .Table { entries } {
+        for e in entries { if e.key == key && number_of(e.value) is .Some(x) { return x } }
+    }
+    fail bad("`$key` is not a number")
+}
+
+priv fn point(t: toml.Value, key: str) -> math.DVec3 fails { PartError } {
+    if t is .Table { entries } {
+        for e in entries {
+            if e.key == key && e.value is .Array { items } && items.len() == 3 {
+                let n = [number_of(i) ?? std.f64.NAN for i in items]
+                let p = math.DVec3.new(n[0], n[1], n[2])
+                if p.is_finite() { return p }
+            }
+        }
+    }
+    fail bad("`$key` needs three numbers")
+}
+
+/// The entry `key` of a table, as text of an optional field.
+priv fn text_or(t: toml.Value, key: str) -> str { t.get_str(key) ?? "" }
+
+priv fn frame_of(t: toml.Value) -> lab_core.Frame fails { PartError } {
+    if t is .Table { entries } {
+        for e in entries { if e.key == "frame" { return lab_core.Frame { origin: point(e.value, "origin")?, z: point(e.value, "z")?, x: point(e.value, "x")? } } }
+    }
+    fail bad("missing field `frame`")
+}
+
+priv fn gender_of(t: toml.Value) -> lab_core.Gender fails { PartError } {
+    let g = need_text(t, "gender")?
+    if g == "male" { .Male } else if g == "female" { .Female } else { fail bad("unknown gender `$g`") }
+}
+
+priv fn connector_of(t: toml.Value) -> lab_core.ConnectorDef fails { PartError } {
+    let kind_text = need_text(t, "kind")?
+    let kind: lab_core.ConnectorKind = match kind_text {
+        "thread" => .Thread { spec: need_text(t, "spec")?, gender: gender_of(t)? }
+        "bore" => {
+            let lo = 0.0
+            let hi = 0.0
+            let has_range = false
+            if t is .Table { entries } {
+                for e in entries {
+                    if e.key == "range" && e.value is .Array { items } && items.len() == 2 {
+                        lo = number_of(items[0]) ?? 0.0
+                        hi = number_of(items[1]) ?? 0.0
+                        has_range = true
+                    }
+                }
+            }
+            .Bore { diameter: number_at(t, "diameter")?, gender: gender_of(t)?, lo, hi, has_range }
+        }
+        "optic_bore" => .OpticBore { diameter: number_at(t, "diameter")?, gender: gender_of(t)? }
+        "hole_grid_seat" => .HoleGridSeat
+        "cage_rod" => .CageRod { spacing: number_at(t, "spacing")?, gender: gender_of(t)? }
+        "lens_tube" => .LensTube { thread: need_text(t, "thread")?, gender: gender_of(t)? }
+        _ => fail bad("unknown connector kind `$kind_text`")
+    }
+    lab_core.ConnectorDef { name: need_text(t, "name")?, kind: move kind, frame: frame_of(t)? }
+}
+
+priv fn params_of(t: toml.Value) -> lab_core.Params {
+    let out = lab_core.Params {}
+    if t is .Table { entries } {
+        for e in entries {
+            match e.value {
+                .Str(s) => out.set(e.key, .Text(s.clone()))
+                .Bool(b) => out.set(e.key, .Flag(b))
+                _ => if number_of(e.value) is .Some(x) { out.set(e.key, .Number(x)) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn feature_of(t: toml.Value) -> lab_core.Feature fails { PartError } {
+    match need_text(t, "type")? {
+        "plane" => .Plane { origin: point(t, "origin")?, normal: point(t, "normal")? }
+        "axis" => .Axis { origin: point(t, "origin")?, dir: point(t, "dir")?, radius: number_at(t, "radius")?, hole: flag_at(t, "hole") }
+        _ => fail bad("unknown kind of feature")
+    }
+}
+priv fn flag_at(t: toml.Value, key: str) -> bool {
+    if t is .Table { entries } { for e in entries { if e.key == key && e.value is .Bool(b) { return b } } }
+    false
+}
+
+/// Reads one part definition (LabSetup's TOML format).
+pub fn parse_part(text: str) -> lab_core.PartDef fails { PartError } {
+    let root = try { toml.parse(text)? } catch { _ => fail bad("the TOML text is broken") }
+    let geometry: Option<lab_core.Geometry> = .None
+    let connectors: Vec<lab_core.ConnectorDef> = []
+    let ports: Vec<lab_core.OpticalPort> = []
+    let meta: Vec<(str, str)> = []
+    let tags: Vec<str> = []
+    let features: Vec<lab_core.Feature> = []
+    if root is .Table { entries } {
+        for e in entries {
+            match e.key {
+                "geometry" => {
+                    let kind = need_text(e.value, "kind")?
+                    if kind == "mesh" {
+                        geometry = .Some(.Mesh { asset: need_text(e.value, "asset")? })
+                    } else if kind == "parametric" {
+                        let params = lab_core.Params {}
+                        if e.value is .Table { entries: inner } { for x in inner { if x.key == "params" { params = params_of(x.value) } } }
+                        geometry = .Some(.Parametric { generator: need_text(e.value, "generator")?, params: move params })
+                    } else {
+                        fail bad("unknown geometry `$kind`")
+                    }
+                }
+                "connectors" => if e.value is .Array { items } { for c in items { connectors.push(connector_of(c)?) } }
+                "optical_ports" => if e.value is .Array { items } {
+                    for p in items {
+                        ports.push(lab_core.OpticalPort { name: need_text(p, "name")?, kind: need_text(p, "kind")?, clear_aperture: (try number_at(p, "clear_aperture")).ok(), frame: frame_of(p)? })
+                    }
+                }
+                "meta" => if e.value is .Table { entries: inner } { for m in inner { if m.value is .Str(s) { meta.push((m.key.clone(), s.clone())) } } }
+                "features" => if e.value is .Array { items } { for f in items { features.push(feature_of(f)?) } }
+                "tags" => if e.value is .Array { items } { for x in items { if x is .Str(s) { tags.push(s.clone()) } } }
+                _ => {}
+            }
+        }
+    }
+    let .Some(shape) = geometry else { fail bad("missing field `geometry`") }
+    lab_core.PartDef {
+        id: need_text(root, "id")?, version: (root.get_int("version") ?? 1).to_u64(), vendor: text_or(root, "vendor"), part_number: text_or(root, "part_number"),
+        name: need_text(root, "name")?, category: need_text(root, "category")?, tags: move tags, geometry: shape, connectors: move connectors, optical_ports: move ports, meta: move meta, features: move features,
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b >= 128 }
+
+/// The pieces of a text between anything but letters, digits, `-` and `.`.
+priv fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && is_word_byte(s.byte(i)) { continue }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    move out
+}
+
+priv fn words_of(d: lab_core.PartDef) -> Vec<str> {
+    let fields: Vec<str> = [d.name.clone(), d.vendor.clone(), d.part_number.clone(), d.id.clone(), d.category.clone()]
+    for t in d.tags { fields.push(t.clone()) }
+    for c in d.connectors {
+        match c.kind {
+            .Thread { spec, .. } => { fields.push("thread"); fields.push(spec.clone()) }
+            .Bore { .. } => fields.push("bore")
+            .OpticBore { .. } => fields.push("optic_bore")
+            .HoleGridSeat => fields.push("hole_grid_seat")
+            .CageRod { .. } => fields.push("cage_rod")
+            .LensTube { thread, .. } => { fields.push("lens_tube"); fields.push(thread.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for f in fields {
+        let low = std.text.lower(f)
+        for p in move pieces(low) { out.push(move p) }
+        out.push(move low)
+    }
+    move out
+}
+
+priv fn before(a: lab_core.PartDef, b: lab_core.PartDef) -> Ordering {
+    let c = a.category.cmp(b.category)
+    if c != .Equal { return c }
+    let n = a.name.cmp(b.name)
+    if n != .Equal { n } else { a.id.cmp(b.id) }
+}
+
+/// A library from definitions. The first of two parts with the same id wins.
+pub fn Catalog.build(move defs: Vec<(lab_core.PartDef, Origin)>) -> Catalog {
+    let known: Map<str, u64> = Map.new()
+    let one: Vec<(lab_core.PartDef, Origin)> = []
+    for d in move defs {
+        if known.contains(d.0.id) { continue }
+        known.insert(d.0.id.clone(), 1)
+        one.push(d.clone())
+    }
+    one.sort_by { a, b => before(a.0, b.0) }
+    let out = Catalog {}
+    for d in move one {
+        out.entries.push(Entry { origin: d.1, words: words_of(d.0) })
+        out.parts.defs.push(d.0.clone())
+    }
+    move out
+}
+
+pub fn Catalog.len(c: Catalog) -> u64 { c.parts.defs.len() }
+pub fn Catalog.get(c: Catalog, id: str) -> Option<view lab_core.PartDef> { c.parts.get(id) }
+
+pub fn Catalog.origin(c: Catalog, id: str) -> Option<Origin> {
+    for i in 0..c.entries.len() { if c.parts.defs[i].id == id { return .Some(c.entries[i].origin) } }
+    .None
+}
+
+/// Every category once, sorted.
+pub fn Catalog.categories(c: Catalog) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in c.parts.defs { if out.len() == 0 || out[out.len() - 1] != d.category { out.push(d.category.clone()) } }
+    move out
+}
+
+/// `posts` finds `posts` and `posts/holders`.
+pub fn Catalog.in_category(c: Catalog, prefix: str) -> Vec<str> {
+    let p = if prefix.ends_with("/") { prefix[0..prefix.len() - 1] } else { prefix }
+    [d.id.clone() for d in c.parts.defs if d.category == p || d.category.starts_with("$p/")]
+}
+
+/// Part ids that match. Commas give alternatives, spaces and `+` narrow. An exact part number comes
+/// first, then names that start with the words. An empty search finds everything.
+pub fn Catalog.search(c: Catalog, query: str, limit: u64) -> Vec<str> {
+    let low = std.text.lower(query.trim())
+    let groups: Vec<str> = []
+    let tokens: Vec<Vec<str>> = []
+    for g in std.text.split(low, ",") {
+        let words: Vec<str> = []
+        for w in std.text.split(g.replace("+", " ").replace("\t", " "), " ") { if w != "" { words.push(w.clone()) } }
+        let trimmed = g.trim()
+        if trimmed != "" { groups.push(trimmed.clone()) }
+        if words.len() > 0 { tokens.push(move words) }
+    }
+    let ranked: Vec<(u64, str)> = []
+    for i in 0..c.entries.len() {
+        let hit = tokens.len() == 0
+        for t in tokens { if !hit && t.all({ w => word_hit(c.entries[i].words, w) }) { hit = true } }
+        if !hit { continue }
+        let number = std.text.lower(c.parts.defs[i].part_number)
+        let name = std.text.lower(c.parts.defs[i].name)
+        let rank: u64 = if groups.any({ g => g == number }) { 0 } else if groups.any({ g => name.starts_with(g) }) { 1 } else { 2 }
+        ranked.push((rank, c.parts.defs[i].id.clone()))
+    }
+    let out: Vec<str> = []
+    for rank in 0u64..3 { for r in ranked { if r.0 == rank && out.len() < limit { out.push(r.1.clone()) } } }
+    move out
+}
+
+priv fn word_hit(words: Vec<str>, token: str) -> bool {
+    if words.any({ w => w.starts_with(token) }) { return true }
+    let parts = pieces(token)
+    parts.len() > 0 && parts.all({ p => words.any({ w => w.starts_with(p) }) })
+}
+
+pub struct Loaded { catalog: Catalog, warnings: Vec<Warning> }
+
+pub struct LibraryDir { path: str, origin: Origin }
+
+/// Reads every `.toml` file under `parts` of each folder. Later folders replace earlier parts with the
+/// same id; a broken file gives a warning.
+pub fn load(dirs: [LibraryDir]) -> Loaded needs { std.sys.Fs } {
+    let defs: Vec<(lab_core.PartDef, Origin)> = []
+    let warnings: Vec<Warning> = []
+    for dir in dirs {
+        let files: Vec<str> = []
+        let .Some(found) = (try std.fs_ops.walk_dir(std.path.join(dir.path, "parts"))).ok() else { continue }
+        for f in found { if !f.is_dir && std.text.lower(f.path).ends_with(".toml") { files.push(f.path.clone()) } }
+        files.sort()
+        for path in files {
+            let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else {
+                warnings.push(Warning { path: path.clone(), message: "The file could not be read." })
+                continue
+            }
+            try {
+                let def = parse_part(text)?
+                defs.retain { d => d.0.id != def.id }
+                defs.push((move def, dir.origin))
+            } catch { PartError { text: message } => warnings.push(Warning { path: path.clone(), message }) }
+        }
+    }
+    Loaded { catalog: Catalog.build(move defs), warnings: move warnings }
+}
+
+/// The built-in parts: the folder in `LABSETUP_LIBRARY_DIR`, else the one near the program (`lab_system.LIBRARY_PLACES`), else
+/// `library` here.
+pub fn builtin_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("LABSETUP_LIBRARY_DIR") is .Some(d) { return d.clone() }
+    if (try std.path.parent(lab_system.own_path())).ok() is .Some(p) {
+        for place in lab_system.LIBRARY_PLACES {
+            let at = std.path.normalize(std.path.join(p, place))
+            if (try std.sys.Fs.exists(at)).ok() ?? false { return move at }
+        }
+    }
+    "library"
+}
+
+/// The built-in library alone.
+pub fn load_builtin() -> Loaded needs { std.sys.Env, std.sys.Fs } {
+    load([LibraryDir { path: builtin_dir(), origin: .BuiltIn }])
+}

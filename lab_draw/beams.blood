@@ -1,0 +1,95 @@
+/// Beams drawn as wide as they are: the outline of each beam, joined to the one it goes on from.
+namespace lab_draw
+
+/// A beam on the page with its half width at some places on the way, from 0 to 1.
+struct Strip { a: math.DVec2, b: math.DVec2, half: Vec<(f64, f64)>, from: Option<u64> }
+
+/// The radius (1/e²) of a Gaussian beam at `z` after the place where its numbers were taken.
+pub fn beam_radius(q_re: f64, q_im: f64, lm2: f64, z: f64) -> f64 {
+    let k = (q_re + z) / q_im
+    std.f64.sqrt(lm2 * q_im / std.f64.PI) * std.f64.sqrt(1.0 + k * k)
+}
+
+/// The radius from `z0` to `z1`, with more points where the beam bends.
+fn gaussian(q_re: f64, q_im: f64, lm2: f64, z0: f64, z1: f64) -> Vec<(f64, f64)> {
+    let long = z1 - z0
+    let tiny = long * 1e-6
+    let out: Vec<(f64, f64)> = [(0.0, beam_radius(q_re, q_im, lm2, z0))]
+    for k in 0..25u64 {
+        let x = (k.to_f64() - 12.0) * 0.25
+        let z = q_im * (std.f64.exp(x) - std.f64.exp(-x)) / 2.0 - q_re
+        if z > z0 + tiny && z < z1 - tiny { out.push(((z - z0) / long, beam_radius(q_re, q_im, lm2, z))) }
+    }
+    out.push((if long > 0.0 { 1.0 } else { 0.0 }, beam_radius(q_re, q_im, lm2, z1)))
+    move out
+}
+
+/// The half width of a beam drawn by hand, at places on its way: straight, or through a focus (where, and half
+/// its width there).
+fn by_hand(h1: f64, h2: f64, focus: Option<(f64, f64)>) -> Vec<(f64, f64)> {
+    let .Some(f) = focus else { return [(0.0, h1), (1.0, h2)] }
+    let at = f.0.clamp(0.0, 1.0)
+    let out: Vec<(f64, f64)> = []
+    // Closer together near the focus.
+    if at > 0.0 { for k in 0..13u64 { let far = std.f64.pow((12 - k).to_f64() / 12.0, 2.0); out.push((at * (1.0 - far), swell(h1, f.1, far))) } } else { out.push((0.0, f.1)) }
+    if at < 1.0 { for k in 1..13u64 { let far = std.f64.pow(k.to_f64() / 12.0, 2.0); out.push((at + (1.0 - at) * far, swell(h2, f.1, far))) } }
+    move out
+}
+/// The half width `far` of the way from the focus to an end.
+priv fn swell(h: f64, focus: f64, far: f64) -> f64 { std.f64.sqrt((focus * focus + (h * h - focus * focus) * far * far).max(0.0)) }
+
+/// Smaller turns than this (30 degrees) go through a part; larger ones are reflections.
+const THROUGH: f64 = 0.866
+/// How far a slanted end may reach along the shorter beam.
+const REACH: f64 = 0.45
+
+priv fn left_of(d: math.DVec2) -> math.DVec2 { math.DVec2.new(-d.y, d.x) }
+
+/// Both long sides of every strip. On a mirror two beams end on the same line, the mirror's surface.
+fn sides(strips: Vec<Strip>) -> Vec<(Vec<math.DVec2>, Vec<math.DVec2>)> {
+    let dirs: Vec<math.DVec2> = [s.b.sub(s.a).normalize_or_zero() for s in strips]
+    let long: Vec<f64> = [s.a.distance(s.b) for s in strips]
+    let starts: Vec<f64> = Vec.filled(strips.len(), 0.0)
+    let ends: Vec<f64> = Vec.filled(strips.len(), 0.0)
+    let state: Vec<u64> = Vec.filled(strips.len(), 0u64)
+    for i in 0..strips.len() {
+        let .Some(p) = strips[i].from else { continue }
+        if p == i || strips[p].b.distance(strips[i].a) >= 1e-3 || long[p] < 1e-9 || long[i] < 1e-9 { continue }
+        let d0 = dirs[p]
+        let d1 = dirs[i]
+        let through = d0.dot(d1) > THROUGH
+        let line = if through { left_of(d0.add(d1)) } else { d0.add(d1) }
+        let half = strips[p].half[strips[p].half.len() - 1].1.max(strips[i].half[0].1)
+        let most = REACH * long[p].min(long[i]) / half.max(1e-9)
+        let flat = line.length() < 1e-6
+        starts[i] = if flat { 0.0 } else { slant(line, d1, most) }
+        // Of a split beam, the part that goes through decides how the beam before it ends.
+        if state[p] == 0 || (through && state[p] == 1) {
+            state[p] = if through { 2 } else { 1 }
+            ends[p] = if flat { 0.0 } else { slant(line, d0, most) }
+        }
+    }
+    let out: Vec<(Vec<math.DVec2>, Vec<math.DVec2>)> = []
+    for i in 0..strips.len() { out.push((edge(strips[i], 1.0, starts[i], ends[i]), edge(strips[i], -1.0, starts[i], ends[i]))) }
+    move out
+}
+
+priv fn slant(line: math.DVec2, d: math.DVec2, most: f64) -> f64 { let k = line.dot(d) / line.dot(left_of(d)); if k.is_nan() { 0.0 } else { k.max(-most).min(most) } }
+
+priv fn edge(s: Strip, side: f64, start: f64, end: f64) -> Vec<math.DVec2> {
+    let long = s.a.distance(s.b)
+    let d = s.b.sub(s.a).normalize_or_zero()
+    if long < 1e-6 { return [] }
+    let across = left_of(d).scale(side)
+    let h0 = s.half[0].1
+    let h1 = s.half[s.half.len() - 1].1
+    let z0 = side * h0 * start
+    let z1 = long + side * h1 * end
+    let out: Vec<math.DVec2> = [s.a.add(d.scale(z0)).add(across.scale(h0))]
+    for h in s.half {
+        let z = h.0 * long
+        if z > z0.max(0.0) + 1e-9 && z < z1.min(long) - 1e-9 { out.push(s.a.add(d.scale(z)).add(across.scale(h.1))) }
+    }
+    out.push(s.a.add(d.scale(z1)).add(across.scale(h1)))
+    move out
+}

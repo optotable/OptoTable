@@ -1,0 +1,433 @@
+/// The 2D diagram, drawn by LabSetup's rules as SVG text. Millimetres, with +y down the page.
+namespace lab_draw
+
+@derive(Copy, Eq)
+pub struct Rgb { r: u8, g: u8, b: u8 }
+
+/// How the page is shown on the screen. A file has none of this.
+pub struct PageOptions {
+    beams: bool = true
+    /// Beams that are out of date are drawn faint.
+    dim_old: bool = false
+    /// The shape (width through height) of the canvas on the screen. 0 for a file.
+    aspect: f64 = 0.0
+    /// Only this piece of the page: its corner and size.
+    view: Option<(math.DVec2, math.DVec2)> = .None
+    /// What gets a dashed frame. One note alone gets its handles too.
+    parts: Vec<u64> = []
+    notes: Vec<u64> = []
+    /// Something is dragged: the holes of the tables, which can be thousands, are left out.
+    quick: bool = false
+}
+
+pub struct Palette { background: str, ink: str, table: str, table_line: str, body: str, body_line: str, hole: str, symbol: str, halo: str }
+
+pub fn palette(theme: lab_core.PageTheme) -> Palette {
+    match theme {
+        .Light => Palette { background: "#ffffff", ink: "#111111", table: "#f3f3f3", table_line: "#333333", body: "#d8dde6", body_line: "#555555", hole: "#bbbbbb", symbol: "#333333", halo: "#ffffff" }
+        .Dark => Palette { background: "#1e1f22", ink: "#e8e8e8", table: "#2a2c30", table_line: "#8a8f98", body: "#3a3f48", body_line: "#9aa0aa", hole: "#4a4d54", symbol: "#e6e6e6", halo: "#1e1f22" }
+        .BlackWhite => Palette { background: "#ffffff", ink: "#000000", table: "#ffffff", table_line: "#000000", body: "#ffffff", body_line: "#000000", hole: "#999999", symbol: "#000000", halo: "#ffffff" }
+    }
+}
+
+/// "#rrggbb" as numbers.
+pub fn rgb_of(text: str) -> Rgb {
+    let b: [u8] = text
+    if b.len() != 7 { return Rgb { r: 0, g: 0, b: 0 } }
+    Rgb { r: digit(b[1]) * 16 + digit(b[2]), g: digit(b[3]) * 16 + digit(b[4]), b: digit(b[5]) * 16 + digit(b[6]) }
+}
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' } }
+
+fn hex(c: Rgb) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for b in [c.r, c.g, c.b] {
+        out.push(digits[(b / 16).to_u64()..(b / 16).to_u64() + 1])
+        out.push(digits[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+    }
+    move out
+}
+
+priv fn byte(x: f64) -> u8 { std.f64.round(x * 0.85 * 255.0).to_u8() }
+priv fn lift(x: u8) -> u8 { std.f64.round(x.to_f64() + (255.0 - x.to_f64()) * 0.35).to_u8() }
+
+/// The colour of a wavelength, a little dimmed so that lines stay readable on white. Infrared is a dark red.
+pub fn wavelength_color(nm: f64) -> Rgb {
+    let c: (f64, f64, f64) = if nm < 380.0 { (0.55, 0.0, 1.0) }
+        else if nm < 440.0 { ((440.0 - nm) / 60.0, 0.0, 1.0) }
+        else if nm < 490.0 { (0.0, (nm - 440.0) / 50.0, 1.0) }
+        else if nm < 510.0 { (0.0, 1.0, (510.0 - nm) / 20.0) }
+        else if nm < 580.0 { ((nm - 510.0) / 70.0, 1.0, 0.0) }
+        else if nm < 645.0 { (1.0, (645.0 - nm) / 65.0, 0.0) }
+        else if nm < 700.0 { (1.0, 0.0, 0.0) }
+        else { (0.55 + 0.25 * (1.0 - ((nm - 700.0) / 400.0).clamp(0.0, 1.0)), 0.0, 0.0) }
+    Rgb { r: byte(c.0), g: byte(c.1), b: byte(c.2) }
+}
+
+/// The colour and dashes of a beam. Black and white tells wavelengths apart by dashes.
+pub fn beam_look(nm: f64, rank: u64, theme: lab_core.PageTheme) -> (Rgb, Vec<f64>) {
+    let c = wavelength_color(nm)
+    match theme {
+        .Light => (c, [])
+        .Dark => (Rgb { r: lift(c.r), g: lift(c.g), b: lift(c.b) }, [])
+        .BlackWhite => {
+            let dashes: Vec<Vec<f64>> = [[], [6.0, 3.0], [1.5, 2.5], [8.0, 3.0, 1.5, 3.0]]
+            (Rgb { r: 0, g: 0, b: 0 }, dashes[rank % 4].clone())
+        }
+    }
+}
+
+/// A part as the page sees it.
+pub struct PagePart {
+    node: u64
+    name: str
+    tag: str
+    /// What it covers, from above.
+    ring: Vec<math.DVec2>
+    top: f64
+    /// The middle of its outline, and where its symbol goes.
+    pivot: math.DVec2
+    origin: math.DVec2
+    /// The way the symbol looks, in radians.
+    angle: f64
+    symbol: Option<u64>
+    length: f64
+    optical: bool
+    in_light: bool
+    below_beams: bool
+    support: bool
+    /// The symbol "None" was picked: it is not drawn.
+    none: bool
+    picked: bool
+    /// For a mount, post or base: the optic it holds.
+    holds: u64
+}
+
+@derive(Copy)
+struct Ray { laser: u64, from_part: u64, to_part: u64, a: math.DVec2, b: math.DVec2, nm: f64, open: bool, q_re: f64, q_im: f64, lm2: f64, long: f64, from: Option<u64> }
+
+/// Everything that is slow to find out about a project. `render` then draws it with any options.
+pub struct Diagram {
+    name: str
+    outlines: Vec<Vec<math.DVec2>> = []
+    holes: Vec<math.DVec2> = []
+    hole_radius: f64 = 3.0
+    parts: Vec<PagePart> = []
+    rays: Vec<Ray> = []
+    /// The lasers whose beams are out of date.
+    old: Vec<u64> = []
+    /// What the shapes were made from, so that the next drawing can take them over: part, its place, its shape.
+    made: Vec<Made> = []
+}
+
+/// The outline of a part, and what it was made from.
+struct Made { node: u64, key: str, at: math.DVec3, turn: math.DQuat, ring: Vec<math.DVec2>, top: f64, bottom: f64 }
+
+/// A word on the page. `at` is its middle, or its left end.
+@derive(Copy)
+pub struct Word { at: math.DVec2, size: f64, bold: bool, middle: bool, halo: bool, ink: Rgb, text: u64 }
+
+/// A part that can be clicked: what it covers and where its name stands.
+pub struct Hit { node: u64, ring: Vec<math.DVec2>, label: Option<(math.DVec2, math.DVec2)> }
+
+/// The finished page. `lo` and `size` are what the picture shows; `fit` is the page by itself.
+pub struct Page {
+    svg: str = ""
+    lo: math.DVec2 = math.DVec2.ZERO
+    size: math.DVec2 = math.DVec2.ZERO
+    fit_lo: math.DVec2 = math.DVec2.ZERO
+    fit_size: math.DVec2 = math.DVec2.ZERO
+    words: Vec<Word> = []
+    texts: Vec<str> = []
+    /// The parts that are drawn, the lowest first.
+    hits: Vec<Hit> = []
+    /// Around each note, and around its text.
+    notes: Vec<(math.DVec2, math.DVec2)> = []
+    note_labels: Vec<Option<(math.DVec2, math.DVec2)>> = []
+    /// The width that shows the widest beam well, or 0 without beams.
+    auto_ratio: f64 = 0.0
+}
+
+priv fn flat(p: math.DVec3) -> math.DVec2 { math.DVec2.new(p.x, -p.y) }
+fn toward(angle: f64) -> math.DVec2 { let s = std.f64.sin_cos(angle); math.DVec2.new(s.1, s.0) }
+priv fn dir_or(p: math.DVec2, other: math.DVec2) -> math.DVec2 { if p.length() < 1e-9 { other } else { p.normalize_or_zero() } }
+
+/// Every hole of every platform, seen from above, with +y down the page.
+pub fn hole_marks(d: lab_core.Document) -> (Vec<math.DVec2>, f64) {
+    let out: Vec<math.DVec2> = []
+    let radius: f64 = 3.0
+    for p in d.platforms {
+        let holes = lab_core.compute_holes(p) ?? lab_core.HoleSet {}
+        if holes.count > 0 { radius = holes.thread_radius }
+        let pose = d.platform_pose(p.id) ?? (math.DVec3.new(0.0, 0.0, 0.0), 0.0)
+        for row in 0..holes.rows {
+            for col in 0..holes.cols {
+                if holes.hole_at(lab_core.HoleRef { col, row }) is .Some(q) {
+                    let w = lab_core.rotate2(q, pose.1)
+                    out.push(math.DVec2.new(w.x + pose.0.x, -w.y - pose.0.y))
+                }
+            }
+        }
+    }
+    (move out, radius)
+}
+
+/// The author's own short name: the first word when it already is one, such as "M1" or "PBS".
+priv fn own_tag(name: str) -> str {
+    let word = name.trim().clone()
+    if spot(word, " ") is .Some(i) { word = word[0..i].clone() }
+    if word == "" || word.char_count() > 5 { return "" }
+    let digit = false
+    let small = false
+    let letter = false
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if std.text.is_ascii_digit(c) { digit = true; letter = true }
+        if std.text.is_ascii_alpha(c) || c > 127 { letter = true }
+        if c >= 'a' && c <= 'z' { small = true }
+    }
+    if letter && (digit || !small) { move word } else { "" }
+}
+
+/// The name of a part without one of its own, and whether it always gets a number.
+priv fn usual_tag(symbol: str, kind: str, name: str) -> (str, bool) {
+    let plain = match symbol {
+        "laser" => "Laser", "cavity" => "Cavity", "mirror" | "mirror-concave" => "M", "plate-dichroic" => "DM", "plate-split" | "cube-bs" => "BS", "cube-pbs" => "PBS"
+        "plate-wave" => if kind == "qwp" { "λ/4" } else { "λ/2" }
+        "plate-pol" => "LP", "plate-filter" => "F", "aperture" => "Iris", "block" => "BD", "prism" => "Prism", "grating" => "G", "box-aom" => "AOM", "box-eom" => "EOM"
+        "box-crystal" => "Crystal", "box-iso" => "ISO", "box-cell" => "Cell", "coupler" => "FC", "detector-pd" => "PD", "detector-spcm" => "SPCM", "detector-cam" => "CCD"
+        _ => if symbol.starts_with("lens-") { "L" } else { "" }
+    }
+    if plain != "" { return (plain.clone(), plain == "M") }
+    let word = name.trim().clone()
+    if spot(word, " ") is .Some(i) { word = word[0..i].clone() }
+    if word == "" { return ("?", false) }
+    let b: [u8] = word
+    let end: u64 = 0
+    let n: u64 = 0
+    // A letter can be more than one byte; its later bytes start with the bits 10.
+    while end < b.len() { if b[end] & 0xC0 != 0x80 { if n == 8 { break }; n += 1 }; end += 1 }
+    (word[0..end].clone(), false)
+}
+
+priv fn corners(h: math.DVec3) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = []
+    for i in 0..8u64 { out.push(math.DVec3.new(if i & 1 == 0 { -h.x } else { h.x }, if i & 2 == 0 { -h.y } else { h.y }, if i & 4 == 0 { -h.z } else { h.z })) }
+    move out
+}
+
+/// The points of a part in its own frame.
+priv fn own_points(def: Option<view lab_core.PartDef>, parts: lab_core.Parts, n: lab_core.Node) -> Vec<math.DVec3> {
+    match n.shape {
+        .Box { size } => corners(size.scale(0.5))
+        .Cylinder { radius, length } => corners(math.DVec3.new(radius, radius, length / 2.0))
+        .Part => {
+            let out: Vec<math.DVec3> = []
+            if def is .Some(d) && d.geometry is .Mesh { asset } { for c in parts.clouds { if c.0 == asset { return c.1.clone() } } }
+            if def is .Some(d) && (try lab_parts.build(d, n.params)).ok() is .Some(look) { for p in look.pieces { for q in p.mesh.points { out.push(q) } } }
+            move out
+        }
+    }
+}
+
+/// Changes with everything that the shape of a part follows from.
+priv fn shape_key(def: Option<view lab_core.PartDef>, parts: lab_core.Parts, n: lab_core.Node) -> str {
+    match n.shape {
+        .Box { size } => "box ${size.x} ${size.y} ${size.z}"
+        .Cylinder { radius, length } => "rod $radius $length"
+        .Part => {
+            let points: u64 = 0
+            if def is .Some(d) && d.geometry is .Mesh { asset } { for c in parts.clouds { if c.0 == asset { points = c.1.len() } } }
+            "${n.part} $points ${lab_core.params_json(n.params)}"
+        }
+    }
+}
+
+/// Looks at a project from above. `all` is the list of symbols.
+pub fn diagram(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, all: Vec<Symbol>) -> Diagram { diagram_after(Diagram { name: "" }, d, parts, t, all) }
+
+/// The same, sooner: parts that stand as they did keep their outline from the drawing `was`.
+pub fn diagram_after(was: Diagram, d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, all: Vec<Symbol>) -> Diagram {
+    let out = Diagram { name: d.name.clone() }
+    for p in d.platforms {
+        let .Some(pose) = d.platform_pose(p.id) else { continue }
+        let ring: Vec<math.DVec2> = p.outline.flatten() ?? p.outline.points()
+        out.outlines.push([math.DVec2.new(lab_core.rotate2(q, pose.1).x + pose.0.x, -lab_core.rotate2(q, pose.1).y - pose.0.y) for q in ring])
+    }
+    let holes = hole_marks(d)
+    out.holes = holes.0.clone()
+    out.hole_radius = holes.1
+    let kinds: Vec<str> = []
+    let known: Vec<(str, Vec<math.DVec3>)> = []
+    for n in d.nodes {
+        let def = parts.get(n.part)
+        let .Some(pose) = d.world_pose(n.id) else { continue }
+        let key = shape_key(def, parts, n)
+        let k = out.made.len()
+        let old = if k < was.made.len() && was.made[k].node == n.id { Option.Some(k) } else { was.made.find_index { m => m.node == n.id } }
+        let same = if old is .Some(i) { was.made[i].key == key && was.made[i].at == pose.0 && was.made[i].turn == pose.1 } else { false }
+        if same && old is .Some(i) { out.made.push(was.made[i].clone()) } else {
+            let top: f64 = -1e300
+            let bottom: f64 = 1e300
+            // The points of each kind of part are made once.
+            let at = known.find_index { c => c.0 == key } ?? known.len()
+            if at == known.len() { known.push((key.clone(), own_points(def, parts, n))) }
+            let seen: Vec<math.DVec2> = []
+            for q in known[at].1 {
+                let w = pose.0.add(pose.1.mul_vec3(q))
+                top = top.max(w.z)
+                bottom = bottom.min(w.z)
+                seen.push(flat(w))
+            }
+            out.made.push(Made { node: n.id, key, at: pose.0, turn: pose.1, ring: hull(seen), top, bottom })
+        }
+        let ring = out.made[k].ring.clone()
+        let top = out.made[k].top
+        let bottom = out.made[k].bottom
+        if ring.len() < 3 { continue }
+        let category = if def is .Some(x) { x.category.clone() } else { "" }
+        let ports: Vec<lab_core.OpticalPort> = if def is .Some(x) { x.optical_ports.clone() } else { [] }
+        let places: Vec<math.DVec3> = [pose.0.add(pose.1.mul_vec3(p.frame.origin)) for p in ports]
+        let reach: f64 = 0.0
+        let far = math.DVec2.ZERO
+        let mirrors = true
+        for i in 0..ports.len() {
+            let l = flat(places[i]).distance(flat(places[0]))
+            if l > reach { reach = l; far = flat(places[i]) }
+            if ports[i].kind != "mirror" { mirrors = false }
+        }
+        // A cavity is one thing; a periscope or a mount with two mirrors is not.
+        let cavity = ports.len() > 1 && (category.contains("cavit") || (mirrors && reach > 20.0 && !category.contains("periscope") && !category.starts_with("mounts")))
+        let kind = if cavity { "cavity" } else if ports.len() > 0 { ports[0].kind.clone() } else { "" }
+        let symbol: Option<u64> = .None
+        if def is .Some(x) && n.shape == .Part {
+            let generator = if x.geometry is .Parametric { generator: g, params: _ } { g.clone() } else { "" }
+            let focal: Option<f64> = if kind == "lens" { if n.params.number("focal_length_mm") is .Some(f) { Option.Some(f) } else { (try std.num.parse_f64(x.meta_text("focal_length_mm").trim())).ok() } } else { Option.None }
+            symbol = symbol_for(all, n.part, kind, generator, lens_shape(x.name, x.meta_text("lens_shape"), focal))
+        }
+        if n.symbol_2d is .Some(id) && symbol_at(all, id) is .Some(i) { symbol = .Some(i) }
+        let axis = dir_or(flat(pose.1.mul_vec3(math.DVec3.new(0.0, 1.0, 0.0))), math.DVec2.new(1.0, 0.0))
+        let side = math.DVec2.new(-axis.y, axis.x)
+        let u: (f64, f64) = (1e300, -1e300)
+        let v: (f64, f64) = (1e300, -1e300)
+        for p in ring { u = (u.0.min(p.dot(axis)), u.1.max(p.dot(axis))); v = (v.0.min(p.dot(side)), v.1.max(p.dot(side))) }
+        let pivot = axis.scale((u.0 + u.1) / 2.0).add(side.scale((v.0 + v.1) / 2.0))
+        let origin = pivot
+        let angle = std.f64.atan2(axis.y, axis.x)
+        let length: f64 = 0.0
+        if symbol is .Some(i) && ports.len() > 0 {
+            let normal = flat(pose.1.mul_vec3(ports[0].frame.z))
+            if all[i].length > 0.0 && ports.len() > 1 {
+                if reach > 1.0 { length = std.f64.round(reach * 10.0) / 10.0 }
+                let dir = dir_or(far.sub(flat(places[0])), dir_or(normal, axis))
+                origin = flat(places[0])
+                // Rounding must not decide between 180 and -180 degrees.
+                angle = std.f64.atan2(if dir.y.abs() < 1e-12 { 0.0 } else { dir.y }, dir.x)
+            } else {
+                let mean = math.DVec2.ZERO
+                for p in places { mean = mean.add(flat(p)) }
+                origin = mean.scale(1.0 / places.len().to_f64())
+                let dir = dir_or(normal, axis)
+                // A splitter cube looks along its coated diagonal; its symbol along the beam.
+                if normal.length() > 1e-9 && all[i].id.starts_with("cube-") { let h = std.f64.sqrt(0.5); dir = math.DVec2.new((dir.x + dir.y) * h, (dir.y - dir.x) * h) }
+                if all[i].reversed || (all[i].id == "coupler" && ports[0].name == "output") { dir = math.DVec2.new(-dir.x, -dir.y) }
+                // Rounding must not decide between 180 and -180 degrees.
+                angle = std.f64.atan2(if dir.y.abs() < 1e-12 { 0.0 } else { dir.y }, dir.x)
+            }
+        }
+        let lit = false
+        let above = false
+        let edge = box_of(ring)
+        let round = (edge.0.sub(math.DVec2.new(1.0, 1.0)), edge.1.add(math.DVec2.new(1.0, 1.0)))
+        for s in t.segments {
+            if s.source == n.id { lit = true }
+            // Beams that pass far from the part need no closer look.
+            if s.start.x.min(s.end.x) > round.1.x || s.start.x.max(s.end.x) < round.0.x || (-s.start.y).min(-s.end.y) > round.1.y || (-s.start.y).max(-s.end.y) < round.0.y { continue }
+            if clip_convex(flat(s.start), flat(s.end), ring) is .Some(k) {
+                let z = s.start.z + (s.end.z - s.start.z) * (k.0 + k.1) / 2.0
+                if z >= bottom && z <= top { lit = true }
+                if z > top { above = true }
+            }
+        }
+        let small = category.lower()
+        kinds.push(move kind)
+        out.parts.push(PagePart {
+            node: n.id, name: n.name.clone(), tag: "", ring, top, pivot, origin, angle, symbol, length, optical: ports.len() > 0
+            in_light: !category.starts_with("posts") && !category.starts_with("mounts") && lit, below_beams: !lit && above
+            support: small.starts_with("posts") || small.starts_with("bases") || small.contains("post assemblies")
+            none: if n.symbol_2d is .Some(id) { id == "none" } else { false }, picked: n.symbol_2d.is_some(), holds: 0
+        })
+    }
+    // What an optic stands on is its mount, not one more optic in the beam.
+    let optics: Vec<u64> = [p.node for p in out.parts if p.optical]
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..out.parts.len() { place.insert(out.parts[i].node, i) }
+    for o in optics {
+        let at = o
+        for _ in 0..d.nodes.len() {
+            let .Some(n) = d.node(at) else { break }
+            let .Node(up) = n.parent else { break }
+            if place.get_cloned(up) is .Some(k) { out.parts[k].in_light = false }
+            at = up
+        }
+    }
+    out.name_parts(all, kinds)
+    for i in 0..t.segments.len() {
+        let .Some(s) = t.segments.get_view(i) else { continue }
+        // A beam starts where the one before it hit a part, and goes on from the beam of its own laser there.
+        let from_part = s.source
+        let from: Option<u64> = .None
+        let met = false
+        for j in 0..t.segments.len() {
+            let .Some(o) = t.segments.get_view(j) else { continue }
+            let .Some(h) = o.hit else { continue }
+            if !met && o.end.distance(s.start) < 1e-6 { met = true; from_part = h.node }
+            if j < i && o.source == s.source && o.end == s.start { from = .Some(j) }
+        }
+        out.rays.push(Ray { laser: s.source, from_part, to_part: if s.hit is .Some(h) { h.node } else { s.blocked }, a: flat(s.start), b: flat(s.end), nm: s.wavelength_nm, open: s.hit.is_none() && s.blocked == 0, q_re: s.q_re, q_im: s.q_im, lm2: s.lm2, long: s.start.distance(s.end), from })
+    }
+    // A base, post or mount goes with the optic it carries: by its stack, else its group, else its name ("M1 · mount").
+    let roots: Vec<u64> = [d.chain_root(p.node) for p in out.parts]
+    let groups: Vec<u64> = [group_of(d, p.node) for p in out.parts]
+    let lit: Vec<u64> = [i for i in 0..out.parts.len() if out.parts[i].optical]
+    for i in 0..out.parts.len() {
+        if out.parts[i].optical { continue }
+        let owner = if spot(out.parts[i].name, " · ") is .Some(k) { out.parts[i].name[0..k].clone() } else { "" }
+        let by_root: u64 = 0
+        let by_group: u64 = 0
+        let by_name: u64 = 0
+        for j in lit {
+            if by_root == 0 && roots[j] == roots[i] { by_root = out.parts[j].node }
+            if by_group == 0 && groups[i] != 0 && groups[j] == groups[i] { by_group = out.parts[j].node }
+            if by_name == 0 && owner != "" && out.parts[j].name == owner { by_name = out.parts[j].node }
+        }
+        out.parts[i].holds = if by_root != 0 { by_root } else if by_group != 0 { by_group } else { by_name }
+    }
+    move out
+}
+
+priv fn group_of(d: lab_core.Document, node: u64) -> u64 { for g in d.groups { if g.members.contains(node) { return g.id } }; 0 }
+
+/// Gives every optic its short name.
+fn Diagram.name_parts(mut g: Diagram, all: Vec<Symbol>, kinds: Vec<str>) {
+    let taken: Vec<str> = []
+    let usual: Vec<(str, bool)> = []
+    for i in 0..g.parts.len() {
+        let .Some(p) = g.parts.get_view(i) else { continue }
+        let own = own_tag(p.name)
+        usual.push(if p.optical && own == "" { usual_tag(if p.symbol is .Some(k) { all[k].id } else { "" }, kinds[i], p.name) } else { ("", false) })
+        if p.optical && own != "" { taken.push(move own) }
+    }
+    for i in 0..g.parts.len() {
+        if usual[i].0 == "" { g.parts[i].tag = own_tag(g.parts[i].name); continue }
+        let base = usual[i].0.clone()
+        let same: u64 = 0
+        for u in usual { if u.0 == base { same += 1 } }
+        if (usual[i].1 || same > 1) && !base.starts_with("λ") {
+            let n: u64 = 1
+            while taken.contains("$base$n") { n += 1 }
+            taken.push("$base$n")
+            g.parts[i].tag = "$base$n"
+        } else { g.parts[i].tag = move base }
+    }
+}

@@ -1,0 +1,122 @@
+namespace lab_render
+
+/// Looks at `target` from `distance` away. `turn` goes around the vertical and `tilt` is the height of
+/// the eye above the horizon, both in radians. A `flat` camera has no perspective, as in the Top view.
+@derive(Copy, Eq)
+pub struct Camera { target: math.DVec3, distance: f64, turn: f64, tilt: f64, flat: bool = false }
+
+@derive(Copy, Eq)
+pub struct PageSize { width: f64, height: f64 }
+
+/// As far down as dragging goes.
+priv const LOWEST: f64 = -0.15
+pub const STEEPEST: f64 = 1.5607963267948966
+/// The page is this many times nearer than it is high: a view angle of 0.6 radians.
+priv const FOCUS: f64 = 1.6163641231149484
+priv const HALF_ANGLE: f64 = 0.3
+/// Nothing nearer to the eye than this is drawn.
+priv const NEAR: f64 = 10.0
+
+/// The view LabSetup starts with, and its Home view.
+pub fn Camera.orbit_view() -> Camera { Camera { target: math.DVec3.new(0.0, 0.0, 800.0), distance: 2600.0, turn: 0.65, tilt: 0.55 } }
+
+/// Straight down, with +X to the right.
+pub fn Camera.top_view() -> Camera { Camera { target: math.DVec3.new(0.0, 0.0, 800.0), distance: 2600.0, turn: 0.0, tilt: std.f64.PI / 2.0, flat: true } }
+
+/// Turns around a point that keeps its place in the picture.
+pub fn Camera.orbit(mut c: Camera, turn: f64, tilt: f64, around: math.DVec3) {
+    let before = c.axes()
+    let d = c.target.sub(around)
+    let part = (d.dot(before.0), d.dot(before.1), d.dot(before.2))
+    c.turn = lab_geom.normalize_angle(c.turn + turn)
+    c.tilt = (c.tilt + tilt).clamp(LOWEST.min(c.tilt), STEEPEST)
+    let a = c.axes()
+    c.target = around.add(a.0.scale(part.0)).add(a.1.scale(part.1)).add(a.2.scale(part.2))
+}
+
+/// Above 1 goes nearer. The point at `right` and `up` of the middle, in parts of the page height, stays put.
+pub fn Camera.zoom(mut c: Camera, factor: f64, right: f64, up: f64) {
+    if factor <= 0.0 { return }
+    let before = c.distance
+    c.distance = (before / factor).clamp(50.0, 40000.0)
+    let a = c.axes()
+    let k = (before - c.distance) / FOCUS
+    c.target = c.target.add(a.0.scale(right * k)).add(a.1.scale(up * k))
+}
+
+/// Moves the picture by a part of its height.
+pub fn Camera.pan(mut c: Camera, right: f64, up: f64) {
+    let a = c.axes()
+    let k = c.distance / FOCUS
+    c.target = c.target.sub(a.0.scale(right * k)).sub(a.1.scale(up * k))
+}
+
+/// Right, up and forward.
+pub fn Camera.axes(c: Camera) -> (math.DVec3, math.DVec3, math.DVec3) {
+    let t = std.f64.sin_cos(c.turn)
+    let p = std.f64.sin_cos(c.tilt)
+    let right = math.DVec3.new(t.1, t.0, 0.0)
+    let ahead = math.DVec3.new(-t.0, t.1, 0.0)
+    let up = math.DVec3.new(0.0, 0.0, 1.0)
+    (right, ahead.scale(p.0).add(up.scale(p.1)), ahead.scale(p.1).sub(up.scale(p.0)))
+}
+
+fn Camera.eye(c: Camera) -> math.DVec3 { c.target.sub(c.axes().2.scale(c.distance)) }
+
+/// Where a point lands on the page, or none when it is behind the eye.
+pub fn Camera.place(c: Camera, p: math.DVec3, size: PageSize) -> Option<math.DVec2> {
+    let a = c.axes()
+    let d = p.sub(c.target)
+    let far = if c.flat { c.distance } else { d.dot(a.2) + c.distance }
+    if far < NEAR { return .None }
+    let k = size.height * FOCUS / far
+    .Some(math.DVec2.new(size.width / 2.0 + d.dot(a.0) * k, size.height / 2.0 - d.dot(a.1) * k))
+}
+
+/// The line of sight through a point of the page: where it starts and its direction.
+pub fn Camera.ray(c: Camera, at: math.DVec2, size: PageSize) -> (math.DVec3, math.DVec3) {
+    let a = c.axes()
+    let x = (at.x - size.width / 2.0) / size.height
+    let y = (size.height / 2.0 - at.y) / size.height
+    if c.flat {
+        let k = c.distance / FOCUS
+        return (c.eye().add(a.0.scale(x * k)).add(a.1.scale(y * k)).sub(a.2.scale(20000.0)), a.2)
+    }
+    (c.eye(), a.2.scale(FOCUS).add(a.0.scale(x)).add(a.1.scale(y)).normalize_or_zero())
+}
+
+/// Moves the camera so that a ball around everything between two corners fits the page, as LabSetup does.
+pub fn Camera.frame(mut c: Camera, lo: math.DVec3, hi: math.DVec3, size: PageSize) {
+    if hi.x < lo.x { return }
+    c.target = lo.add(hi).scale(0.5)
+    let radius = hi.sub(lo).length().max(20.0) / 2.0
+    let wide = std.f64.atan(std.f64.tan(HALF_ANGLE) * size.width / size.height)
+    c.distance = (radius / std.f64.sin(HALF_ANGLE.min(wide)) * 1.02).clamp(50.0, 40000.0)
+}
+
+/// The part of a line that lies before the eye and on the page, or none.
+pub fn Camera.place_line(c: Camera, from: math.DVec3, to: math.DVec3, size: PageSize) -> Option<(math.DVec2, math.DVec2)> {
+    let a = from
+    let b = to
+    if !c.flat {
+        let ahead = c.axes().2
+        let near = NEAR * 1.01
+        let da = a.sub(c.target).dot(ahead) + c.distance
+        let db = b.sub(c.target).dot(ahead) + c.distance
+        if da < near && db < near { return .None }
+        if da < near { a = a.lerp(b, (near - da) / (db - da)) } else if db < near { b = b.lerp(a, (near - db) / (da - db)) }
+    }
+    let .Some(p) = c.place(a, size) else { return .None }
+    let .Some(q) = c.place(b, size) else { return .None }
+    // Cut at the four edges of the page, with some room for thick lines.
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let way = q.sub(p)
+    for e in [(-way.x, p.x + 20.0), (way.x, size.width + 20.0 - p.x), (-way.y, p.y + 20.0), (way.y, size.height + 20.0 - p.y)] {
+        if e.0 == 0.0 { if e.1 < 0.0 { return .None } else { continue } }
+        let k = e.1 / e.0
+        if e.0 < 0.0 { lo = lo.max(k) } else { hi = hi.min(k) }
+    }
+    if lo > hi { return .None }
+    .Some((p.lerp(q, lo), p.lerp(q, hi)))
+}

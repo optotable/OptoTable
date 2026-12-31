@@ -1,0 +1,9 @@
+/// The one place that knows how Windows, Linux and macOS differ: folders of the user, how a path is shown, names of keys
+/// and programs. The rules take the system as a value, so the tests go through all three on any PC.
+Package {
+    name: "lab_system"
+    version: "0.1.0"
+    src: "."
+    caps: [.Env, .Fs]
+    deps: []
+}

@@ -1,0 +1,139 @@
+namespace lab_core
+
+/// A value a part can be adjusted with, or a project can store for a part.
+@derive(Eq)
+pub enum ParamValue {
+    Number(f64)
+    Text(str)
+    Flag(bool)
+}
+
+@derive(Eq)
+pub struct Param { key: str, value: ParamValue }
+
+/// Parameters, always sorted by key, as LabSetup writes them.
+@derive(Eq)
+pub struct Params { items: Vec<Param> = [] }
+
+pub fn Params.number(p: Params, key: str) -> Option<f64> {
+    for x in p.items {
+        if x.key == key { return if x.value is .Number(v) { .Some(v) } else { .None } }
+    }
+    .None
+}
+
+/// Whether the flag is present and has this value.
+pub fn Params.flag_is(p: Params, key: str, want: bool) -> bool {
+    for x in p.items {
+        if x.key == key { return x.value is .Flag(v) && v == want }
+    }
+    false
+}
+
+pub fn Params.set(mut p: Params, key: str, move value: ParamValue) {
+    let at: u64 = 0
+    while at < p.items.len() && p.items[at].key.cmp(key) == .Less { at += 1 }
+    if at < p.items.len() && p.items[at].key == key {
+        p.items[at].value = move value
+    } else {
+        let _ = try p.items.insert(at, Param { key: key.clone(), value: move value })
+    }
+}
+
+/// Takes the value away, so that the part's own one counts again.
+pub fn Params.drop(mut p: Params, key: str) {
+    p.items.retain { x => x.key != key }
+}
+
+/// A place and two directions on a part, in the part's own frame.
+@derive(Copy, Eq)
+pub struct Frame { origin: math.DVec3, z: math.DVec3, x: math.DVec3 }
+
+@derive(Copy, Eq)
+pub enum Gender { Male, Female }
+
+@derive(Eq)
+pub enum ConnectorKind {
+    Thread { spec: str, gender: Gender }
+    /// `lo..hi` bounds the slide of a post in a holder; both 0 when the part gives no range.
+    Bore { diameter: f64, gender: Gender, lo: f64, hi: f64, has_range: bool }
+    OpticBore { diameter: f64, gender: Gender }
+    HoleGridSeat
+    CageRod { spacing: f64, gender: Gender }
+    LensTube { thread: str, gender: Gender }
+}
+
+@derive(Eq)
+pub struct ConnectorDef { name: str, kind: ConnectorKind, frame: Frame }
+
+@derive(Eq)
+pub struct OpticalPort { name: str, kind: str, clear_aperture: Option<f64>, frame: Frame }
+
+@derive(Eq)
+pub enum Geometry {
+    Parametric { generator: str, params: Params }
+    Mesh { asset: str }
+}
+
+/// A face or an axis of a part that was found in its triangles, in the frame of the part.
+@derive(Copy, Eq)
+pub enum Feature {
+    /// `normal` points out of the material.
+    Plane { origin: math.DVec3, normal: math.DVec3 }
+    /// The opening of a hole, or the free end of a shaft. `dir` points out of the material there.
+    Axis { origin: math.DVec3, dir: math.DVec3, radius: f64, hole: bool }
+}
+
+/// One catalog part. Part frame: upright, origin at the bottom centre (optics: the centre).
+@derive(Eq)
+pub struct PartDef {
+    id: str
+    version: u64 = 1
+    vendor: str = ""
+    part_number: str = ""
+    name: str
+    category: str
+    tags: Vec<str> = []
+    geometry: Geometry
+    connectors: Vec<ConnectorDef> = []
+    optical_ports: Vec<OpticalPort> = []
+    meta: Vec<(str, str)> = []
+    /// Faces and axes for snapping and joining, found when the part was imported.
+    features: Vec<Feature> = []
+}
+
+pub fn PartDef.connector(d: PartDef, name: str) -> Option<view ConnectorDef> {
+    for i in 0..d.connectors.len() {
+        if d.connectors[i].name == name { return d.connectors.get_view(i) }
+    }
+    .None
+}
+
+pub fn PartDef.meta_text(d: PartDef, key: str) -> str {
+    for m in d.meta { if m.0 == key { return m.1.clone() } }
+    ""
+}
+
+/// The parts a document may refer to.
+pub struct Parts {
+    defs: Vec<PartDef> = []
+    /// Some points of each CAD mesh that was read, by the name of the mesh: enough for its outline on the page.
+    clouds: Vec<(str, Vec<math.DVec3>)> = []
+}
+
+/// Keeps up to 600 points of a CAD mesh, spread over all of it. `points` are those of its coarsest level.
+pub fn Parts.learn(mut p: Parts, asset: str, points: Vec<math.DVec3>) {
+    if points.len() == 0 || p.clouds.any({ c => c.0 == asset }) { return }
+    let step = (points.len() + 599) / 600
+    let out: Vec<math.DVec3> = []
+    let i: u64 = 0
+    while i < points.len() { out.push(points[i]); i += step }
+    p.clouds.push((asset.clone(), move out))
+}
+
+pub fn Parts.get(p: Parts, id: str) -> Option<view PartDef> {
+    for i in 0..p.defs.len() {
+        if p.defs[i].id == id { return p.defs.get_view(i) }
+    }
+    .None
+}

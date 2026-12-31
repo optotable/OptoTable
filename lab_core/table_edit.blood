@@ -1,0 +1,508 @@
+/// What the panels of a table and of the room change: typed fields, choices and buttons. Each gives one
+/// edit, or says why it cannot be done. Nothing is changed when the text is what the field shows already.
+namespace lab_core
+
+/// The fields of a table. The number of a corner or a zone counts from 0.
+@derive(Copy, Eq)
+pub enum TableField {
+    Name, X, Y, Turn, Top, Thick, Wide, Deep, Radius, NotchWide, NotchDeep
+    CornerX(u64), CornerY(u64), CornerR(u64)
+    PitchX, PitchY, Margin, OriginX, OriginY
+    ZoneName(u64), ZoneX(u64), ZoneY(u64), ZoneW(u64), ZoneH(u64), ZoneR(u64)
+    LegSize, LegInset, Standoff
+}
+
+/// The fields of the room. A door or window is named by its id.
+@derive(Copy, Eq)
+pub enum RoomField {
+    Wide, Deep, High, Thick
+    CornerX(u64), CornerY(u64)
+    DoorName(u64), DoorOffset(u64), DoorWide(u64), DoorHigh(u64), DoorSill(u64)
+}
+
+/// One edit with its name for Undo, what happened to doors and windows, and what is selected after it.
+pub struct Change { command: Command, label: str, fixes: Vec<OpeningFix> = [], select: Option<SelectionTarget> = .None }
+
+pub const GONE: str = "That item no longer exists."
+
+priv fn wrong(text: str) -> CommandError { CommandError { text: text.clone() } }
+
+/// What a field of a table shows; none when the table has no such field.
+pub fn Platform.shows(p: Platform, f: TableField, unit: LengthUnit) -> Option<str> {
+    let x = match f {
+        .Name => return .Some(p.name.clone())
+        .Turn => return .Some(format_angle_deg(p.rotation_z))
+        .ZoneName(k) => { if p.hole_grid is .Some(g) && k < g.exclusions.len() { return .Some(g.exclusions[k].name.clone()) }; return .None }
+        .X => p.position.x
+        .Y => p.position.y
+        .Top => p.top_height
+        .Thick => p.thickness
+        .Wide | .Deep => { if p.outline is .Polygon(_) { return .None }; let b = p.outline.bounds(); if f == .Wide { b.1.x - b.0.x } else { b.1.y - b.0.y } }
+        .Radius => if p.outline is .RoundedRectangle { size: _, radius } { radius } else { return .None }
+        .NotchWide => if p.outline is .LShape { size: _, notch, notch_corner: _ } { notch.x } else { return .None }
+        .NotchDeep => if p.outline is .LShape { size: _, notch, notch_corner: _ } { notch.y } else { return .None }
+        .CornerX(k) | .CornerY(k) | .CornerR(k) => {
+            let .Polygon(corners) = p.outline else { return .None }
+            if k >= corners.len() { return .None }
+            if f == .CornerX(k) { corners[k].point.x } else if f == .CornerY(k) { corners[k].point.y } else { corners[k].radius }
+        }
+        .PitchX | .PitchY | .Margin | .OriginX | .OriginY => {
+            let .Some(g) = p.hole_grid else { return .None }
+            let o = lattice_origin(g, p.outline.bounds())
+            match f { .PitchX => g.pitch.x, .PitchY => g.pitch.y, .Margin => g.margin, .OriginX => o.x, _ => o.y }
+        }
+        .ZoneX(k) | .ZoneY(k) | .ZoneW(k) | .ZoneH(k) | .ZoneR(k) => {
+            let .Some(g) = p.hole_grid else { return .None }
+            if k >= g.exclusions.len() { return .None }
+            match g.exclusions[k].shape {
+                .Rect { center, size } => if f == .ZoneX(k) { center.x } else if f == .ZoneY(k) { center.y } else if f == .ZoneW(k) { size.x } else if f == .ZoneH(k) { size.y } else { return .None }
+                .Circle { center, radius } => if f == .ZoneX(k) { center.x } else if f == .ZoneY(k) { center.y } else if f == .ZoneR(k) { radius } else { return .None }
+            }
+        }
+        .LegSize | .LegInset => match p.support { .Legs { size, inset } | .Isolators { size, inset } => if f == .LegSize { size } else { inset }, _ => return .None }
+        .Standoff => if p.support is .OnPlatform { parent: _, standoff } { standoff } else { return .None }
+    }
+    .Some(format_length(x, unit))
+}
+
+/// What a field of the room shows; none when the room has no such field.
+pub fn Room.shows(r: Room, f: RoomField, unit: LengthUnit) -> Option<str> {
+    let x = match f {
+        .Wide | .Deep => if r.rectangle() is .Some(s) { if f == .Wide { s.x } else { s.y } } else { return .None }
+        .High => r.wall_height
+        .Thick => r.wall_thickness
+        .CornerX(k) | .CornerY(k) => { if k >= r.outline.len() { return .None }; if f == .CornerX(k) { r.outline[k].x } else { r.outline[k].y } }
+        .DoorName(id) | .DoorOffset(id) | .DoorWide(id) | .DoorHigh(id) | .DoorSill(id) => {
+            let .Some(i) = r.openings.find_index { o => o.id == id } else { return .None }
+            if f == .DoorName(id) { return .Some(r.openings[i].name.clone()) }
+            if f == .DoorOffset(id) { r.openings[i].offset } else if f == .DoorWide(id) { r.openings[i].width } else if f == .DoorHigh(id) { r.openings[i].height } else { r.openings[i].sill }
+        }
+    }
+    .Some(format_length(x, unit))
+}
+
+/// The typed text says what the field shows already.
+priv fn same(text: str, shown: str, unit: LengthUnit, is_length: bool) -> bool {
+    if text == shown || text == "$shown ${unit.name()}" { return true }
+    if !is_length { return false }
+    if (try parse_length(text, unit)).ok() is .Some(x) { format_length(x, unit) == shown } else { false }
+}
+
+priv fn length(text: str, unit: LengthUnit) -> f64 fails { CommandError } { try { parse_length(text, unit)? } catch { ParseError { text: why } => fail wrong(why) } }
+
+/// Degrees with or without their sign, in radians.
+pub fn parse_angle(text: str) -> f64 fails { CommandError } {
+    let t = text.trim()
+    if t == "" { fail wrong("Enter a number") }
+    if t.contains(",") && !t.contains(".") { fail wrong("Use a dot as the decimal separator") }
+    let body: view str = t
+    for unit in ["°", "degrees", "degree", "degs", "deg"] { if t.len() > unit.len() && std.text.ascii_lower_str(t).ends_with(unit) { body = t[0..t.len() - unit.len()].trim(); break } }
+    let x = (try std.num.parse_f64(body)).ok() ?? std.f64.NAN
+    if !x.is_finite() { fail wrong("“$t” is not a number") }
+    to_radians(x)
+}
+
+/// Keeps the holes where they are when the outline or the grid changes under parts that stand on them.
+pub fn pin_grid(d: Document, mut p: Platform, old: Platform) {
+    if !d.nodes.any({ n => n.parent == .Platform(old.id) }) { return }
+    if old.hole_grid is .Some(g) && p.hole_grid is .Some(_) {
+        let at = lattice_origin(g, old.outline.bounds())
+        let grid = p.hole_grid.clone() ?? HoleGrid.metric()
+        grid.origin = .At(at)
+        p.hole_grid = .Some(move grid)
+    }
+}
+
+/// The table with one field changed, checked; none when that changes nothing.
+pub fn typed_table(d: Document, id: u64, f: TableField, typed: str, unit: LengthUnit) -> Option<Platform> fails { CommandError } {
+    let .Some(old) = d.platform(id) else { fail wrong(GONE) }
+    let text = typed.trim().clone()
+    let named = f is .Name | .ZoneName(_)
+    let .Some(shown) = old.shows(f, unit) else { fail wrong(GONE) }
+    if same(text, shown, unit, !named && f != .Turn) { return .None }
+    let p = old.to_owned()
+    if f == .Name { p.name = text }
+    else if f == .Turn { p.rotation_z = parse_angle(text)? }
+    else {
+        let to = if named { 0.0 } else { length(text, unit)? }
+        match f {
+            .X => p.position.x = to
+            .Y => p.position.y = to
+            .Top => p.top_height = to
+            .Thick => p.thickness = to
+            .Wide | .Deep => {
+                let b = p.outline.bounds()
+                let size = b.1.sub(b.0)
+                if f == .Wide { size.x = to } else { size.y = to }
+                p.outline = match p.outline { .RoundedRectangle { size: _, radius } => .RoundedRectangle { size, radius }, .LShape { size: _, notch, notch_corner } => .LShape { size, notch, notch_corner }, _ => .Rectangle { size } }
+            }
+            .Radius => { let b = p.outline.bounds(); p.outline = .RoundedRectangle { size: b.1.sub(b.0), radius: to } }
+            .NotchWide | .NotchDeep => if p.outline is .LShape { size, notch, notch_corner } {
+                let cut = notch
+                if f == .NotchWide { cut.x = to } else { cut.y = to }
+                p.outline = .LShape { size, notch: cut, notch_corner }
+            }
+            .CornerX(k) | .CornerY(k) | .CornerR(k) => {
+                let corners = p.outline.corners()
+                if f == .CornerX(k) { corners[k].point.x = to } else if f == .CornerY(k) { corners[k].point.y = to } else { corners[k].radius = to }
+                p.outline = .Polygon { corners: move corners }
+            }
+            .PitchX | .PitchY | .Margin | .OriginX | .OriginY => {
+                let g = p.hole_grid.clone() ?? HoleGrid.metric()
+                let o = lattice_origin(g, p.outline.bounds())
+                match f { .PitchX => g.pitch.x = to, .PitchY => g.pitch.y = to, .Margin => g.margin = to, .OriginX => g.origin = .At(math.DVec2.new(to, o.y)), _ => g.origin = .At(math.DVec2.new(o.x, to)) }
+                p.hole_grid = .Some(move g)
+            }
+            .ZoneName(k) | .ZoneX(k) | .ZoneY(k) | .ZoneW(k) | .ZoneH(k) | .ZoneR(k) => {
+                let g = p.hole_grid.clone() ?? HoleGrid.metric()
+                if f == .ZoneName(k) { g.exclusions[k].name = text }
+                else {
+                    g.exclusions[k].shape = match g.exclusions[k].shape {
+                        .Rect { center, size } => .Rect { center: math.DVec2.new(if f == .ZoneX(k) { to } else { center.x }, if f == .ZoneY(k) { to } else { center.y }), size: math.DVec2.new(if f == .ZoneW(k) { to } else { size.x }, if f == .ZoneH(k) { to } else { size.y }) }
+                        .Circle { center, radius } => .Circle { center: math.DVec2.new(if f == .ZoneX(k) { to } else { center.x }, if f == .ZoneY(k) { to } else { center.y }), radius: if f == .ZoneR(k) { to } else { radius } }
+                    }
+                }
+                p.hole_grid = .Some(move g)
+            }
+            .LegSize | .LegInset => p.support = match p.support {
+                .Legs { size, inset } => .Legs { size: if f == .LegSize { to } else { size }, inset: if f == .LegInset { to } else { inset } }
+                .Isolators { size, inset } => .Isolators { size: if f == .LegSize { to } else { size }, inset: if f == .LegInset { to } else { inset } }
+                _ => p.support
+            }
+            .Standoff => if p.support is .OnPlatform { parent, standoff: _ } { p.support = .OnPlatform { parent, standoff: to } }
+            _ => {}
+        }
+    }
+    if f is .Wide | .Deep | .Radius | .NotchWide | .NotchDeep | .CornerX(_) | .CornerY(_) | .CornerR(_) | .PitchX | .PitchY | .Margin { pin_grid(d, mut p, old) }
+    checked(p)?
+    .Some(move p)
+}
+
+priv fn checked(p: Platform) fails { CommandError } { try { p.validate()? } catch { PlatformError { text } => fail wrong(text) } }
+
+pub fn edit_table(d: Document, id: u64, f: TableField, text: str, unit: LengthUnit) -> Option<Change> fails { CommandError } {
+    let .Some(p) = typed_table(d, id, f, text, unit)? else { return .None }
+    let label = match f {
+        .Name => "Rename Platform", .X | .Y => "Move Platform", .Turn => "Change Rotation", .Top => "Change Top Height", .Thick => "Change Thickness"
+        .Wide => "Change Width", .Deep => "Change Depth", .Radius => "Change Corner Radius", .NotchWide => "Change Notch Width", .NotchDeep => "Change Notch Depth"
+        .CornerX(k) | .CornerY(k) | .CornerR(k) => "Move Corner ${k + 1}"
+        .PitchX => "Change Grid Pitch X", .PitchY => "Change Grid Pitch Y", .Margin => "Change Edge Margin", .OriginX | .OriginY => "Change Grid Origin"
+        .ZoneName(k) => "Rename Zone ${k + 1}", .ZoneX(k) | .ZoneY(k) | .ZoneW(k) | .ZoneH(k) | .ZoneR(k) => "Change Zone ${k + 1}"
+        .LegSize => "Change Leg Size", .LegInset => "Change Leg Inset", .Standoff => "Change standoff"
+    }
+    .Some(Change { command: .UpdatePlatform { platform: move p }, label, select: .Some(.Platform(id)) })
+}
+
+/// The room with one field changed; none when that changes nothing.
+pub fn typed_room(r: Room, f: RoomField, typed: str, unit: LengthUnit) -> Option<(Room, Vec<OpeningFix>)> fails { CommandError } {
+    let text = typed.trim().clone()
+    let named = f is .DoorName(_)
+    let .Some(shown) = r.shows(f, unit) else { fail wrong(GONE) }
+    if same(text, shown, unit, !named) { return .None }
+    let to = if named { 0.0 } else { length(text, unit)? }
+    try {
+        .Some(match f {
+            .Wide => r.with_rectangle(math.DVec2.new(to, (r.rectangle() ?? math.DVec2.ZERO).y))?
+            .Deep => r.with_rectangle(math.DVec2.new((r.rectangle() ?? math.DVec2.ZERO).x, to))?
+            .High => r.with_dimensions(to, r.wall_thickness)?
+            .Thick => r.with_dimensions(r.wall_height, to)?
+            .CornerX(k) => r.with_corner_moved(k, math.DVec2.new(to, r.outline[k].y))?
+            .CornerY(k) => r.with_corner_moved(k, math.DVec2.new(r.outline[k].x, to))?
+            .DoorName(id) | .DoorOffset(id) | .DoorWide(id) | .DoorHigh(id) | .DoorSill(id) => {
+                // A typed door is not moved to fit: a wrong number is refused.
+                let out = r.clone()
+                let i = r.openings.find_index({ o => o.id == id }) ?? 0
+                if f == .DoorName(id) { out.openings[i].name = text } else if f == .DoorOffset(id) { out.openings[i].offset = to } else if f == .DoorWide(id) { out.openings[i].width = to } else if f == .DoorHigh(id) { out.openings[i].height = to } else { out.openings[i].sill = to }
+                out.validate()?
+                (move out, [])
+            }
+        })
+    } catch { RoomError { text: why } => fail wrong(why) }
+}
+
+pub fn edit_room(d: Document, f: RoomField, text: str, unit: LengthUnit) -> Option<Change> fails { CommandError } {
+    let .Some(made) = typed_room(d.room, f, text, unit)? else { return .None }
+    let label = match f {
+        .Wide => "Change Width", .Deep => "Change Depth", .High => "Change Height", .Thick => "Change Thickness", .CornerX(k) | .CornerY(k) => "Move Corner ${k + 1}"
+        .DoorName(_) => "Change Door Name", .DoorOffset(_) => "Change Door Offset", .DoorWide(_) => "Change Door Width", .DoorHigh(_) => "Change Door Height", .DoorSill(_) => "Change Door Sill"
+    }
+    .Some(Change { command: .SetRoom { room: made.0 }, label, fixes: made.1, select: .Some(.Room) })
+}
+
+/// The number at the end of "platform.kind.2".
+priv fn last_number(id: str) -> u64 {
+    let parts = std.text.split(id, ".")
+    (try std.num.parse_u64(parts[parts.len() - 1])).ok() ?? 0
+}
+/// The number in the middle of "platform.corner.2.insert".
+priv fn third_number(id: str) -> u64 { let parts = std.text.split(id, "."); if parts.len() > 2 { (try std.num.parse_u64(parts[2])).ok() ?? 0 } else { 0 } }
+
+/// A button or a choice of the table panel, such as "platform.kind.2" or "platform.corner.0.insert".
+/// `table` is the selected table; 0 means the first one.
+pub fn table_action(d: Document, table: u64, id: str) -> Option<Change> fails { CommandError } {
+    if id.starts_with("platform.add.") { return .Some(add_table(d, table, id[13..])?) }
+    let which = if table != 0 { table } else if d.platforms.len() > 0 { d.platforms[0].id } else { 0 }
+    let .Some(old) = d.platform(which) else { fail wrong(GONE) }
+    if id == "platform.delete" { return .Some(Change { command: remove_platform_command(d, which), label: "Delete Platform" }) }
+    let p = old.to_owned()
+    let k = last_number(id)
+    let label = ""
+    let pin = true
+    if id.starts_with("platform.preset.") {
+        let .Some(size) = preset(id[16..]) else { fail wrong("Unknown preset ${id[16..]}") }
+        p = apply_preset(old, size)
+        label = "Apply ${size.label}"
+    } else if id.starts_with("platform.kind.") {
+        p.kind = if k == 0 { .OpticalTable } else if k == 1 { .Breadboard } else { .Custom }
+        label = "Change kind"
+        pin = false
+    } else if id.starts_with("platform.surface.") {
+        p.surface = if k == 0 { .Stainless } else { .BlackAnodized }
+        label = "Change surface"
+        pin = false
+    } else if id.starts_with("platform.outline.kind.") {
+        let b = p.outline.bounds()
+        let size = b.1.sub(b.0)
+        p.outline = match k {
+            0 => .Rectangle { size }
+            1 => .RoundedRectangle { size, radius: (25.0f64).min(size.x / 2.0).min(size.y / 2.0) }
+            2 => .LShape { size, notch: math.DVec2.new((size.x / 3.0).round(), (size.y / 3.0).round()), notch_corner: .XPosYPos }
+            _ => .Polygon { corners: old.outline.corners() }
+        }
+        label = "Change Outline to ${match k { 0 => "Rectangle", 1 => "Rounded Rectangle", 2 => "L-shape", _ => "Custom Polygon" }}"
+    } else if id.starts_with("platform.outline.notch_corner.") {
+        let .LShape { size, notch, notch_corner: _ } = p.outline else { fail wrong("Not an L-shape") }
+        p.outline = .LShape { size, notch, notch_corner: if k == 0 { .XNegYNeg } else if k == 1 { .XPosYNeg } else if k == 2 { .XPosYPos } else { .XNegYPos } }
+        label = "Change notch corner"
+        pin = false
+    } else if id.starts_with("platform.grid.standard.") {
+        let zones: Vec<ExclusionZone> = if p.hole_grid is .Some(g) { g.exclusions.clone() } else { [] }
+        if k == 0 { p.hole_grid = .None }
+        else if k < 3 || p.hole_grid.is_none() { let g = if k == 2 { HoleGrid.imperial() } else { HoleGrid.metric() }; g.exclusions = move zones; p.hole_grid = .Some(move g) }
+        label = match k { 0 => "Remove Hole Grid", 1 => "Use Metric Holes", 2 => "Use Imperial Holes", _ => "Use Custom Holes" }
+    } else if id.starts_with("platform.grid.") {
+        let .Some(now) = p.hole_grid else { fail wrong(GONE) }
+        let g = now.clone()
+        if id.starts_with("platform.grid.thread.") { g.thread = if k == 0 { .M4 } else if k == 1 { .M6 } else if k == 2 { .Unc8_32 } else { .Unc1_4_20 }; label = "Change thread" }
+        else { g.origin = if k == 0 { .Auto } else { .At(lattice_origin(g, p.outline.bounds())) }; label = "Change origin"; pin = false }
+        p.hole_grid = .Some(move g)
+    } else if id.starts_with("platform.support.on.") {
+        // The table that this one stands on.
+        if p.support is .OnPlatform { parent, standoff } {
+            if parent == k { return .None }
+            if d.platform(k).is_none() { fail wrong(GONE) }
+            p.support = .OnPlatform { parent: k, standoff }
+            p.position = math.DVec2.ZERO
+            p.rotation_z = 0.0
+        }
+        label = "Change name"
+        pin = false
+    } else if id.starts_with("platform.support.") {
+        if k == 3 {
+            if p.support is .OnPlatform { parent: _, standoff: _ } { return .None }
+            // The largest other table is the likeliest base; this one stands on its middle.
+            let best: Option<(f64, u64)> = .None
+            for q in d.platforms { if q.id != p.id { let b = q.outline.bounds(); let area = (b.1.x - b.0.x) * (b.1.y - b.0.y); if !(best is .Some(x) && x.0 > area) { best = .Some((area, q.id)) } } }
+            let .Some(base) = best else { fail wrong("There is no other platform to stand on") }
+            p.position = math.DVec2.ZERO
+            p.rotation_z = 0.0
+            p.support = .OnPlatform { parent: base.1, standoff: 100.0 }
+        } else { p.support = if k == 0 { .Legs { size: 120.0, inset: 150.0 } } else if k == 1 { .Isolators { size: 120.0, inset: 150.0 } } else { .Fixed } }
+        label = "Change support"
+        pin = false
+    } else if id.starts_with("platform.corner.") {
+        let .Polygon(corners) = p.outline else { fail wrong("Only custom outlines have editable corners") }
+        let n = corners.len()
+        let i = if id.ends_with(".append") { n - 1 } else { third_number(id) }
+        if i >= n { fail wrong("Corner ${i + 1} does not exist") }
+        let ring: Vec<lab_geom.FilletCorner> = []
+        if id.ends_with(".delete") {
+            if n <= 3 { fail wrong("An outline needs at least 3 corners") }
+            ring = [corners[j] for j in 0..n if j != i]
+            label = "Remove Corner ${i + 1}"
+        } else {
+            for j in 0..n { ring.push(corners[j]); if j == i { ring.push(lab_geom.FilletCorner { point: corners[j].point.add(corners[(j + 1) % n].point).scale(0.5) }) } }
+            label = "Add Corner"
+        }
+        p.outline = .Polygon { corners: move ring }
+    } else if id.starts_with("platform.zone.") {
+        let .Some(now) = p.hole_grid else { fail wrong("No hole grid on platform") }
+        let g = now.clone()
+        let b = p.outline.bounds()
+        let center = b.0.add(b.1).scale(0.5)
+        let name = "Zone ${g.exclusions.len() + 1}"
+        if id == "platform.zone.add_rect" { g.exclusions.push(ExclusionZone { name, shape: .Rect { center, size: math.DVec2.splat(100.0) } }); label = "Add Zone" }
+        else if id == "platform.zone.add_circle" { g.exclusions.push(ExclusionZone { name, shape: .Circle { center, radius: 50.0 } }); label = "Add Zone" }
+        else {
+            let i = third_number(id)
+            if i >= g.exclusions.len() { fail wrong(GONE) }
+            g.exclusions = [g.exclusions[j].clone() for j in 0..g.exclusions.len() if j != i]
+            label = "Remove Zone ${i + 1}"
+        }
+        p.hole_grid = .Some(move g)
+        pin = false
+    } else { fail wrong("Unknown action $id") }
+    if pin { pin_grid(d, mut p, old) }
+    checked(p)?
+    if p == old { return .None }
+    .Some(Change { command: .UpdatePlatform { platform: move p }, label, select: .Some(.Platform(which)) })
+}
+
+/// A new table from a preset; a breadboard goes on the selected table. "raised-bb" stands on it with posts.
+priv fn add_table(d: Document, table: u64, name: str) -> Change fails { CommandError } {
+    let id = d.next_id
+    if name == "raised-bb" {
+        if d.platform(table).is_none() { fail wrong("Select the platform the breadboard should stand on") }
+        let .Some(size) = preset("bb-m-300x300") else { fail wrong(GONE) }
+        let p = platform_from_preset(d, size, id, .Some(table))
+        p.position = math.DVec2.ZERO
+        p.rotation_z = 0.0
+        p.support = .OnPlatform { parent: table, standoff: 100.0 }
+        return Change { command: .AddPlatform { platform: move p, index: .None }, label: "Add Raised breadboard", select: .Some(.Platform(id)) }
+    }
+    let .Some(size) = preset(name) else { fail wrong("Unknown preset $name") }
+    let p = platform_from_preset(d, size, id, if table != 0 { .Some(table) } else { .None })
+    Change { command: .AddPlatform { platform: move p, index: .None }, label: "Add ${size.label}", select: .Some(.Platform(id)) }
+}
+
+/// The table with this shape as zone `index`; one past the last zone makes a new one. The drag of a zone
+/// makes its one edit with this. None when that is not a valid table.
+pub fn set_zone(d: Document, table: u64, index: u64, shape: ZoneShape) -> Option<Command> {
+    let .Some(old) = d.platform(table) else { return .None }
+    let .Some(now) = old.hole_grid else { return .None }
+    let p = old.to_owned()
+    let g = now.clone()
+    if index >= g.exclusions.len() { g.exclusions.push(ExclusionZone { name: "Zone ${g.exclusions.len() + 1}", shape }) } else { g.exclusions[index].shape = shape }
+    p.hole_grid = .Some(move g)
+    if (try p.validate()).ok().is_none() { return .None }
+    .Some(.UpdatePlatform { platform: move p })
+}
+
+pub fn add_rect_zone(d: Document, platform: u64, center: math.DVec2, size: math.DVec2) -> Option<Command> { set_zone(d, platform, MAX_ID, .Rect { center, size }) }
+pub fn add_circle_zone(d: Document, platform: u64, center: math.DVec2, radius: f64) -> Option<Command> { set_zone(d, platform, MAX_ID, .Circle { center, radius }) }
+
+/// The best place for an opening of this width: in the largest gap of the longest wall that has room.
+pub fn best_wall_gap(r: Room, wide: f64) -> Option<(u64, f64)> {
+    let best: Option<(f64, f64, u64, f64)> = .None
+    for w in 0..r.outline.len() {
+        let l = r.opening_limits(w)
+        if l.1.is_nan() || l.1 <= l.0 { continue }
+        let mine: Vec<(f64, f64)> = [(o.offset, o.width) for o in r.openings if o.wall == w]
+        mine.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+        let from = l.0
+        let gap: Option<(f64, f64)> = .None
+        for k in 0..mine.len() + 1 {
+            let to = if k < mine.len() { mine[k].0 - JAMB } else { l.1 }
+            if to - from >= wide - 1e-6 && !(gap is .Some(g) && g.1 > to - from) { gap = .Some((from, to - from)) }
+            if k < mine.len() { from = mine[k].0 + mine[k].1 + JAMB }
+        }
+        let .Some(g) = gap else { continue }
+        let long = r.wall_length(w)
+        if !(best is .Some(b) && (b.0 > long || (b.0 == long && b.1 >= g.1))) { best = .Some((long, g.1, w, g.0 + (g.1 - wide) / 2.0)) }
+    }
+    if best is .Some(b) { .Some((b.2, b.3)) } else { .None }
+}
+
+priv fn add_opening(d: Document, window: bool) -> Change fails { CommandError } {
+    let wide = if window { 1200.0 } else { 1000.0 }
+    let .Some(at) = best_wall_gap(d.room, wide) else { fail wrong(if window { "No wall is long enough for a 1.2 m window" } else { "No wall is long enough for a 1 m door" }) }
+    let kind = if window { "Window" } else { "Door" }
+    let n: u64 = 1
+    while (d.room.openings.any { o => o.name == "$kind $n" }) { n += 1 }
+    let r = d.room.clone()
+    let id = d.next_id
+    for o in r.openings { id = std.num.max(id, o.id + 1) }
+    r.openings.push(Opening { id, name: "$kind $n", wall: at.0, offset: at.1, width: wide, height: if window { 1200.0 } else { (2100.0f64).min(r.wall_height - 100.0) }, sill: if window { 900.0 } else { 0.0 } })
+    // A door needs a room.
+    r.walls = true
+    try { r.validate()? } catch { RoomError { text } => fail wrong(text) }
+    Change { command: .SetRoom { room: move r }, label: "Add $kind", select: .Some(.Room) }
+}
+
+pub fn add_door(d: Document) -> Change fails { CommandError } { add_opening(d, false)? }
+pub fn add_window(d: Document) -> Change fails { CommandError } { add_opening(d, true)? }
+
+/// Builds the room, or takes it away; its shape stays in the project.
+pub fn toggle_walls(d: Document) -> Command { let r = d.room.clone(); r.walls = !r.walls; .SetRoom { room: move r } }
+
+/// A button or a choice of the room panel, such as "room.make_l" or "room.door.7.wall.2".
+pub fn room_action(d: Document, id: str) -> Option<Change> fails { CommandError } {
+    let r = d.room.clone()
+    if id == "room.walls" { return .Some(Change { command: toggle_walls(d), label: if r.walls { "Remove Room" } else { "Add Room" } }) }
+    if id == "room.door.add" { return .Some(add_door(d)?) }
+    if id == "room.window.add" { return .Some(add_window(d)?) }
+    let k = third_number(id)
+    try {
+        if id == "room.make_l" { let m = r.with_l_shape()?; return .Some(shaped(move m.0, move m.1, "Make L-shape")) }
+        if id == "room.make_rect" { let b = lab_geom.bounds(r.outline); let m = r.with_rectangle(b.1.sub(b.0))?; return .Some(shaped(move m.0, move m.1, "Make Rectangle")) }
+        if id == "room.corner.append" { let m = r.with_corner_inserted(r.outline.len() - 1)?; return .Some(shaped(move m.0, move m.1, "Add Corner")) }
+        if id.starts_with("room.corner.") && id.ends_with(".insert") { let m = r.with_corner_inserted(k)?; return .Some(shaped(move m.0, move m.1, "Add Corner")) }
+        if id.starts_with("room.corner.") && id.ends_with(".delete") { let m = r.with_corner_removed(k)?; return .Some(shaped(move m.0, move m.1, "Remove Corner ${k + 1}")) }
+        if id.starts_with("room.door.") {
+            let .Some(i) = r.openings.find_index { o => o.id == k } else { fail wrong(GONE) }
+            if id.ends_with(".delete") {
+                let window = r.openings[i].sill > 1e-6 || r.openings[i].name.starts_with("Window")
+                r.openings = [r.openings[j].clone() for j in 0..r.openings.len() if j != i]
+                return .Some(shaped(move r, [], if window { "Remove Window" } else { "Remove Door" }))
+            }
+            if r.openings[i].wall == last_number(id) { return .None }
+            r.openings[i].wall = last_number(id)
+            r.validate()?
+            return .Some(shaped(move r, [], "Change Door Wall"))
+        }
+    } catch { RoomError { text } => fail wrong(text), _ => ? }
+    fail wrong("Unknown action $id")
+}
+
+priv fn shaped(move room: Room, move fixes: Vec<OpeningFix>, label: str) -> Change { Change { command: .SetRoom { room: move room }, label: label.clone(), fixes: move fixes, select: .Some(.Room) } }
+
+/// A wall dragged by the pointer, as one edit.
+pub fn move_wall(d: Document, wall: u64, by: f64) -> Change fails { CommandError } {
+    try { let m = d.room.with_wall_moved(wall, by)?; shaped(move m.0, move m.1, "Move Wall ${wall + 1}") } catch { RoomError { text } => fail wrong(text) }
+}
+
+/// Another outline for the room, as one edit.
+pub fn reshape_room(d: Document, outline: Vec<math.DVec2>) -> Change fails { CommandError } {
+    let r = d.room.clone()
+    r.outline = outline.clone()
+    let fixes = r.refit_openings()
+    try { r.validate()? } catch { RoomError { text } => fail wrong(text) }
+    shaped(move r, move fixes, "Paste Corners")
+}
+
+/// Corners from text: one per line, x, y and maybe a radius, with commas, tabs or spaces between them.
+pub fn parse_corners(text: str, unit: LengthUnit, radius: bool) -> Vec<lab_geom.FilletCorner> fails { CommandError } {
+    let out: Vec<lab_geom.FilletCorner> = []
+    let row: u64 = 0
+    for raw in std.text.split(text.replace("\r", ""), "\n") {
+        row += 1
+        let line = raw.trim()
+        if line == "" { continue }
+        let cells: Vec<str> = [c.trim().clone() for c in std.text.split(if line.contains(",") || line.contains("\t") { line.replace("\t", ",") } else { line.replace(" ", ",") }, ",") if c.trim() != ""]
+        if cells.len() < 2 { fail wrong("line $row: expected at least x and y coordinates") }
+        try {
+            out.push(lab_geom.FilletCorner { point: math.DVec2.new(parse_length(cells[0], unit)?, parse_length(cells[1], unit)?), radius: if radius && cells.len() > 2 { parse_length(cells[2], unit)? } else { 0.0 } })
+        } catch { ParseError { text: why } => fail wrong("line $row: $why") }
+    }
+    if out.len() < 3 { fail wrong("An outline needs at least 3 corners") }
+    move out
+}
+
+/// Pasted corners for the selected table, or for the room when `table` is 0.
+pub fn paste_corners(d: Document, table: u64, text: str, unit: LengthUnit) -> Change fails { CommandError } {
+    let corners = parse_corners(text, unit, table != 0)?
+    if table == 0 { return reshape_room(d, [c.point for c in corners])? }
+    let .Some(old) = d.platform(table) else { fail wrong(GONE) }
+    let p = old.to_owned()
+    p.outline = .Polygon { corners: move corners }
+    checked(p)?
+    Change { command: .UpdatePlatform { platform: move p }, label: "Paste Corners", select: .Some(.Platform(table)) }
+}
+
+/// How many parts stand outside the edge of their table.
+pub fn parts_outside(d: Document, p: Platform) -> u64 {
+    let ring = (try p.outline.flatten()).ok() ?? []
+    let n: u64 = 0
+    for x in d.nodes { if x.parent == .Platform(p.id) && !lab_geom.point_in_polygon(ring, math.DVec2.new(x.position.x, x.position.y)) { n += 1 } }
+    n
+}

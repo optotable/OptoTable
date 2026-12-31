@@ -1,0 +1,62 @@
+/// Links to CAD files: which ones can be used, and whether what came back is a STEP file. Nothing here reaches the network.
+namespace lab_import
+
+@derive(Eq)
+pub enum Link {
+    /// The page of a part at Thorlabs.
+    Item(str)
+    /// A STEP file.
+    File(str)
+}
+
+const NO_LINK: str = "Paste a Thorlabs item page (thorlabs.com/item/…) or a direct link to a .step file."
+
+/// Reads what the user pasted.
+pub fn step_from_url(url: str) -> Link fails { ImportError } {
+    let u = url.trim().clone()
+    let low = std.text.lower(u)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { 0 }
+    let web = from > 0
+    if low[from..].starts_with("www.") { from += 4 }
+    if low[from..].starts_with("thorlabs.com/item/") {
+        let part = decode(first_of(u[from + 18..].clone(), "?#/"))
+        if part != "" && std.bytes.of_str(part).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '/' || b == '.' || b == '+' }) { return .Item(part) }
+        fail ImportError { text: NO_LINK }
+    }
+    if web && is_step_name(first_of(low, "?#")) { return .File(u) }
+    fail ImportError { text: NO_LINK }
+}
+
+/// The text before the first of these signs.
+priv fn first_of(s: str, ends: str) -> str {
+    for i in 0..s.len() { for k in 0..ends.len() { if s.byte(i) == ends.byte(k) { return s[0..i].clone() } } }
+    s.clone()
+}
+
+priv fn digit(b: u8) -> Option<u8> { let c = std.text.ascii_lower(b); if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None } }
+
+/// The text of a link with its `%2F` signs read.
+priv fn decode(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && digit(s.byte(i + 1)) is .Some(a) && digit(s.byte(i + 2)) is .Some(b) { out.push(a * 16 + b); i += 3 } else { out.push(s.byte(i)); i += 1 }
+    }
+    (try std.text.from_utf8_slice(out)).ok() ?? s.clone()
+}
+
+/// A safe file name for a link to a STEP file.
+pub fn link_file(url: str) -> str { let p = std.text.split(first_of(url, "?#"), "/"); lab_catalog.safe_name(decode(p[p.len() - 1])) }
+
+/// Only encrypted links are fetched.
+pub fn need_https(url: str) fails { ImportError } {
+    if !std.text.lower(url.trim()).starts_with("https://") { fail ImportError { text: "Only https:// links can be downloaded, not $url" } }
+}
+
+/// Whether bytes are a STEP file: at least a kilobyte, with the right first words.
+pub fn is_step(bytes: [u8]) -> bool {
+    let mark = "ISO-10303-21"
+    if bytes.len() < 1024 { return false }
+    for i in 0..mark.len() { if bytes[i] != mark.byte(i) { return false } }
+    true
+}

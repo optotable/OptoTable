@@ -1,0 +1,104 @@
+/// Moves of whole selections: by keyboard, and together with a part that is dragged.
+namespace lab_mates
+
+@derive(Copy)
+pub enum Nudge {
+    /// Holes to the right and up; parts that stand free move by the same distance.
+    Step { x: i64, y: i64 }
+    /// Millimetres.
+    Fine { x: f64, y: f64 }
+    Turn { degrees: f64 }
+}
+
+priv fn no_move(text: str) -> lab_core.CommandError { lab_core.CommandError { text: text.clone() } }
+
+priv fn check_free(n: lab_core.Node) fails { lab_core.CommandError } {
+    if n.locked { fail no_move("\"${n.name}\" is locked.") }
+    if n.attach is .Joint { .. } { fail no_move("\"${n.name}\" is held by a joint; it moves through its joint.") }
+}
+
+/// Moves or turns the stacks of these parts, as one edit.
+pub fn nudge(d: lab_core.Document, ids: Vec<u64>, how: Nudge) -> lab_core.Command fails { lab_core.CommandError } {
+    let roots = if ids.len() > 1 { d.chain_roots(ids) } else { [d.mate_root(id) for id in ids] }
+    let out: Vec<lab_core.Command> = []
+    for r in roots {
+        let .Some(n) = d.node(r) else { continue }
+        if d.top_parent(r) != d.top_parent(roots[0]) { fail no_move("Parts on different tables cannot move together.") }
+        check_free(n)?
+        let p = n.position
+        let c: lab_core.Command = match how {
+            .Turn { degrees } => .SetPlacement { id: r, position: p, rotation: math.DQuat.from_rotation_z(lab_core.to_radians(degrees)).mul(n.rotation) }
+            .Fine { x, y } => .SetAttach { id: r, parent: n.parent, attach: .Free, position: p.add(math.DVec3.new(x, y, 0.0)), rotation: n.rotation }
+            .Step { x, y } => {
+                let on: u64 = if n.parent is .Platform(t) { t } else { 0 }
+                if n.attach is .Hole { hole } && d.platform(on) is .Some(t) {
+                    let holes = try { lab_core.compute_holes(t)? } catch { lab_core.PlatformError { text } => fail lab_core.CommandError { text } }
+                    let to = lab_core.LatticeIndex { i: hole.i + x, j: hole.j + y }
+                    if !holes.contains(to) { fail no_move("No hole there.") }
+                    let by = holes.position(to).sub(holes.position(hole))
+                    .SetAttach { id: r, parent: n.parent, attach: .Hole { hole: to }, position: p.add(by.extend(0.0)), rotation: n.rotation }
+                } else {
+                    let pitch = math.DVec2.splat(25.0)
+                    if d.platform(on) is .Some(t) && t.hole_grid is .Some(g) { pitch = g.pitch }
+                    .SetPlacement { id: r, position: p.add(math.DVec3.new(x.to_f64() * pitch.x, y.to_f64() * pitch.y, 0.0)), rotation: n.rotation }
+                }
+            }
+        }
+        // A constrained part keeps its constraints: it goes as far as they let it.
+        if n.attach is .Constrained { constraints } {
+            let to = match c { .SetPlacement { position, rotation, .. } => (position, rotation), .SetAttach { position, rotation, .. } => (position, rotation), _ => (p, n.rotation) }
+            let at = solve(to, constraints)
+            out.push(.SetAttach { id: r, parent: n.parent, attach: n.attach.clone(), position: at.0, rotation: at.1 })
+        } else { out.push(move c) }
+    }
+    .Batch(move out)
+}
+
+/// Moves parts together. `lead` is the edit of the part that is dragged, `others` are the other bottom parts.
+/// When one of them stands in a hole, all move by whole holes. A turn stays with the dragged part.
+pub fn move_block(d: lab_core.Document, move lead: lab_core.Command, others: Vec<u64>) -> lab_core.Command fails { lab_core.CommandError } {
+    let .SetAttach { id, parent, attach: _, position, rotation } = lead else { return move lead }
+    let .Some(n) = d.node(id) else { return move lead }
+    if n.locked { fail no_move("\"${n.name}\" is locked.") }
+    if lab_core.turn_between(rotation, n.rotation) > 1e-6 { return move lead }
+    let all: Vec<u64> = [id]
+    for o in others { if !all.contains(o) && d.node_index(o).is_some() { all.push(o) } }
+    let table: Option<u64> = .None
+    for m in all {
+        let .Some(x) = d.node(m) else { continue }
+        check_free(x)?
+        if d.top_parent(m) != d.top_parent(id) { fail no_move("Parts on different tables cannot move together.") }
+        if x.attach is .Hole { .. } && x.parent is .Platform(t) { table = .Some(t) }
+    }
+    let from = if d.node_pose(id) is .Some(q) { q.0 } else { n.position }
+    let to = if parent is .Node(up) && d.node_pose(up) is .Some(q) { q.0.add(q.1.mul_vec3(position)) } else { position }
+    let by = to.sub(from)
+    let holes: Option<lab_core.HoleSet> = .None
+    let di: i64 = 0
+    let dj: i64 = 0
+    if table is .Some(t) && d.platform(t) is .Some(p) {
+        let h = try { lab_core.compute_holes(p)? } catch { lab_core.PlatformError { text } => fail lab_core.CommandError { text } }
+        if h.pitch.x <= 0.0 || h.pitch.y <= 0.0 { fail no_move("A part would leave the table.") }
+        di = std.f64.round((by.x / h.pitch.x).clamp(-1e6, 1e6)).to_i64()
+        dj = std.f64.round((by.y / h.pitch.y).clamp(-1e6, 1e6)).to_i64()
+        by = math.DVec3.new(di.to_f64() * h.pitch.x, dj.to_f64() * h.pitch.y, 0.0)
+        holes = .Some(move h)
+    }
+    let out: Vec<lab_core.Command> = []
+    for m in all {
+        let .Some(x) = d.node(m) else { continue }
+        if x.attach is .Hole { hole } && holes is .Some(h) {
+            let at = lab_core.LatticeIndex { i: hole.i + di, j: hole.j + dj }
+            if !h.contains(at) { fail no_move("A part would leave the table.") }
+            out.push(.SetAttach { id: m, parent: x.parent, attach: .Hole { hole: at }, position: x.position.add(h.position(at).sub(h.position(hole)).extend(0.0)), rotation: x.rotation })
+        } else {
+            let local = if x.parent is .Node(up) && d.node_pose(up) is .Some(q) { q.1.conjugate().mul_vec3(by) } else { by }
+            let at = (x.position.add(local), x.rotation)
+            // The dragged part comes solved, unless it now goes by whole holes.
+            if x.attach is .Constrained { constraints } && (m != id || holes.is_some()) { at = solve(at, constraints) }
+            out.push(.SetAttach { id: m, parent: x.parent, attach: x.attach.clone(), position: at.0, rotation: at.1 })
+        }
+    }
+    .Batch(move out)
+}
+

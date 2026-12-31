@@ -1,0 +1,295 @@
+namespace lab_app
+
+/// Types a text into a field and leaves it.
+priv fn fill(mut s: State, e: Edit, text: str) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { press(mut s, .Type(e, text.clone())); press(mut s, .Commit) }
+
+/// The file without the number of the next id, which only grows, as in LabSetup.
+priv fn written(text: str) -> str { text[0..text.find("\"next_id\"") ?? text.len()] }
+
+/// Undoes everything, does it again, and tells whether both ends are the same files as before.
+priv fn there_and_back(mut s: State, first: str) -> bool needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let last = s.project.doc.to_json()
+    let n: u64 = 0
+    while s.history.can_undo() && n < 500 { press(mut s, .Run("edit.undo")); n += 1 }
+    if written(s.project.doc.to_json()) != written(first) { return false }
+    for _ in 0..n { press(mut s, .Run("edit.redo")) }
+    written(s.project.doc.to_json()) == written(last)
+}
+
+test "the table panel changes every property, and undo and redo end in equal files" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let first = s.project.doc.to_json()
+        let id = s.project.doc.platforms[0].id
+        press(mut s, .PickTable(id))
+        for do in ["platform.kind.1", "platform.outline.kind.1", "platform.outline.kind.2", "platform.outline.notch_corner.0", "platform.outline.kind.3", "platform.corner.0.insert", "platform.corner.append", "platform.corner.1.delete", "platform.grid.standard.3", "platform.grid.thread.0", "platform.grid.origin.1", "platform.support.1", "platform.surface.1", "platform.zone.new_rect", "platform.zone.new_circle"] {
+            press(mut s, .Run(do.clone()))
+            assert s.table() == id
+            // The whole panel is drawn after each step.
+            assert spoken(s).len() > 40
+        }
+        assert s.history.undo_label() == "Add Zone" && s.project.doc.platforms[0].hole_grid.clone().map({ move g => g.exclusions.len() }) == .Some(2)
+        for f in [(lab_core.TableField.PitchX, "20"), (.ZoneW(0), "250"), (.ZoneR(1), "75"), (.CornerX(0), "-650"), (.LegSize, "80"), (.Turn, "15"), (.X, "0.2 m")] { fill(mut s, .Table(f.0), f.1); assert saved_text(s, .Table(f.0)) == (if f.0 == .X { "200" } else { f.1 }) }
+        fill(mut s, .Table(.Name), "Bench")
+        assert seen(s, "Bench", "") && seen(s, "Zone 1 width", "250") && seen(s, "Corner 1 X", "-650")
+        // A wrong text says why and changes nothing.
+        fill(mut s, .Table(.CornerR(0)), "9000")
+        assert s.message.contains("radius is too large") && saved_text(s, .Table(.CornerR(0))) == "0"
+        assert there_and_back(mut s, first)
+    }
+}
+
+test "the card shows what is typed before it is an edit" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        press(mut s, .Run("platform.outline.kind.3"))
+        press(mut s, .Type(.Table(.CornerX(1)), "900"))
+        let now = s.typed_platform(s.project.doc.platforms[0])
+        assert !now.1 && now.0.outline.corners()[1].point.x == 900.0 && s.project.doc.platforms[0].outline.corners()[1].point.x == 600.0 && s.hot_corner() == .Some(1)
+        press(mut s, .Type(.Table(.CornerX(1)), "9e9x"))
+        assert s.typed_platform(s.project.doc.platforms[0]).1
+        press(mut s, .Drop)
+        assert s.hot_corner() == .None
+    }
+}
+
+test "tables are added from the menu, raised, resized and deleted with their parts" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        press(mut s, .Tab(1))
+        press(mut s, .Point { text: "Add a table or breadboard", x: 40.0, y: 120.0 })
+        press(mut s, .Run("platform.add"))
+        assert s.layer == .Presets { x: 40.0, y: 124.0, change: false }
+        assert seen(s, "Raised breadboard", "dimmed")
+        assert seen(s, "1500 ", "1200 mm")
+        let rows = preset_rows(.Millimetre, false)
+        assert rows.len() == 36
+        assert rows[0].0 == "Optical tables (metric)" && rows[rows.len() - 1].0 == "Custom" && preset_rows(.Inch, true).len() == 35 && preset_rows(.Inch, true)[0].0 == "Optical tables (imperial)"
+        press(mut s, .Run("platform.add.table-m-1500x1200"))
+        assert s.layer == .None && s.project.doc.platforms.len() == 2 && s.table() == s.project.doc.platforms[1].id
+        press(mut s, .Run("platform.preset"))
+        assert s.layer is .Presets { x: _, y: _, change } && change
+        press(mut s, .Run("platform.preset.bb-m-600x600"))
+        assert saved_text(s, .Table(.Wide)) == "600"
+        press(mut s, .Run("platform.add.raised-bb"))
+        assert s.project.doc.platforms.len() == 3 && saved_text(s, .Table(.Standoff)) == "100" && seen(s, "On platform", "")
+        // The one below cannot go while a board stands on it.
+        press(mut s, .PickTable(s.project.doc.platforms[1].id))
+        press(mut s, .Run("platform.delete"))
+        assert s.project.doc.platforms.len() == 3 && s.message.contains("other platforms sit on")
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        let name = s.project.doc.platforms[0].name.clone()
+        let parts = s.project.doc.nodes.len()
+        press(mut s, .Run("selection.delete"))
+        assert s.project.doc.platforms.len() == 2 && s.message == "Deleted $name and ${parts - s.project.doc.nodes.len()} parts" && s.table() == 0
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.nodes.len() == parts
+    }
+}
+
+test "the room is added, reshaped and gets doors, and the scene has real openings" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        if s.project.doc.room.walls { press(mut s, .Run("room.walls")) }
+        s.history = lab_core.History {}
+        let first = s.project.doc.to_json()
+        assert s.scene.view.walls.len() == 0 && !(scene_lines(s).any { l => l.room })
+        press(mut s, .Run("room.walls"))
+        assert s.scene.view.walls.len() == 4
+        assert s.history.undo_label() == "Add Room"
+        assert (scene_lines(s).any { l => l.room })
+        let bare = s.scene.view.faces.len()
+        let had = s.project.doc.room.openings.len()
+        press(mut s, .Run("room.door.add"))
+        press(mut s, .Run("room.window.add"))
+        assert s.project.doc.room.openings.len() == had + 2 && s.scene.view.faces.len() > bare && seen(s, "Door ${had + 1} name", "") && seen(s, "Window 1 name", "")
+        let door = s.project.doc.room.openings[had].id
+        fill(mut s, .Room(.DoorOffset(door)), "300")
+        assert saved_text(s, .Room(.DoorOffset(door))) == "300"
+        press(mut s, .Run("room.door.$door.wall"))
+        assert s.layer is .Walls { .. } && layer_rows(s).len() == 4 && label_of(s, layer_rows(s)[1]).starts_with("Wall 2 · ")
+        press(mut s, .Run("room.door.$door.wall.1"))
+        assert s.project.doc.room.openings[had].wall == 1 && s.layer == .None
+        fill(mut s, .Room(.Wide), "7 m")
+        assert s.project.doc.room.outline[1].x - s.project.doc.room.outline[0].x == 7000.0 || saved_text(s, .Room(.Wide)) == "7000"
+        press(mut s, .Run("room.make_l"))
+        assert s.scene.view.walls.len() == 6 && saved_text(s, .Room(.Wide)) == ""
+        press(mut s, .Run("room.corner.append"))
+        press(mut s, .Run("room.make_rect"))
+        assert s.scene.view.walls.len() == 4
+        press(mut s, .Run("set.walls.2"))
+        assert s.scene.view.walls.len() == 0
+        press(mut s, .Run("set.walls.1"))
+        assert s.scene.view.walls.len() == 4 && !s.scene.view.clears
+        assert there_and_back(mut s, first)
+    }
+}
+
+test "pasted corners become the outline, or say why they cannot" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        press(mut s, .Run("platform.corners.paste"))
+        assert s.layer == .Paste { room: false } && s.wants_clipboard && spoken(s).len() > 0
+        s.pasted = "0, 0\n800, x"
+        press(mut s, .Run("set.paste.apply"))
+        assert s.layer != .None && s.pasted_why.starts_with("line 2:")
+        s.pasted = "0\t0\r\n800\t0\r\n800\t500\t20\r\n0\t500\r\n"
+        press(mut s, .Run("set.paste.apply"))
+        assert s.layer == .None && s.project.doc.platforms[0].outline.corners()[2].radius == 20.0 && s.history.undo_label() == "Paste Corners"
+    }
+}
+
+/// A place on the table as a point of the picture.
+priv fn on_page(s: State, p: math.DVec2) -> math.DVec2 { s.camera.place(lab_view.table_point(s.project.doc, s.zoning.table, p), s.size()) ?? math.DVec2.ZERO }
+
+test "zones are drawn, moved and resized with the pointer, each as one undo step" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let first = s.project.doc.to_json()
+        press(mut s, .Tab(1))
+        press(mut s, .Run("platform.zone.add_rect"))
+        let table = s.zoning.table
+        assert s.tool == .Zone && s.camera.flat && table == s.project.doc.platforms[0].id && is_on(s, "platform.zone.add_rect") && hint(s).starts_with("Drag on the table to draw")
+        let was = lab_view.zones_of(s.project.doc, table).len()
+        let none = ui.Mods {}
+        let pull = [(math.DVec2.new(-500.0, 210.0), math.DVec2.new(-290.0, 390.0))]
+        for q in pull {
+            let a = on_page(s, q.0)
+            let b = on_page(s, q.1)
+            press(mut s, .Down { x: a.x, y: a.y, button: .Left, mods: none })
+            press(mut s, .Move { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, mods: none })
+            press(mut s, .Move { x: b.x, y: b.y, mods: none })
+            assert s.zoning.drag.is_some() && !s.is_changed()
+            press(mut s, .Up { x: b.x, y: b.y, left: 0.0, top: 0.0 })
+        }
+        let zones = lab_view.zones_of(s.project.doc, table)
+        assert zones.len() == was + 1 && s.history.undo_label() == "Edit Zone ${was + 1}" && s.zoning.chosen == .Some(was) && hint(s) == "" && seen(s, "Zone ${was + 1} width", "")
+        let .Rect { center, size } = zones[was] else { assert false; return }
+        assert (size.x - 200.0).abs() < 1e-9 && (size.y - 200.0).abs() < 1e-9
+        // The right edge goes two holes to the right.
+        let a = on_page(s, math.DVec2.new(center.x + size.x / 2.0, center.y))
+        let b = on_page(s, math.DVec2.new(center.x + size.x / 2.0 + 50.0, center.y))
+        press(mut s, .Down { x: a.x, y: a.y, button: .Left, mods: none })
+        press(mut s, .Move { x: b.x, y: b.y, mods: none })
+        press(mut s, .Up { x: b.x, y: b.y, left: 0.0, top: 0.0 })
+        assert saved_text(s, .Table(.ZoneW(was))) == "250"
+        // Escape takes the handles away first, then the tool.
+        press(mut s, .Back)
+        assert s.tool == .Zone && s.zoning.chosen == .None
+        press(mut s, .Back)
+        assert s.tool == .Select
+        assert there_and_back(mut s, first)
+    }
+}
+
+/// The window has a thing or a field whose spoken words begin so and have `part` in them.
+priv fn seen(s: State, start: str, part: str) -> bool { spoken(s).any({ x => x.starts_with(start) && x.contains(part) }) }
+
+test "a DXF drawing becomes a custom platform" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let first = s.project.doc.to_json()
+        lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["testdata/dxf/plate_with_cutout.dxf"]))
+        press(mut s, .Run("platform.import_dxf"))
+        assert s.project.doc.platforms.len() == 2 && s.table() == s.project.doc.platforms[1].id && s.message == "Imported DXF platform (800 × 600 mm, 1 cut-out(s))"
+        assert s.project.doc.platforms[1].name == "plate_with_cutout" && s.history.undo_label() == "Import DXF Platform" && seen(s, "Zone 1 name", "Cut-out 1")
+        lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["testdata/README.md"]))
+        press(mut s, .Run("platform.import_dxf"))
+        assert s.message.contains("not an ASCII DXF")
+        import_dxf(mut s, "testdata/none.dxf")
+        assert s.message.starts_with("Couldn't read DXF") && s.project.doc.platforms.len() == 2
+        assert there_and_back(mut s, first)
+    }
+}
+
+test "a wall of the selected room is dragged, as one undo step" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        if !s.project.doc.room.walls { press(mut s, .Run("room.walls")) }
+        s.history = lab_core.History {}
+        press(mut s, .Run("view.frame_all"))
+        press(mut s, .PickRoom)
+        let first = s.project.doc.to_json()
+        let was = s.project.doc.room.outline.clone()
+        // The middle of a wall that is seen.
+        let none = ui.Mods {}
+        let found: Option<(u64, math.DVec2, math.DVec2)> = .None
+        for w in 0..4u64 {
+            let mid = was[w].lerp(was[(w + 1) % 4], 0.5)
+            let look = lab_geom.outward_normal(was, w)
+            for z in [400.0f64, 1200.0, 2000.0] {
+                let .Some(a) = s.camera.place(mid.extend(z), s.size()) else { continue }
+                let .Some(b) = s.camera.place(mid.add(look.scale(500.0)).extend(z), s.size()) else { continue }
+                if s.hit(a.x, a.y) == .Some(.Room) && lab_render.pick_wall(s.scene.view, s.camera, s.size(), a) is .Some(p) && p.0 == w && found.is_none() { found = .Some((w, a, b)) }
+            }
+        }
+        let .Some(f) = found else { assert false; return }
+        press(mut s, .Down { x: f.1.x, y: f.1.y, button: .Left, mods: none })
+        press(mut s, .Move { x: (f.1.x + f.2.x) / 2.0, y: (f.1.y + f.2.y) / 2.0, mods: none })
+        press(mut s, .Move { x: f.2.x, y: f.2.y, mods: none })
+        assert !s.is_changed() && hint(s).starts_with("Wall ${f.0 + 1}  +500")
+        press(mut s, .Up { x: f.2.x, y: f.2.y, left: 0.0, top: 0.0 })
+        let now = s.project.doc.room.outline.clone()
+        assert (now[f.0].distance(was[f.0]) - 500.0).abs() < 1e-6 && s.history.undo_label() == "Move Wall ${f.0 + 1}" && s.room_on()
+        // Escape in the middle of a drag puts the wall back.
+        press(mut s, .Down { x: f.2.x, y: f.2.y, button: .Left, mods: none })
+        press(mut s, .Move { x: f.1.x, y: f.1.y, mods: none })
+        press(mut s, .Back)
+        assert s.walling.is_none() && s.project.doc.room.outline == now
+        press(mut s, .Run("edit.undo"))
+        assert !s.history.can_undo() && there_and_back(mut s, first)
+    }
+}
+
+/// A bench with everything of this kind in it, made with the buttons and fields of the window.
+priv fn make_bench(mut s: State) needs { std.sys.Clock, std.tasks.Tasks, lab_dialogs.Host, lab_dialogs.MemoryDesktopCtrl, std.sys.Fs } {
+    let table = s.project.doc.platforms[0].id
+    press(mut s, .PickTable(table))
+    for do in ["platform.zone.new_rect", "platform.zone.new_circle"] { press(mut s, .Run(do.clone())) }
+    for f in [(lab_core.TableField.ZoneX(0), "200"), (.ZoneY(0), "-300"), (.ZoneW(0), "150"), (.ZoneR(1), "60"), (.ZoneX(1), "-400"), (.ZoneY(1), "250")] { fill(mut s, .Table(f.0), f.1) }
+    lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["testdata/dxf/plate_with_cutout.dxf"]))
+    press(mut s, .Run("platform.import_dxf"))
+    fill(mut s, .Table(.X), "1500")
+    fill(mut s, .Table(.Turn), "30")
+    fill(mut s, .Table(.CornerX(0)), "-310")
+    press(mut s, .Run("room.door.add"))
+    press(mut s, .Run("room.window.add"))
+    let door = s.project.doc.room.openings[s.project.doc.room.openings.len() - 2].id
+    press(mut s, .Run("room.door.$door.wall.1"))
+    fill(mut s, .Room(.DoorOffset(door)), "300")
+    // M1 lies on the table by a face, and a holder is locked to its base by its axis.
+    let m1 = named(s, "M1")
+    let face: lab_core.Feature = .Plane { origin: math.DVec3.new(0.0, -3.0, 0.0), normal: math.DVec3.new(0.0, -1.0, 0.0) }
+    let top: lab_core.Feature = .Plane { origin: math.DVec3.ZERO, normal: math.DVec3.Z }
+    if lab_mates.constrain(s.project.doc, m1, .Platform(table), [lab_core.Constraint { kind: .Mate, child: face, parent: top, offset: 12.5 }]) is .Some(c) { let _ = s.live(m1, move c, "Constrain") }
+    let up: lab_core.Feature = .Axis { origin: math.DVec3.new(0.0, 0.0, 10.0), dir: math.DVec3.Z, radius: 3.0, hole: false }
+    let down: lab_core.Feature = .Axis { origin: math.DVec3.ZERO, dir: math.DVec3.new(0.0, 0.0, -1.0), radius: 3.0, hole: true }
+    if lab_mates.constrain(s.project.doc, 14, .Node(13), [lab_core.Constraint { kind: .Concentric, child: down, parent: up, flip: true, lock_rotation: true, angle: std.f64.PI / 6.0 }]) is .Some(c) { let _ = s.live(14, move c, "Constrain") }
+}
+
+test "a bench made here is the file that v0.0.27 lists and checks the same" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let first = s.project.doc.to_json()
+        make_bench(mut s)
+        // testdata/cli/bench.*.txt are what the command line of v0.0.27 says about this file.
+        let p = lab_file.open("testdata/bench.labsetup")?
+        assert s.project.doc.to_json() == p.doc.to_json()
+        // Each part has its own undo step, also while the panel stays open.
+        assert there_and_back(mut s, first)
+        // And the one that v0.0.27 made is written here as it was read.
+        let q = lab_file.open("testdata/bench27.labsetup")?
+        assert q.doc.room.openings.len() == 2 && q.doc.platforms.len() == 2
+        assert lab_core.Document.from_json(q.doc.to_json())?.doc.content_eq(q.doc)
+    }
+}

@@ -1,0 +1,160 @@
+namespace lab_optics
+
+priv const X: math.DVec3 = math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }
+priv const Y: math.DVec3 = math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+priv fn at(x: f64, y: f64, z: f64) -> math.DVec3 { math.DVec3.new(x, y, z) }
+priv fn laser(angle: f64) -> Source { Source { node: 1, origin: ZERO3, dir: Y, pol: Polarization { azimuth_deg: angle } } }
+priv fn port(node: u64, kind: PortKind, origin: math.DVec3, normal: math.DVec3) -> Port { Port { node, port: "p", kind, origin, normal: normal.normalize_or_zero() } }
+priv fn plate(node: u64, kind: PortKind, y: f64, angle_deg: f64) -> Port { Port { node, port: "p", kind, origin: at(0.0, y, 0.0), normal: Y, angle_deg } }
+priv fn dir(s: Segment) -> math.DVec3 { s.end.sub(s.start).normalize_or_zero() }
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() < tol }
+
+test "a mirror at 45 degrees turns the beam by 90" {
+    let t = trace([laser(0.0)], [port(2, .Mirror, at(0.0, 200.0, 0.0), at(1.0, -1.0, 0.0))])
+    assert t.segments.len() == 2
+    assert t.segments[0].hit == .Some(Hit { node: 2, port: "p" })
+    assert t.segments[0].end.distance(at(0.0, 200.0, 0.0)) < 1e-9
+    assert dir(t.segments[1]).distance(X) < 1e-9 && t.segments[1].hit.is_none()
+    assert t.radius_at(2) == .Some(t.segments[0].w_end)
+    assert near(t.path_length(1), 200.0 + MAX_SEGMENT_LENGTH, 1e-9)
+}
+
+priv fn mirror_at(y: f64) -> Port { port(2, .Mirror, at(0.0, y, 0.0), at(1.0, -1.0, 0.0)) }
+priv fn iso(y: f64, n: math.DVec3) -> Port { port(2, .Isolator, at(0.0, y, 0.0), n) }
+priv fn go(nm: f64, above: bool) -> math.DVec3 {
+    let d = port(2, .Dichroic, at(0.0, 100.0, 0.0), at(1.0, -1.0, 0.0))
+    d.reflect_above = above
+    let s = laser(0.0)
+    s.wavelength_nm = nm
+    dir(trace([s], [d]).segments[1])
+}
+
+test "tracing one laser again leaves the others" {
+    let other = laser(0.0)
+    other.node = 9
+    other.origin = at(500.0, 0.0, 0.0)
+    let t = trace([laser(0.0), other], [mirror_at(200.0)])
+    t.replace([1u64], trace([laser(0.0)], [mirror_at(300.0)]))
+    assert [s.source for s in t.segments] == [1, 1, 9]
+    assert t.segments[0].end.y == 300.0
+}
+
+test "a lens focuses, a negative lens spreads" {
+    let lens = port(2, .Lens, at(0.0, 10.0, 0.0), Y)
+    let t = trace([laser(0.0)], [lens.clone()])
+    let .Some(w) = t.segments[1].waist else { assert false; return }
+    assert near(w.0.y, 110.0, 1.5) && near(w.1, 780e-6 * 100.0 / (std.f64.PI * 0.5), 1e-3)
+    assert near(t.segments[1].w_at(w.0), w.1, 1e-9)
+    lens.focal_length = -100.0
+    let far = trace([laser(0.0)], [lens])
+    assert far.segments[1].waist.is_none() && far.segments[1].w_end > 2.0 * far.segments[1].w_start
+}
+
+test "splitters share the power" {
+    let bs = port(2, .Bs, at(0.0, 100.0, 0.0), at(1.0, -1.0, 0.0))
+    bs.ratio = 0.2
+    let t = trace([laser(0.0)], [bs])
+    assert t.segments.len() == 3
+    // The beam that goes through comes first.
+    assert dir(t.segments[1]).distance(Y) < 1e-9 && near(t.segments[1].power, 0.8, 1e-12)
+    assert dir(t.segments[2]).distance(X) < 1e-9 && near(t.segments[2].power, 0.2, 1e-12)
+    let half = trace([laser(0.0)], [plate(2, .Hwp, 50.0, 22.5), port(3, .Pbs, at(0.0, 100.0, 0.0), at(1.0, 1.0, 0.0))])
+    assert half.segments.len() == 4
+    assert near(half.segments[1].polarization().azimuth_deg, 45.0, 1e-6)
+    assert near(half.segments[2].power, 0.5, 1e-9) && near(half.segments[3].power, 0.5, 1e-9)
+}
+
+test "wave plates keep the power, also from behind and at an angle" {
+    for normal in [Y.neg(), at(0.5, 0.866, 0.0)] {
+        let q = port(2, .Qwp, at(0.0, 100.0, 0.0), normal)
+        q.angle_deg = 20.0
+        let t = trace([laser(30.0)], [q])
+        assert t.segments.len() == 2 && near(t.segments[1].power, 1.0, 1e-12)
+    }
+    let circle = trace([laser(0.0)], [plate(2, .Qwp, 50.0, 45.0)])
+    assert near(circle.segments[1].polarization().ellipticity_deg.abs(), 45.0, 1e-6)
+    assert circle.segments[1].polarization().label().starts_with("Circular")
+}
+
+test "an isolator passes forward and blocks the way back" {
+    let t = trace([laser(0.0)], [iso(50.0, Y)])
+    assert t.segments.len() == 2 && near(t.segments[1].power, 1.0, 1e-9) && near(t.segments[1].polarization().azimuth_deg, 45.0, 1e-6)
+    assert near(trace([laser(45.0)], [iso(50.0, Y)]).segments[1].power, 0.5, 1e-9)
+    assert trace([laser(0.0)], [iso(50.0, Y), port(3, .Mirror, at(0.0, 100.0, 0.0), Y)]).segments.len() == 3
+    assert trace([laser(0.0)], [iso(50.0, Y.neg())]).segments.len() == 1
+}
+
+test "a polarizer passes the part along its axis" {
+    let t = trace([laser(45.0)], [plate(2, .Polarizer, 50.0, 0.0)])
+    assert near(t.segments[1].power, 0.5, 1e-9) && near(t.segments[1].polarization().azimuth_deg, 0.0, 1e-6)
+    assert trace([laser(0.0)], [plate(2, .Polarizer, 50.0, 90.0)]).segments.len() == 1
+}
+
+test "a dichroic reflects one side of its cutoff" {
+    assert go(500.0, false).distance(X) < 1e-9 && go(780.0, false).distance(Y) < 1e-9
+    assert go(500.0, true).distance(Y) < 1e-9 && go(780.0, true).distance(X) < 1e-9
+}
+
+test "an AOM sends its first order off at an angle" {
+    let aom = plate(2, .Aom, 50.0, 2.0)
+    aom.ratio = 0.8
+    let t = trace([laser(90.0)], [aom])
+    assert t.segments.len() == 3
+    assert dir(t.segments[1]).distance(Y) < 1e-9 && near(t.segments[1].power, 0.2, 1e-12) && t.segments[1].depth == 0
+    let a = lab_core.to_radians(2.0)
+    assert dir(t.segments[2]).distance(at(-std.f64.sin(a), std.f64.cos(a), 0.0)) < 1e-9 && near(t.segments[2].power, 0.8, 1e-12)
+}
+
+test "a fiber link sends the beam out at the other end" {
+    let coupler = port(2, .Stop, at(0.0, 100.0, 0.0), Y)
+    let output = port(3, .Stop, at(500.0, 0.0, 0.0), X)
+    assert trace([laser(30.0)], [coupler.clone(), output.clone()]).segments.len() == 1
+    coupler.link = .Some(Link { node: 3, radius: 0.4 })
+    let t = trace([laser(30.0)], [coupler, output])
+    assert t.segments.len() == 2 && t.segments[1].start == at(500.0, 0.0, 0.0) && dir(t.segments[1]).distance(X) < 1e-9
+    assert near(t.segments[1].w_start, 0.4, 1e-9) && near(t.segments[1].polarization().azimuth_deg, 30.0, 1e-6) && near(t.segments[1].path_start, 100.0, 1e-9)
+}
+
+test "a probe reads the beam, and small optics are reported" {
+    let m = port(2, .Mirror, at(0.0, 200.0, 0.0), at(1.0, -1.0, 0.0))
+    m.radius = 0.6
+    let t = trace([laser(0.0)], [m.clone()])
+    let r = t.probe(at(1.0, 100.0, 0.0), 2.0)
+    assert r.len() == 1 && near(r[0].distance, 100.0, 1e-9) && r[0].segment == 0
+    assert t.probe(at(5.0, 100.0, 0.0), 2.0).len() == 0
+    assert t.probe(at(0.0, 200.0, 0.0), 0.1).len() == 1
+    let c = t.clipped([m])
+    assert c.len() == 1 && c[0].node == 2 && near(c[0].aperture, 1.2, 1e-9)
+}
+
+priv fn named(name: str, category: str) -> lab_core.PartDef {
+    lab_core.PartDef { id: "t:x", name: name.clone(), category: category.clone(), geometry: .Mesh { asset: "" } }
+}
+
+test "older port words are read from the part's name" {
+    let cube = named("1/2\" Polarizing Beamsplitter Cube, 620 - 1000 nm", "Polarizers/Polarizing Beamsplitters")
+    let half = named("Ø1\" Zero-Order Half-Wave Plate, SM1-Threaded Mount, 850 nm", "Wave Plates")
+    let plain = named("Beamsplitter Cube 50:50", "Beamsplitters")
+    assert PortKind.of("splitter", cube) == .Pbs && PortKind.of("waveplate", half) == .Hwp
+    assert PortKind.of("splitter", plain) == .Bs && PortKind.of("waveplate", plain) == .Pass
+    assert PortKind.of("bs", cube) == .Bs && PortKind.of("mirror", half) == .Mirror
+}
+
+test "a laser on a turned table shines the right way, and can be switched off" {
+    let d = lab_core.Document.new("t")
+    d.platforms.push(lab_core.Platform {
+        id: 1, name: "Table", kind: .OpticalTable, outline: .Rectangle { size: math.DVec2.new(1200.0, 900.0) }, thickness: 210.0, top_height: 800.0,
+        position: math.DVec2.new(1000.0, 500.0), rotation_z: std.f64.PI / 2.0,
+    })
+    d.nodes.push(lab_core.Node { id: 2, name: "n", part: "test:laser", parent: .Platform(1), position: at(100.0, 0.0, 0.0) })
+    let def = named("Laser", "lasers/heads")
+    def.id = "test:laser"
+    def.optical_ports.push(lab_core.OpticalPort { name: "output", kind: "source", clear_aperture: .Some(3.0), frame: lab_core.Frame { origin: at(0.0, 100.0, 40.0), z: Y, x: X } })
+    let parts = lab_core.Parts { defs: [move def] }
+    let s = scene(d, parts)
+    assert s.sources.len() == 1 && s.ports.len() == 1
+    assert s.sources[0].origin.distance(at(900.0, 600.0, 840.0)) < 1e-9 && s.sources[0].dir.distance(X.neg()) < 1e-9
+    d.nodes[0].params.set("beam_on", .Flag(false))
+    assert trace_document(d, parts).segments.len() == 0
+}

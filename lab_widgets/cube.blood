@@ -1,0 +1,99 @@
+/// The view cube of a 3D view, drawn from the sides that `cube_faces` gives.
+namespace lab_widgets
+
+/// How large the cube's square is.
+pub const CUBE: f32 = 112.0
+/// One point of the letters below, on the screen. A long name is made smaller to fit its side.
+priv const NAME_SIZE: f64 = 1.05
+priv const NAME_ROOM: f64 = 46.0
+
+/// A letter of the names on the cube as lines, 10 points high from the top (0) to the foot (10), and its
+/// width. The toolkit cannot lay its own letters on a slanted side.
+priv fn letter(c: str) -> (str, f64) {
+    match c {
+        "F" => ("M0.5 10 L0.5 0 L6 0 M0.5 4.8 L5.2 4.8", 7.2)
+        "T" => ("M0 0 L7.5 0 M3.75 0 L3.75 10", 7.9)
+        "R" => ("M0.5 10 L0.5 0 L4 0 A2.7 2.7 0 0 1 4 5.4 L0.5 5.4 M4 5.4 L7 10", 8.5)
+        "L" => ("M0.5 0 L0.5 10 L5.8 10", 7.0)
+        "B" => ("M0.5 10 L0.5 0 L4 0 A2.4 2.4 0 0 1 4 4.8 L0.5 4.8 M4 4.8 A2.6 2.6 0 0 1 4 10 L0.5 10", 8.4)
+        "r" => ("M0.5 10 L0.5 3.2 M0.5 6 A3 3 0 0 1 3.6 3.3", 4.7)
+        "o" => ("M3.3 3.1 A3 3.45 0 0 1 3.3 10 A3 3.45 0 0 1 3.3 3.1", 7.9)
+        "n" => ("M0.5 10 L0.5 3.2 M0.5 5.8 A2.5 2.6 0 0 1 5.5 5.8 L5.5 10", 7.4)
+        "h" => ("M0.5 10 L0.5 0 M0.5 5.8 A2.5 2.6 0 0 1 5.5 5.8 L5.5 10", 7.4)
+        "t" => ("M2 1 L2 8.2 A1.8 1.8 0 0 0 3.9 9.9 M0.3 3.3 L4 3.3", 5.2)
+        "p" => ("M0.5 3.2 L0.5 13 M3.3 3.1 A2.8 3.45 0 0 1 3.3 10 A2.8 3.45 0 0 1 3.3 3.1", 7.4)
+        "i" => ("M0.5 3.2 L0.5 10 M0.5 0.3 L0.5 0.6", 3.0)
+        "g" => ("M3.3 3.1 A2.8 3.45 0 0 1 3.3 10 A2.8 3.45 0 0 1 3.3 3.1 M6.1 3.2 L6.1 10.3 A2.8 2.7 0 0 1 0.9 11.4", 8.0)
+        "f" => ("M3.8 0 A1.9 1.9 0 0 0 1.9 1.9 L1.9 10 M0.2 3.3 L3.7 3.3", 4.8)
+        "e" => ("M0.5 6.4 L6.1 6.4 A2.8 3.4 0 1 0 5.4 8.9", 7.4)
+        "a" => ("M3.3 3.1 A2.8 3.45 0 0 1 3.3 10 A2.8 3.45 0 0 1 3.3 3.1 M6.1 3.2 L6.1 10", 7.9)
+        "c" => ("M5.8 4.6 A3 3.45 0 1 0 5.8 8.5", 6.9)
+        "k" => ("M0.5 0 L0.5 10 M5 3.2 L0.5 7.4 M2.4 5.8 L5.4 10", 6.4)
+        "m" => ("M0.5 10 L0.5 3.2 M0.5 5.8 A2.2 2.6 0 0 1 4.9 5.8 L4.9 10 M4.9 5.8 A2.2 2.6 0 0 1 9.3 5.8 L9.3 10", 11.2)
+        _ => ("", 4.0)
+    }
+}
+
+/// The lines of a name around its middle, y downwards, and its width.
+priv fn name_lines(name: str) -> (Vec<(f64, f64, f64, f64)>, f64) {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    let x: f64 = 0.0
+    for i in 0..name.len() {
+        let l = letter(name[i..i + 1])
+        for q in path_lines(l.0) { out.push((q.0 + x, q.1 - 5.0, q.2 + x, q.3 - 5.0)) }
+        x += l.1 + 0.8
+    }
+    ([(q.0 - x / 2.0, q.1, q.2 - x / 2.0, q.3) for q in out], x)
+}
+
+/// What the pointer does on the cube, at a place of its square.
+@derive(Copy)
+pub enum CubeEvent { Down { x: f64, y: f64 }, Move { x: f64, y: f64 }, Up { x: f64, y: f64 }, Leave }
+
+/// The cube with its names. `faces` are those of `cube_faces(turn, tilt, CUBE)`, and `lit` is the direction that
+/// `cube_hit` finds under the pointer.
+pub fn view_cube<Msg>(mut v: ui.View<Msg>, t: Look, faces: Vec<CubeFace>, lit: Option<(f64, f64)>, send: |CubeEvent| -> Msg) {
+    v.stack("cube", ui.Box { w: .Fixed(CUBE), h: .Fixed(CUBE) }) { mut v =>
+        v.canvas_static("faces", ui.Size { w: CUBE, h: CUBE }) { mut c =>
+            for f in faces {
+                let on = lit is .Some(l) && l.0 == f.turn && l.1 == f.tilt
+                let p: Vec<ui.canvas.Pt> = [ui.canvas.Pt { x: q.0.to_f32(), y: q.1.to_f32() } for q in f.points]
+                let ink = if on { t.accent } else { ui.Color.over_srgb(t.cube_shade, t.cube_light, f.light.to_f32()) }
+                c.tri_solid(p[0], p[1], p[2], ink, 0)
+                c.tri_solid(p[0], p[2], p[3], ink, 0)
+                // Closes the thin gap between the two triangles.
+                c.line(p[0], p[2], ui.canvas.StrokeStyle { width: 2.0, ink })
+            }
+            for f in faces {
+                // Places seen almost from the side are too thin for lines.
+                if f.facing < 0.1 { continue }
+                for k in 0..4u64 {
+                    let a = f.points[k]
+                    let b = f.points[(k + 1) % 4]
+                    if a != b { c.line(ui.canvas.Pt.new(a.0.to_f32(), a.1.to_f32()), ui.canvas.Pt.new(b.0.to_f32(), b.1.to_f32()), ui.canvas.StrokeStyle { width: t.line, ink: t.cube_line }) }
+                }
+            }
+            for f in faces {
+                if f.name == "" || f.facing <= 0.2 { continue }
+                let on = lit is .Some(l) && l.0 == f.turn && l.1 == f.tilt
+                let st = ui.canvas.StrokeStyle { width: 1.35, ink: if on { t.on_accent } else { t.text } }
+                // The name lies on its side: `o` is the middle, `a` and `b` go one point to the right and up.
+                let q = f.points
+                let o = ((q[0].0 + q[2].0) / 2.0, (q[0].1 + q[2].1) / 2.0)
+                let name = name_lines(f.name)
+                let k = NAME_SIZE.min(NAME_ROOM / name.1) / (2.0 * FLAT * HALF * CUBE.to_f64())
+                let a = ((q[1].0 - q[0].0) * k, (q[1].1 - q[0].1) * k)
+                let b = ((q[3].0 - q[0].0) * k, (q[3].1 - q[0].1) * k)
+                for l in name.0 {
+                    c.line(ui.canvas.Pt.new((o.0 + a.0 * l.0 - b.0 * l.1).to_f32(), (o.1 + a.1 * l.0 - b.1 * l.1).to_f32()), ui.canvas.Pt.new((o.0 + a.0 * l.2 - b.0 * l.3).to_f32(), (o.1 + a.1 * l.2 - b.1 * l.3).to_f32()), st)
+                }
+            }
+        }
+    }
+    v.describe_label("View cube")
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Leave).with(.Cancel)) { move e =>
+        let x = e.x.to_f64()
+        let y = e.y.to_f64()
+        match e.kind { .Down { .. } => .Send(send(.Down { x, y })), .Move => .Send(send(.Move { x, y })), .Up { .. } => .Send(send(.Up { x, y })), .Leave | .Cancel => .Send(send(.Leave)), _ => .Pass }
+    }
+}

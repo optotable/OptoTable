@@ -1,0 +1,55 @@
+/// Shows a STEP file and saves it as GLB:  step_viewer part.step [--z-up]
+namespace step_viewer
+
+/// Inter when it is near, also beside the program, else a font of the system.
+priv fn font_file() -> str needs { std.sys.Fs, std.sys.Env } {
+    let near = (try std.path.parent(lab_system.own_path())).ok() ?? "."
+    for p in ["library/fonts/Inter-VariableFont.ttf", "../../library/fonts/Inter-VariableFont.ttf"] { if (try std.sys.Fs.exists(p)).ok() ?? false { return p.clone() } }
+    for l in lab_system.LIBRARY_PLACES { let p = "$near/$l/fonts/Inter-VariableFont.ttf"; if (try std.sys.Fs.exists(p)).ok() ?? false { return p } }
+    lab_system.text_font()
+}
+
+/// Asks where the GLB file goes and writes it.
+priv fn save(mut s: State) needs { std.sys.Fs, lab_dialogs.Host } {
+    let asked = try { lab_dialogs.save_file(lab_dialogs.SaveFileOptions { title: .Some("Save GLB"), default_name: .Some("part.glb"), allowed_extensions: ["glb"] })? } catch { e => { s.note = lab_dialogs.trouble(e); return } }
+    let .Some(path) = asked else { return }
+    s.note = if (try std.sys.Fs.write_atomic(path, s.made.glb())).ok().is_some() { "Saved $path" } else { "$path could not be written." }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, lab_dialogs.Host.Live, std.tasks.PoolTasks } {
+        let path = ""
+        let y_up = true
+        for a in std.os.args() { if a == "--z-up" { y_up = false } else { path = a.clone() } }
+        if path == "" { std.sys.Stdio.eprintln("usage: step_viewer part.step [--z-up]"); return 2 }
+        let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { std.sys.Stdio.eprintln("$path cannot be read."); return 2 }
+        let s = try { State.open(bytes, y_up)? } catch { lab_step.StepError { text, .. } => { std.sys.Stdio.eprintln("$path: $text"); return 2 } }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let font = font_file()
+        for f in lab_widgets.FACES { r.font(f.0, font, f.1) }
+        let painter = lab_render.Painter {}
+        let shown: Option<(lab_render.Camera, lab_render.Shot)> = .None
+        while r.next(mut s, { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "STEP viewer", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1000.0, h: 744.0 }, min: .Some(ui.Size { w: 700.0, h: 400.0 }) }
+                theme: if s.mode == .Light { .Light } else { .Dark }
+            })
+        }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut _c => on(mut s, move m) }) {
+            if s.save_wanted { s.save_wanted = false; save(mut s); r.invalidate_all(); r.wake_now() }
+            let .Some(info) = r.window(ui.app.MAIN) else { continue }
+            s.size = lab_render.PageSize { width: info.w.to_f64(), height: (info.h - BAR).max(1.0).to_f64() }
+            // The picture is drawn beside the window's own drawing, and only when something in it changed.
+            let shot = s.shot((info.w * info.scale).round().to_u64(), ((info.h - BAR).max(1.0) * info.scale).round().to_u64())
+            if shown == .Some((s.camera, shot)) { continue }
+            shown = .Some((s.camera, shot))
+            painter.draw(s.scene, s.camera, shot, 1, [], [])
+            let .Some(slot) = ui.ExternalSlot.new(PICTURE) else { continue }
+            let host = r.window_handle(ui.app.MAIN)
+            r.with_window(ui.app.MAIN, { mut w => { let _ = lab_widgets.show_pixels(mut w, host, slot, painter.pixels.view_of(), shot.wide, shot.high) } })
+            r.invalidate_all()
+            r.wake_now()
+        }
+        0
+    }
+}

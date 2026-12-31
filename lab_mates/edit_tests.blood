@@ -1,0 +1,63 @@
+namespace lab_mates
+
+priv fn refused(d: lab_core.Document, parts: lab_core.Parts, id: u64, field: str, text: str) -> str {
+    try { let _ = edit_field(d, parts, id, field, text, .Millimetre)?; "" } catch { CannotEdit { text: why } => why.clone() }
+}
+
+test "a typed place leaves the hole, a typed height keeps it, and a mated part only slides and twists" {
+    let b = bench()
+    let d = b.0.clone()
+    let mm: lab_core.LengthUnit = .Millimetre
+    let .SetAttach { attach, position, .. } = edit_field(d, b.1, b.2, "x", "2 in", mm)?.get()? else { assert false; return }
+    assert attach == .Free && (position.x - 50.8).abs() < 1e-9
+    let .SetAttach { attach: kept, position: high, .. } = edit_field(d, b.1, b.2, "z", "5", mm)?.get()? else { assert false; return }
+    assert kept is .Hole { hole: _ } && high.z == 5.0
+    assert edit_field(d, b.1, b.2, "z", "0", mm)?.is_none()
+    assert refused(d, b.1, b.3, "x", "5") == "A part in a holder moves with its slide and rotation."
+    assert refused(d, b.1, b.3, "slide", "10") == "The slide must be between -45 mm and -5 mm."
+    let .SetAttach { attach: slid, position: low, .. } = edit_field(d, b.1, b.3, "slide", "-20", mm)?.get()? else { assert false; return }
+    assert slid is .Mate { slide, .. } && slide == -20.0 && (low.z - 30.0).abs() < 1e-9
+    let .SetAttach { attach: spun, .. } = edit_field(d, b.1, b.3, "rotation", "45°", mm)?.get()? else { assert false; return }
+    assert spun is .Mate { twist, .. } && (lab_core.to_degrees(twist) - 45.0).abs() < 1e-9
+    assert refused(d, b.1, b.2, "name", " ") == "A part needs a name."
+    assert refused(d, b.1, b.2, "y", "far") == "“far” is not a number"
+    for i in 0..d.nodes.len() { if d.nodes[i].id == b.2 { d.nodes[i].locked = true } }
+    for f in ["x", "y", "z", "rotation"] { assert refused(d, b.1, b.2, f, "5").starts_with("Locked") }
+}
+
+test "a longer holder lifts the post that stands in it" {
+    let b = bench()
+    let d = b.0.clone()
+    let parts = b.1.clone()
+    let usual = lab_core.Params {}
+    usual.set("height", .Number(50.0))
+    parts.defs[0].geometry = .Parametric { generator: "post_holder", params: move usual }
+    let c = edit_field(d, parts, b.2, "param.height", "75", .Millimetre)?.get()?
+    let _ = lab_core.apply(mut d, move c)?
+    assert (d.node(b.3).get()?.position.z - 70.0).abs() < 1e-9
+    assert refused(d, parts, b.2, "param.height", "0") == "A size must be more than 0."
+}
+
+test "joints and constraints are shown as a tree of the selected chain only" {
+    let d = lab_core.demo_document()
+    let ids: Vec<u64> = [n.id for n in d.nodes]
+    d.nodes[1].parent = .Node(ids[0])
+    d.nodes[1].attach = .Constrained { constraints: [face_pair(.Mate), face_pair(.Concentric)] }
+    d.nodes[2].parent = .Node(ids[1])
+    d.nodes[2].attach = .Joint { joint: lab_core.Joint { kind: .Revolute } }
+    d.nodes[3].attach = .Free
+    let got = relations(d, ids[2])
+    assert [(r.node, r.depth) for r in got] == [(ids[0], 0u64), (ids[1], 1), (ids[2], 2)]
+    assert got[0].detail == "" && got[1].detail == "Mate, Concentric" && got[2].detail == "Revolute" && got[2].joint && !got[2].off
+    assert relations(d, ids[3]).len() == 0 && relations(d, 0).len() == 0
+    let c = suppress_joint(d, ids[2]).get()?
+    let undo = lab_core.apply(mut d, move c)?
+    assert relations(d, ids[0])[2].off
+    let _ = lab_core.apply(mut d, move undo.inverse)?
+    assert !relations(d, ids[0])[2].off && suppress_joint(d, ids[1]).is_none()
+    let free = free_relation(d, ids[2]).get()?
+    let _ = lab_core.apply(mut d, move free)?
+    assert relations(d, ids[0]).len() == 2 && free_relation(d, ids[2]).is_none()
+}
+
+priv fn face_pair(kind: lab_core.ConstraintKind) -> lab_core.Constraint { lab_core.Constraint { kind, child: .Plane { origin: ZERO3, normal: UP }, parent: .Plane { origin: ZERO3, normal: UP } } }

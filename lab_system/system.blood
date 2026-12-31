@@ -1,0 +1,157 @@
+/// What differs between Windows, Linux and macOS.
+namespace lab_system
+
+@derive(Copy, Eq)
+pub enum System { Windows, Linux, MacOs }
+
+/// The system that this program is built for.
+pub fn here() -> System { if std.os.target() is .Windows { .Windows } else if std.os.target() is .MacOs { .MacOs } else { .Linux } }
+
+/// A path as people see it: with backslashes on Windows.
+pub fn System.shown(s: System, path: str) -> str { if s == .Windows { path.replace("/", "\\") } else { path.clone() } }
+pub fn shown(path: str) -> str { here().shown(path) }
+
+/// A path as the code has it: with forward slashes. On Linux and macOS a backslash is a letter like any other.
+pub fn System.plain(s: System, path: str) -> str { if s == .Windows { path.replace("\\", "/") } else { path.clone() } }
+pub fn plain(path: str) -> str { here().plain(path) }
+
+/// Whether two paths name the same file. Only Linux tells capital letters apart.
+pub fn System.same(s: System, a: str, b: str) -> bool { if s == .Linux { a == b } else { std.text.lower(a) == std.text.lower(b) } }
+
+/// The names of keys in a text: on macOS Cmd does what Ctrl does elsewhere.
+pub fn System.keys(s: System, text: str) -> str { if s == .MacOs { text.replace("Ctrl", "Cmd").replace("Alt+", "Option+") } else { text.clone() } }
+pub fn keys(text: str) -> str { here().keys(text) }
+
+/// Whether the keyboards have a Del key. The "delete" key of a Mac is Backspace.
+pub fn System.has_del(s: System) -> bool { s != .MacOs }
+
+/// The file name of a program of ours.
+pub fn System.program(s: System, name: str) -> str { if s == .Windows { "$name.exe" } else { name.clone() } }
+pub fn program(name: str) -> str { here().program(name) }
+
+/// The number of an error that has no words of its own.
+pub fn System.error_text(s: System, code: i32) -> str { "${match s { .Windows => "Windows", .Linux => "Linux", .MacOs => "macOS" }} error $code" }
+
+/// Whether an error says that another program has the file open. Linux and macOS never refuse a file for that.
+pub fn System.is_held(s: System, code: i32) -> bool { s == .Windows && (code == 32 || code == 33) }
+
+/// The program that fetches files, and what to do when it is missing.
+pub fn System.curl(s: System) -> (str, str) {
+    match s {
+        .Windows => ("C:\\Windows\\System32\\curl.exe", "C:\\Windows\\System32\\curl.exe could not be started.")
+        .MacOs => ("/usr/bin/curl", "/usr/bin/curl could not be started.")
+        .Linux => ("curl", "The program curl could not be started. Install the package “curl” to download files.")
+    }
+}
+
+/// The program that shows a folder.
+pub fn System.opener(s: System) -> str { match s { .Windows => "C:\\Windows\\explorer.exe", .MacOs => "/usr/bin/open", .Linux => "xdg-open" } }
+
+/// Folders of the user for this program; empty when the system does not say where the user's home is.
+@derive(Eq)
+pub struct Places {
+    /// The user's own parts, lists and prices.
+    data: str = ""
+    /// The settings.
+    config: str = ""
+    /// What can be made or downloaded again.
+    cache: str = ""
+    /// The data of the user's LabSetup, which there is only for Windows.
+    theirs: str = ""
+}
+
+/// `var` gives a variable of the environment, or "".
+pub fn System.places(s: System, var: |str| -> str) -> Places {
+    let p = match s {
+        .Windows => {
+            let roaming = under(s.plain(var("APPDATA")), "LabSetup-Blood")
+            Places { config: roaming.clone(), data: move roaming, cache: under(s.plain(var("LOCALAPPDATA")), "LabSetup-Blood"), theirs: under(s.plain(var("APPDATA")), "LabSetup") }
+        }
+        .Linux => {
+            let home = var("HOME")
+            Places { data: under(whole(var("XDG_DATA_HOME"), under(home, ".local/share")), "labsetup-blood"), config: under(whole(var("XDG_CONFIG_HOME"), under(home, ".config")), "labsetup-blood"), cache: under(whole(var("XDG_CACHE_HOME"), under(home, ".cache")), "labsetup-blood") }
+        }
+        .MacOs => {
+            let own = under(var("HOME"), "Library/Application Support/LabSetup-Blood")
+            Places { config: own.clone(), data: move own, cache: under(var("HOME"), "Library/Caches/LabSetup-Blood") }
+        }
+    }
+    // Whoever names a folder for the data has the settings there too.
+    let data = var("LABSETUP_BLOOD_DATA")
+    if data != "" { p.data = s.plain(data); p.config = p.data.clone() }
+    let cache = var("LABSETUP_BLOOD_CACHE")
+    if cache != "" { p.cache = s.plain(cache) }
+    let theirs = var("LABSETUP_BLOOD_THEIRS")
+    if theirs != "" { p.theirs = s.plain(theirs) }
+    move p
+}
+
+pub fn places() -> Places needs { std.sys.Env } { here().places({ n => std.sys.Env.var_non_empty(n) ?? "" }) }
+
+priv fn under(root: str, inside: str) -> str { if root == "" { "" } else { "$root/$inside" } }
+
+/// The rules of XDG: a path that does not begin at the root does not count.
+priv fn whole(path: str, usual: str) -> str { if path.starts_with("/") { path.clone() } else { usual.clone() } }
+
+/// Where AI agents keep their settings: the home folder, the folder of settings, and that of Hermes.
+pub fn System.agent_places(s: System, var: |str| -> str) -> (str, str, str) {
+    match s {
+        .Windows => (var("USERPROFILE"), var("APPDATA"), "${var("LOCALAPPDATA")}/hermes")
+        .Linux => (var("HOME"), whole(var("XDG_CONFIG_HOME"), under(var("HOME"), ".config")), "${var("HOME")}/.hermes")
+        .MacOs => (var("HOME"), under(var("HOME"), "Library/Application Support"), "${var("HOME")}/.hermes")
+    }
+}
+
+/// Where a file goes that is made for another program to read: the folder for such files on Windows, else the user's own
+/// cache folder, which others cannot read.
+pub fn scratch(cache: str) -> str needs { std.sys.Env } { if here() == .Windows { std.sys.Env.var_non_empty("TEMP") ?? "." } else if cache != "" { cache.clone() } else { "/tmp" } }
+
+/// Fonts for letters that Inter does not have, Thai and pictures: of each list the first one that is there. The places
+/// differ between the kinds of Linux.
+pub fn System.more_fonts(s: System, windir: str) -> Vec<Vec<str>> {
+    let fonts = "${if windir == "" { "C:/Windows" } else { s.plain(windir) }}/Fonts"
+    match s {
+        .Windows => [["$fonts/LeelawUI.ttf"], ["$fonts/seguisym.ttf"]]
+        .MacOs => [["/System/Library/Fonts/Supplemental/Ayuthaya.ttf", "/System/Library/Fonts/Supplemental/Sathu.ttf"], ["/System/Library/Fonts/Apple Symbols.ttf"]]
+        .Linux => [
+            ["/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf", "/usr/share/fonts/truetype/tlwg/Loma.ttf", "/usr/share/fonts/noto/NotoSansThai-Regular.ttf", "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf", "/usr/share/fonts/google-noto-vf/NotoSansThai[wght].ttf"]
+            ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"]
+        ]
+    }
+}
+
+/// A plain font of the system for texts, or the first place where one could be.
+pub fn text_font() -> str needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<str> = match here() {
+        .Windows => ["${plain(std.sys.Env.var_non_empty("WINDIR") ?? "C:/Windows")}/Fonts/segoeui.ttf"]
+        .MacOs => ["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"]
+        .Linux => ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf"]
+    }
+    for f in all { if (try std.sys.Fs.exists(f)).ok() ?? false { return f.clone() } }
+    all[0].clone()
+}
+
+/// The full path of the running program, with forward slashes.
+pub fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if here() == .Linux { if (try std.sys.Fs.read_link("/proc/self/exe")).ok() is .Some(p) { return p.clone() } }
+    let named = if std.os.argv0_bytes() is .Some(b) { plain((try b.to_str()).ok() ?? "") } else { "" }
+    if here() == .Windows {
+        if named.contains("/") { return named }
+        // The shell may leave the ending away, and looks in the folder that is open first.
+        let file = if std.text.lower(named).ends_with(".exe") { named } else { "$named.exe" }
+        let dirs: Vec<str> = [plain((try std.sys.Fs.resolve(".")).ok() ?? ".")]
+        for d in std.text.split(std.sys.Env.var_non_empty("PATH") ?? "", ";") { dirs.push(plain(d.replace("\"", ""))) }
+        for d in dirs { let at = std.path.join(d, file); if d != "" && ((try std.sys.Fs.exists(at)).ok() ?? false) { return move at } }
+        return named
+    }
+    if named.contains("/") { return (try std.sys.Fs.resolve(named)).ok() ?? named }
+    // Started by its name alone: it is in one of the folders of PATH.
+    for d in std.text.split(std.sys.Env.var_non_empty("PATH") ?? "", ":") {
+        if d.starts_with("/") && ((try std.sys.Fs.exists("$d/$named")).ok() ?? false) { return (try std.sys.Fs.resolve("$d/$named")).ok() ?? "$d/$named" }
+    }
+    named
+}
+
+/// Where the `library` folder can be, seen from the folder of the program: beside it, one above in the build folder of
+/// this project, in a program folder of macOS, and where a package of Linux puts it.
+pub const LIBRARY_PLACES: [str; 4] = ["library", "../library", "../Resources/library", "../share/optotable/library"]

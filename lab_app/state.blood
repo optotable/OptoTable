@@ -1,0 +1,811 @@
+namespace lab_app
+
+@derive(Copy, Eq)
+pub enum Shown { Diagram, Space }
+
+/// Everything the window shows. The project is the only truth; `trace`, `scene`, `sheet` and `page` are made from it.
+pub struct State {
+    project: lab_file.Project
+    parts: lab_core.Parts
+    /// The same parts, ready to be searched.
+    catalog: lab_catalog.Catalog = lab_catalog.Catalog {}
+    /// The parts of the library, without those that came with a project.
+    base: Vec<(lab_core.PartDef, lab_catalog.Origin)> = []
+    /// The folder of the built-in library, and the folders of the user.
+    library: str = ""
+    folders: lab_catalog.Folders = lab_catalog.Folders {}
+    /// Bundles, lists and hidden parts of the user.
+    own: lab_catalog.Own = lab_catalog.Own {}
+    /// Work for the workers beside the window, how many jobs they have, the number of the last one that can be
+    /// stopped, and for each worker the number up to which its jobs are stopped.
+    jobs: Vec<Job> = []
+    busy: u64 = 0
+    ticket: u64 = 0
+    dead: [u64; 4] = [0, 0, 0, 0]
+    importing: Importing = Importing {}
+    /// The part that was put down last, when several files were dropped at once.
+    last_drop: u64 = 0
+    /// Small pictures by the id of their part, those asked for and those that must be drawn new, how many are
+    /// being made, and pixels that `main` gives to the window.
+    pics: Vec<(str, ui.ImageId)> = []
+    pics_asked: Vec<str> = []
+    pics_old: Vec<str> = []
+    pics_waiting: u64 = 0
+    pics_new: Vec<(str, Vec<u8>)> = []
+    /// The connector wizard, its fields, the camera of the room, and the part whose mesh it waits for.
+    wizard: Option<lab_import.Wizard> = .None
+    wizard_text: [str; 3] = ["", "", ""]
+    wizard_back: Option<lab_render.Camera> = .None
+    wizard_waits: str = ""
+    /// The part box, and where its picture was touched last.
+    box: Option<PartBox> = .None
+    box_last: Option<(f32, f32)> = .None
+    box_far: f64 = 0.0
+    /// The catalogs of the vendors, and what their window shows.
+    books: lab_catalog.Books = lab_catalog.Books {}
+    shelves: Shelves = Shelves {}
+    /// CAD parts that are ready to be drawn, those asked for, those still to be sent to the worker, and
+    /// how many the worker has.
+    shelf: lab_view.Shelf = lab_view.Shelf {}
+    asked: Vec<str> = []
+    errands: Vec<Errand> = []
+    waiting: u64 = 0
+    /// The user's settings, as they are in their file, and the open Settings sheet.
+    settings: lab_file.Settings = lab_file.Settings {}
+    settings_saved: lab_file.Settings = lab_file.Settings {}
+    prefs: Prefs = Prefs {}
+    /// The path of `lab_cli`, and the AI agents that this program knows with the places of their settings.
+    cli: str = ""
+    agents_known: Vec<lab_agent.Agent> = []
+    /// AI agents at the pipe, the mark of the open project, and the number of this program.
+    agents: Agents = Agents {}
+    token: u64 = 0
+    pid: u64 = 0
+    /// Reading and writing projects, and the Start page.
+    filing: Filing = Filing {}
+    start: Option<Start> = .None
+    /// The newest release of LabSetup that is newer than this program, and its notes.
+    newest: Release = Release {}
+    upgrade: Upgrade = Upgrade {}
+    /// Text for the clipboard, and that the window has to close.
+    to_clip: str = ""
+    quit: bool = false
+    history: lab_core.History = lab_core.History {}
+    saved: u64 = 0
+    /// Where the shapes of the parts are, and which of them overlap.
+    near: lab_view.Nearby = lab_view.Nearby {}
+    /// The beams as they were calculated last, for the lasers that are on, and the lasers whose beams are out of date.
+    trace: lab_optics.Trace = lab_optics.Trace {}
+    stale: Vec<u64> = []
+    store: BeamStore = BeamStore {}
+    /// The Beam profile, the Beam Camera, and the beam under the pointer: its point, and where the pointer is.
+    profile: Profile = Profile {}
+    cam: Cam = Cam {}
+    on_beam: Option<(math.DVec3, f32, f32)> = .None
+    /// What the Compare tab shows.
+    comparing: Comparing = Comparing {}
+    /// What the user has of each part and what it costs, and that it must be written.
+    stock: lab_draw.StockBook = lab_draw.StockBook {}
+    /// The part whose stock or price was typed and is not in the file yet; and whether the list was shown.
+    stock_changed: str = ""
+    stock_listed: bool = false
+    issues: Vec<lab_draw.Issue> = []
+    bom: Vec<lab_draw.BomRow> = []
+    shown: Shown = .Space
+    beams: bool = true
+    mode: lab_widgets.Mode = .Dark
+
+    // The 3D view.
+    scene: lab_view.Scene3 = lab_view.Scene3 {}
+    camera: lab_render.Camera
+    /// The place on the view cube under the pointer, and where a drag of it began.
+    cube: Option<(f64, f64)> = .None
+    cube_grip: Option<(f64, f64)> = .None
+    cube_moved: bool = false
+    /// Something moves now, so the picture is drawn quickly; `calm` counts the moves.
+    moving: bool = false
+    drawing: Drawing = Drawing {}
+    /// The window has a picture to show, so nothing has to be painted under it.
+    painted: bool = false
+    calm: u64 = 0
+
+    // The 2D page.
+    all: Vec<lab_draw.Symbol>
+    sheet: lab_draw.Diagram
+    /// The page as it is worked on, its settings as the project has them, what its check found, and the letters
+    /// of the font as outlines.
+    ed: lab_draw.Editor = lab_draw.Editor {}
+    page_saved: lab_core.PageSettings = lab_core.PageSettings {}
+    page_issues: Vec<lab_draw.PageIssue> = []
+    letters: lab_draw.Letters = lab_draw.Letters {}
+    /// The page of the SVG export sheet, that its preview changed, and that the pointer drags in it.
+    export: lab_draw.Editor = lab_draw.Editor {}
+    export_rev: u64 = 0
+    pulling: bool = false
+    /// The size typed in the PNG export sheet, why it cannot be used, and the file that `main` writes.
+    png: [str; 2] = ["", ""]
+    png_why: str = ""
+    png_to: Option<PngOrder> = .None
+    /// The names over the Top view.
+    names_on: bool = true
+    /// Pixels to a point of the window.
+    scale: f32 = 1.0
+    /// A click on a symbol of the list gives it to the selected part, instead of a new symbol on the page.
+    palette_change: bool = false
+    /// The pointer over the page: 0 not there, 1 there, 2 on an end that can be pulled, 3 and 4 on a corner.
+    on_page: u64 = 0
+    sliding_ratio: bool = false
+
+    /// What is selected: a table, or parts. `lab_core.Selection` has the rules.
+    picked: lab_core.Selection = lab_core.Selection {}
+    /// The part under the pointer.
+    hover: u64 = 0
+    /// What the 3D view leaves out.
+    veil: lab_view.Veil = lab_view.Veil {}
+    /// Only the picture is shown, without the bars and panels.
+    focus: bool = false
+    /// The window fills the screen.
+    full: bool = false
+    tool: lab_mates.Tool = .Select
+    measure: lab_view.Measure = lab_view.Measure {}
+    zoning: Zoning = Zoning {}
+    /// The wall that the pointer drags.
+    walling: Option<WallDrag> = .None
+    /// The open Constrain panel, the face or axis under the pointer, and the surfaces of parts that were looked at.
+    joining: Option<Joining> = .None
+    sign: Option<(lab_core.SelectionTarget, lab_core.Feature)> = .None
+    reliefs: Vec<(str, lab_core.Params, lab_import.Relief)> = []
+    faces: Vec<(str, lab_core.Params, Vec<lab_core.Feature>)> = []
+    /// The mirror that waits for its target; 0 for none.
+    aiming: u64 = 0
+    /// The number that is typed during a drag, and where the pointer is.
+    typed: str = ""
+    pointer: ui.app.Point = ui.app.Point { x: 0.0, y: 0.0 }
+    /// How lengths are shown and typed. The project always holds millimetres.
+    unit: lab_core.LengthUnit = .Millimetre
+    /// What the pointer took hold of; it begins to move when the pointer does.
+    taken: Option<lab_mates.Drag> = .None
+    /// The part that follows the pointer now.
+    carried: Option<Moving> = .None
+    /// The handle under the pointer.
+    handle: Option<lab_mates.Handle> = .None
+    /// The part from the library that waits for its place, where it would stand, and its shape.
+    placing: str = ""
+    ghost: Option<lab_mates.Placement> = .None
+    ghost_look: Option<lab_parts.Look> = .None
+    ghosts: u64 = 0
+    /// Split view: `camera` is that of the half under the pointer, 0 left or 1 right.
+    split: bool = false
+    half: u64 = 0
+    other: lab_render.Camera = lab_render.Camera { target: math.DVec3 { x: 0.0, y: 0.0, z: 800.0 }, distance: 2600.0, turn: 0.0, tilt: 1.5707963267948966, flat: true }
+    /// The groups of the library that are closed, and its filters.
+    folded: Vec<str> = []
+    lib: Filter = Filter {}
+    /// How far the lists are moved up: the library in its tab, the library over the window, the catalog,
+    /// the scene and the 2D symbols.
+    slid: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    /// The right-click menu of a library part, and the name that is typed there.
+    part_menu: Option<(str, f32, f32)> = .None
+    naming: Naming = .None
+    name_text: str = ""
+    /// Copied parts.
+    clip: Vec<lab_core.Node> = []
+    /// The scene list was used last, so the arrow keys step through it.
+    in_list: bool = false
+
+    /// The last thing that happened, for the status bar.
+    message: str = ""
+    toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
+    /// What lies over the window: a menu, the palette or a dialog.
+    layer: Layer = .None
+    /// The highlighted row of the open menu.
+    menu: ui.kit.MenuState = ui.kit.MenuState.new()
+    /// The text in the palette, what it finds, and the highlighted row.
+    query: str = ""
+    found: Vec<lab_live.Feature> = []
+    row: u64 = 0
+    /// The words that explain what is under the pointer, and where.
+    tip: Option<Tip> = .None
+    tips: u64 = 0
+    /// Where the button is that was clicked last: a menu opens under it.
+    spot: ui.app.Point = ui.app.Point { x: 0.0, y: 0.0 }
+    /// Text from the clipboard for the open sheet, why it cannot be used, and that it must be read.
+    pasted: str = ""
+    pasted_why: str = ""
+    wants_clipboard: bool = false
+
+    // The tab of the ribbon for 3D and 2D, and the panels.
+    tab: u64 = 0
+    tab_2d: u64 = 0
+    docks: Vec<DockSet> = usual_docks()
+    docks_changed: bool = false
+    /// The tab that is dragged, and the one it is over.
+    tab_drag: Option<TabDrag> = .None
+    tab_over: str = ""
+    dock_open: bool = true
+    filter: str = ""
+    symbol_filter: str = ""
+    rows: Vec<SceneRow> = []
+    /// The row of the scene list under the pointer.
+    over_row: u64 = 0
+    show_mounts: bool = false
+    /// The project changed and the library did not; and the page still has to be made new.
+    edited: bool = false
+    page_due: bool = false
+    /// A worker makes the page of a large project (page_worker.blood): which page is needed, the newest that was shown,
+    /// and which parts the worker has.
+    page_beside: bool = false
+    page_want: u64 = 0
+    page_seen: u64 = 0
+    parts_rev: u64 = 0
+    parts_sent: Option<u64> = .None
+    /// The row of each part, by its place in the project.
+    whose: Vec<u64> = []
+
+    /// The pointer is on the edge of a panel: 1 left or right, 2 the bottom panel.
+    on_edge: u64 = 0
+    /// A field that is being changed.
+    draft: Option<Draft> = .None
+    /// Grows with every change of the pictures.
+    rev: u64 = 0
+    /// Where the pointer went down, while it is down.
+    grip: Option<(f64, f64)> = .None
+    moved: bool = false
+    by: ui.Button = .Left
+    /// The keys that were held when the pointer went down.
+    held: ui.Mods = ui.Mods {}
+    window_w: f32 = 1440.0
+    window_h: f32 = 860.0
+    /// How many times the window was drawn.
+    frames: u64 = 0
+    actions: Vec<Action> = []
+}
+
+pub struct Tip { text: str, x: f32, y: f32, shown: bool = false }
+
+@derive(Eq)
+pub enum Layer {
+    None
+    Menu(u64)
+    /// The right-click menu at a place in the window, for a part or for empty space.
+    Context { x: f32, y: f32, part: bool }
+    /// The right-click menu of a joint or a constraint in the properties.
+    Relation { x: f32, y: f32 }
+    /// The ready-made tables: to change the selected one, or to add one.
+    Presets { x: f32, y: f32, change: bool }
+    /// The types that a constraint of the selected part can have.
+    Kinds { at: u64, x: f32, y: f32 }
+    /// The walls that a door or window can be in.
+    Walls { door: u64, x: f32, y: f32 }
+    /// The lasers that shine through the selected part.
+    Lasers { x: f32, y: f32 }
+    /// The right-click menu of the 2D page, and that of a tab.
+    Paper { x: f32, y: f32 }
+    Tabs { tab: str, x: f32, y: f32 }
+    /// The 2D symbols that the selected part can have.
+    Symbols { x: f32, y: f32 }
+    /// Corners from the clipboard, for the room or the selected table.
+    Paste { room: bool }
+    Palette
+    /// Unsaved changes: the action that waits for the answer.
+    Ask(str)
+    Shortcuts
+    About
+    Settings
+    /// A text with buttons, and lines such as What's New.
+    Note(Notice)
+    Page(Page)
+    /// The newer release and its installation.
+    Update
+    Library
+    /// A bundle that is deleted when the user says so.
+    DropBundle(str)
+    Import
+    Catalog
+    ExportSvg
+    ExportPng
+}
+
+/// The fields that can be changed. `Size` is a size of the part; `Laser` one of the laser's numbers; `Pin` the name
+/// of a pin; `Stock` and `Price` belong to a line of the parts list.
+@derive(Copy, Eq)
+pub enum Edit { Name, Note, X, Y, Z, Turn, Slide, Size(u64), Laser(u64), Ratio, Table(lab_core.TableField), Room(lab_core.RoomField), Offset(u64), Angle(u64), Pin(u64), Page(PageField), Stock(u64), Price(u64) }
+pub struct Draft {
+    edit: Edit, text: str
+    /// Nothing was typed yet: an empty text leaves everything as it is.
+    fresh: bool = false
+}
+
+pub fn State.new(move doc: lab_core.Document, move parts: lab_core.Parts) -> State {
+    let all = lab_draw.symbols()
+    let sheet = lab_draw.Diagram { name: "" }
+    let known: Vec<(lab_core.PartDef, lab_catalog.Origin)> = [(p.clone(), lab_catalog.Origin.BuiltIn) for p in parts.defs]
+    let s = State { project: lab_file.Project { doc: move doc, path: "", format: .Archive }, base: known.clone(), catalog: lab_catalog.Catalog.build(move known), parts: move parts, all: move all, sheet: move sheet, camera: lab_render.Camera.orbit_view(), actions: actions() }
+    s.refresh()
+    move s
+}
+
+/// Draws both views new after an edit. A part that waits for its place is put away.
+pub fn State.refresh(mut s: State) { s.end_place(); s.renew() }
+
+/// The same after an edit of the project alone: what did not change stays as it was drawn.
+pub fn State.refresh_edit(mut s: State) { s.edited = true; s.refresh() }
+
+/// The same, but a part that follows the pointer stays: a mesh or a new part of the library has arrived.
+pub fn State.renew(mut s: State) {
+    s.ask_for_meshes()
+    s.follow()
+    s.taken = .None
+    s.carried = .None
+    s.veil.tidy(s.project.doc)
+    s.build()
+    s.page_due = s.page_waits()
+    if !s.page_due { s.sheet = s.page_sheet(); s.page_reload() }
+    s.check()
+    s.bom = lab_draw.bom_rows(s.project.doc, s.parts)
+    s.picked = s.picked.kept(s.project.doc)
+    s.tidy_constrain()
+    s.hover = 0
+    s.list_parts()
+    s.repage()
+}
+
+/// Makes the list of problems, with the notes last. While the beams are hidden it goes by beams that nothing stops.
+fn State.check(mut s: State) {
+    let all = if s.beams { lab_draw.preflight(s.project.doc, s.parts, s.trace, s.near.pairs) } else { lab_draw.preflight(s.project.doc, s.parts, lab_optics.trace_document(s.project.doc, s.parts), s.near.pairs) }
+    s.issues = [i.clone() for i in all if i.kind != .Unattached]
+    for i in all { if i.kind == .Unattached { s.issues.push(i.clone()) } }
+}
+
+/// Makes the 3D scene again.
+fn State.build(mut s: State) {
+    s.rev += 1
+    s.hover = 0
+    s.handle = .None
+    if s.wizard is .Some(w) {
+        let at: Option<u64> = if w.def.geometry is .Mesh { asset } { s.shelf.models.find_index({ m => m.0 == asset }) } else { .None }
+        s.scene = lab_view.inspect_part(w.def, lab_core.Params {}, if at is .Some(i) { .Some(s.shelf.models[i].1) } else { .None }, w.marks())
+        return
+    }
+    let edited = std.mem.replace(mut s.edited, false)
+    if !(edited && s.scene.follow(s.project.doc, s.parts, s.trace, s.stale, s.veil, s.shelf)) { s.scene = lab_view.build_with_old(s.project.doc, s.parts, s.trace, s.stale, s.veil, s.shelf) }
+    for p in s.near.pairs { s.scene.view.clash.push(p.0); s.scene.view.clash.push(p.1) }
+    s.scene.view.clash.sort_u64()
+    if s.box.is_some() { s.fill_box(false) }
+}
+
+fn State.list_parts(mut s: State) {
+    s.whose = owners(s.project.doc, s.parts, s.project.doc.in_stacks())
+    s.rows = scene_rows(s.project.doc, s.parts, s.issues, s.show_mounts)
+}
+
+/// The row that a part is shown in, without a search.
+pub fn State.owner_of(s: State, id: u64) -> u64 { if s.project.doc.node_index(id) is .Some(i) && i < s.whose.len() { s.whose[i] } else { id } }
+
+/// The window has a new size.
+pub fn State.resized(mut s: State, w: f32, h: f32) {
+    if w == s.window_w && h == s.window_h { return }
+    s.window_w = w
+    s.window_h = h
+    s.repage()
+}
+
+/// Tells about a result: in the status bar, and for some seconds over the picture.
+pub fn State.say(mut s: State, text: str) {
+    s.message = text.clone()
+    let _ = s.toasts.push(.Info, text.clone(), "", 4000, true)
+}
+
+/// Tells about an edit, with a button that takes it back while it is the newest one.
+pub fn State.say_undo(mut s: State, text: str) {
+    s.message = text.clone()
+    let _ = s.toasts.push(.Info, text.clone(), "${s.history.state_id()}", 5000, true)
+}
+
+/// Tells about an error. It stays until the user closes it.
+pub fn State.trouble(mut s: State, text: str) {
+    s.message = text.clone()
+    let _ = s.toasts.push(.Error, text.clone(), "", 0, true)
+}
+
+/// Tells about a damaged file of the library. It stays when another project is opened.
+pub fn State.library_trouble(mut s: State, text: str) {
+    s.message = text.clone()
+    let _ = s.toasts.push(.Error, text.clone(), "library", 0, true)
+}
+
+/// Forgets the messages for which `gone` holds.
+fn State.drop_toasts(mut s: State, gone: |ui.kit.ToastItem| -> bool) {
+    let ids: Vec<u64> = [i.id for i in s.toasts.items() if gone(i)]
+    for id in ids { let _ = s.toasts.dismiss(id) }
+}
+
+/// Whether there are changes that are not in the file.
+pub fn State.is_changed(s: State) -> bool { s.history.state_id() != s.saved }
+
+/// Shows another project. The old one is gone.
+pub fn State.put(mut s: State, move p: lab_file.Project) {
+    let had = s.parts.defs.len() != s.base.len()
+    // Errors of the old project say nothing about this one.
+    s.drop_toasts({ i => i.is_sticky() && i.detail != "library" })
+    s.wizard = .None
+    s.wizard_back = .None
+    s.box = .None
+    s.joining = .None
+    s.sign = .None
+    s.aiming = 0
+    s.reliefs = []
+    s.faces = []
+    s.store = BeamStore { rev: s.store.rev + 1 }
+    s.profile = Profile { overlay: s.profile.overlay, shut: s.profile.shut, rev: s.profile.rev + 1 }
+    s.cam = Cam {}
+    s.on_beam = .None
+    s.comparing = Comparing {}
+    if s.tool == .Constrain || s.tool == .Aim { s.tool = .Select }
+    s.project = move p
+    if had || (s.project.extras.any { e => e.name.ends_with(".toml") }) { s.unpack() }
+    s.asked = [m.0.clone() for m in s.shelf.models]
+    s.history = lab_core.History {}
+    s.saved = 0
+    s.filing.kept = .None
+    s.filing.keeping = 0
+    s.filing.recovered = false
+    s.start = .None
+    s.token += 1
+    s.picked = lab_core.Selection {}
+    s.veil = lab_view.Veil { walls: s.veil.walls }
+    s.measure = lab_view.Measure {}
+    s.ed = lab_draw.Editor {}
+    s.enter(0)
+    s.camera = lab_render.Camera.orbit_view()
+    s.other = lab_render.Camera.top_view()
+    s.draft = .None
+    s.filter = ""
+    s.refresh()
+}
+
+/// Projects with more parts make the page only when something shows it.
+const PAGE_WAITS: u64 = 300
+/// And with more parts than this a worker makes it while it is shown. Smaller ones are there before a hand notices.
+const PAGE_BESIDE: u64 = 1000
+
+/// The 2D page has the shape of the free space, so it is made new for it.
+pub fn show(mut s: State, page: Shown) {
+    if s.shown == page { return }
+    s.shown = page
+    // A page that waited is drawn now, and once is enough.
+    let waited = page == .Diagram && s.page_due
+    if page == .Diagram { s.page_ready(); s.page_follow() }
+    // The page shows beams even when none was calculated yet.
+    if page == .Diagram && !s.store.asked { s.calculate(.None); s.redraw_beams() } else if !waited { s.repage() }
+}
+
+pub fn toggle_beams(mut s: State) {
+    s.beams = !s.beams
+    s.on_beam = .None
+    // The page always has its beams, as in LabSetup.
+    if s.shown == .Diagram { s.say(if s.beams { "Beams are shown in the 3D view. The 2D page always shows them." } else { "Beams are hidden in the 3D view. The 2D page always shows them." }) }
+    if s.beams && !s.store.asked { s.calculate(.None); s.redraw_beams(); return }
+    s.check()
+    s.list_parts()
+    s.repage()
+}
+
+pub fn set_theme(mut s: State, mode: lab_widgets.Mode) { s.mode = mode }
+
+/// Gives the panels their first sizes again, and opens the bottom panel.
+pub fn reset_panels(mut s: State) {
+    s.docks = usual_docks()
+    s.docks_changed = true
+    s.dock_open = true
+    s.repage()
+}
+
+pub fn toggle_bottom_dock(mut s: State) { s.dock_open = !s.dock_open }
+
+/// The first selected part and the selected table; at most one of them is not 0.
+pub fn State.selected(s: State) -> u64 { s.picked.node() }
+pub fn State.table(s: State) -> u64 { s.picked.platform() }
+
+/// Selects one part; 0 selects nothing.
+pub fn select(mut s: State, id: u64) { s.picked = lab_core.Selection.of(.Node(id)).kept(s.project.doc) }
+
+pub fn select_table(mut s: State, id: u64) { s.picked = lab_core.Selection.of(.Platform(id)).kept(s.project.doc) }
+
+/// The room is selected.
+pub fn State.room_on(s: State) -> bool { s.picked.first == .Some(.Room) }
+pub fn select_room(mut s: State) { s.picked = lab_core.Selection.of(.Room) }
+
+/// Switches the selected laser on or off.
+pub fn toggle_laser(mut s: State) {
+    let id = s.selected()
+    let .Some(n) = s.project.doc.node(id) else { return }
+    if !s.is_laser(id) { return }
+    let params = n.params.clone()
+    params.set("beam_on", .Flag(n.params.flag_is("beam_on", false)))
+    let _ = s.edit_as(.SetParams { id, params: move params }, if n.params.flag_is("beam_on", false) { "Turn Laser On" } else { "Turn Laser Off" })
+}
+
+priv fn step(mut s: State, back: bool) {
+    let label = if back { s.history.undo_label() } else { s.history.redo_label() }
+    try {
+        let done = if back { s.history.undo(mut s.project.doc)? } else { s.history.redo(mut s.project.doc)? }
+        if done.is_none() {
+            s.message = if back { "Nothing to undo." } else { "Nothing to redo." }
+            return
+        }
+        s.message = if back { "Undone: $label" } else { "Done again: $label" }
+        s.refresh_edit()
+    } catch { lab_core.CommandError { text } => s.trouble(text) }
+}
+
+/// The actions of the menus and the palette.
+pub const WORKING: [str; 86] = [
+    "file.save_folder", "file.start_page", "file.reopen_last", "app.settings", "help.changelog", "app.check_updates", "app.auto_updates", "agents.connect", "agent.panel", "start.close",
+    "file.export_modes", "tool.beam_camera", "beam.recalc.path", "beam.recalc.laser", "parts.export_order", "compare.choose", "compare.highlight",
+    "import.step", "import.step_insert", "import.url", "library.import_folder", "catalog.open", "library.save_bundle", "view.part_box",
+    "view.split",
+    "library.find", "library.show_builtin",
+    "tool.move", "tool.rotate", "tool.measure", "tool.constrain", "edit.aim_mirror",
+    "view.hide", "view.isolate_selection", "view.isolate", "view.show_all", "view.walls", "view.focus",
+    "edit.cut", "edit.copy", "edit.paste", "edit.duplicate", "edit.group", "edit.ungroup",
+    "file.new", "file.open", "file.open_demo", "file.save", "file.save_as", "file.export_svg", "file.export_bom",
+    "edit.undo", "edit.redo", "selection.delete", "workspace.layout", "workspace.diagram", "view.3d", "view.top", "view.frame_all", "view.frame_selection",
+    "view.beams", "view.beams_recalc", "view.theme.dark", "view.theme.light", "view.theme.contrast", "tool.select",
+    "view.panels_reset", "palette.open", "help.shortcuts", "help.about", "tool.rotate_left", "tool.rotate_right", "tool.ground", "edit.rotate_90", "beam.toggle",
+    "view.preflight", "view.beam_profile", "view.parts_list", "file.compare", "view.bottom_dock", "scene.show_mounts", "library.open",
+    "view.home", "view.labels", "file.new_diagram", "file.export_png",
+]
+
+/// Whether something happens when the button or menu row `id` is clicked. The "set." ones are switches.
+pub fn has_button(id: str) -> bool { if id == "bug.report" || id.starts_with("node.") || id.starts_with("set.") || id.starts_with("2d:") || id.starts_with("diagram.") || id.starts_with("dock:") || id.starts_with("relation.") || id.starts_with("note.") || id.starts_with("update.") || id.starts_with("agent.") || id.starts_with("file.open_recent.") || id.starts_with("constraint.") || id.starts_with("beam.recalc.") || id.starts_with("profile.") || id.starts_with("beamcam.") || id.starts_with("cpanel.") || id == "part.connectors" || id == "unit.mm" || id == "unit.inch" || id.starts_with("platform.") || id.starts_with("room.") { return true }; for w in WORKING { if w == id { return true } }; false }
+
+/// Whether the action can be clicked now: some need a selected part, or something to undo or paste.
+pub fn can_run(s: State, id: str) -> bool {
+    if !has_button(id) { return false }
+    let on_paper = page_action(s, id)
+    if on_paper != "" { return page_can(s, on_paper) }
+    match id {
+        "edit.undo" => s.history.can_undo()
+        "file.new" | "file.open" | "file.open_demo" | "file.new_diagram" | "file.save" | "file.save_as" | "file.save_folder" => !s.filing_now()
+        "relation.suppress" => lab_mates.suppress_joint(s.project.doc, s.selected()).is_some()
+        "relation.delete" => lab_mates.free_relation(s.project.doc, s.selected()).is_some()
+        "edit.redo" => s.history.can_redo()
+        "beam.recalc.path" => s.path_lasers().len() > 0
+        "beam.recalc.laser" => s.laser_on(s.selected())
+        "beam.toggle" => s.is_laser(s.selected())
+        "compare.highlight" => s.comparing.touched.len() > 0
+        "parts.export_order" => s.bom.len() > 0
+        "edit.paste" => s.clip.len() > 0
+        "edit.group" => s.project.doc.chain_roots(s.picked.nodes()).len() > 1
+        "edit.ungroup" => s.group() != 0
+        "view.hide" => s.selected() != 0 || s.veil.hidden.len() > 0
+        "view.isolate_selection" => s.selected() != 0 || s.veil.only.len() > 0
+        "view.isolate" => s.table() != 0 || s.veil.plate != 0
+        "view.show_all" => s.veil.hidden.len() > 0 || s.veil.only.len() > 0 || s.veil.plate != 0
+        "view.walls" => s.project.doc.room.walls
+        "view.part_box" => s.selected() != 0
+        "platform.preset" | "platform.delete" => s.table() != 0 || s.project.doc.platforms.len() == 1
+        "platform.add.raised-bb" => s.table() != 0
+        "platform.zone.add_rect" | "platform.zone.add_circle" => s.project.doc.platforms.any({ p => p.hole_grid.is_some() })
+        "library.save_bundle" => s.shown == .Space && s.wizard.is_none()
+        "selection.delete" => s.selected() != 0 || s.table() != 0
+        "tool.rotate_left" | "tool.rotate_right" | "tool.ground" | "edit.rotate_90" | "view.frame_selection" | "edit.cut" | "edit.copy" | "edit.duplicate" => s.selected() != 0
+        _ => true
+    }
+}
+
+/// Whether an action is switched on now, for the buttons and menus.
+pub fn is_on(s: State, id: str) -> bool {
+    match id {
+        "workspace.layout" => s.shown == .Space
+        "workspace.diagram" => s.shown == .Diagram
+        "tool.select" => s.tool == .Select
+        "tool.move" => s.tool == .Move
+        "tool.rotate" => s.tool == .Rotate
+        "tool.measure" => s.tool == .Measure
+        "tool.constrain" => s.tool == .Constrain
+        "edit.aim_mirror" => s.tool == .Aim
+        "tool.beam_camera" => s.tool == .Camera
+        "view.beams_recalc" => s.stale.len() > 0
+        "platform.zone.add_rect" => s.tool == .Zone && !s.zoning.round
+        "platform.zone.add_circle" => s.tool == .Zone && s.zoning.round
+        "view.split" => s.halves()
+        "view.labels" => s.names_on
+        "view.beams" => s.beams
+        "view.hide" => s.selected() != 0 && s.veil.hidden.contains(s.selected())
+        "view.isolate_selection" => s.veil.only.len() > 0
+        "view.isolate" => s.veil.plate != 0
+        "view.walls" => s.veil.no_walls
+        "view.focus" => s.focus
+        "library.show_builtin" => s.lib.builtin
+        "file.reopen_last" => s.settings.reopen_last
+        "app.auto_updates" => s.settings.check_updates
+        "agent.panel" => s.agents.panel
+        "room.walls" => s.project.doc.room.walls
+        "tool.ground" => if s.project.doc.node(s.selected()) is .Some(n) { n.locked } else { false }
+        "scene.show_mounts" => s.show_mounts
+        "diagram.toggle.outline" => !s.ed.draft.symbols
+        "diagram.toggle.bw" => (s.ed.draft.theme == .BlackWhite)
+        "diagram.toggle.labels" => s.ed.draft.labels
+        "diagram.toggle.holes" => s.ed.draft.holes
+        "diagram.toggle.arrows" => s.ed.draft.arrows
+        "diagram.toggle.crop" => s.ed.draft.crop
+        "diagram.toggle.beam-style" => s.ed.draft.wide
+        _ => id.starts_with("diagram.tool.") && s.ed.tool == id[13..]
+    }
+}
+
+pub fn State.ribbon_tab(s: State) -> u64 { if s.shown == .Space { s.tab } else { s.tab_2d } }
+
+/// Runs an action that needs no file. The file actions are in `on`.
+pub fn run_action(mut s: State, id: str) {
+    s.message = ""
+    let on_paper = page_action(s, id)
+    if on_paper != "" { s.page_run(on_paper); return }
+    match id {
+        "edit.undo" => step(mut s, true)
+        "edit.redo" => step(mut s, false)
+        "selection.delete" => delete_selected(mut s)
+        "view.hide" => hide_parts(mut s, s.picked.nodes())
+        "view.isolate_selection" | "view.isolate" | "view.show_all" | "view.walls" => change_veil(mut s, id)
+        "view.focus" => focus_mode(mut s, !s.focus)
+        "edit.copy" => copy_selected(mut s)
+        "edit.cut" => cut_selected(mut s)
+        "edit.paste" => paste(mut s)
+        "edit.duplicate" => duplicate_selected(mut s)
+        "edit.group" => group_selected(mut s)
+        "edit.ungroup" => ungroup_selected(mut s)
+        "workspace.layout" => show(mut s, .Space)
+        "workspace.diagram" => show(mut s, .Diagram)
+        "view.split" => split_view(mut s, true, false)
+        "view.3d" | "view.top" => {
+            let flat = id == "view.top"
+            split_view(mut s, false, flat)
+            if s.camera.flat != flat {
+                let turn = if flat { lab_render.Camera.top_view() } else { lab_render.Camera.orbit_view() }
+                s.camera = lab_render.Camera { target: s.camera.target, distance: s.camera.distance, turn: turn.turn, tilt: turn.tilt, flat }
+            }
+        }
+        "view.home" => { s.shown = .Space; s.enter(0); let h = lab_render.Camera.orbit_view(); s.look_from(h.turn, h.tilt) }
+        "view.frame_all" => { if s.shown == .Diagram { let _ = s.page_run("zoom:fit") } else { let b = s.whole_box(); s.frame(b.0, b.1) } }
+        "view.frame_selection" => { if s.shown == .Space { let b = if s.table() != 0 { s.table_box(s.table()) } else if s.room_on() { s.room_box() } else if s.selected() == 0 { s.whole_box() } else { s.scene.view.bounds_of(s.picked.nodes()) }; s.frame(b.0, b.1) } }
+        "view.beams" => toggle_beams(mut s)
+        "view.beams_recalc" => { s.recalculate(.None); s.bom = lab_draw.bom_rows(s.project.doc, s.parts) }
+        "beam.recalc.pick" => s.layer = .Lasers { x: s.spot.x, y: s.spot.y + 2.0 }
+        "tool.beam_camera" => set_tool(mut s, .Camera)
+        "compare.highlight" => s.highlight_all()
+        "view.theme.dark" => set_theme(mut s, .Dark)
+        "view.theme.light" => set_theme(mut s, .Light)
+        "view.theme.contrast" => set_theme(mut s, .Contrast)
+        "view.panels_reset" => { reset_panels(mut s); s.say("The panels have their first sizes again.") }
+        "view.beam_profile" => { show_tab(mut s, "profile"); if s.trace.segments.len() == 0 { s.say("No beam to plot: place a laser, switch it on and recalculate the beams.") } }
+        "view.preflight" => { show_tab(mut s, "problems"); s.check() }
+        "view.parts_list" => show_tab(mut s, "parts")
+        "view.bottom_dock" => { show(mut s, .Space); toggle_bottom_dock(mut s) }
+        "scene.show_mounts" => { let n = s.rows.len(); s.show_mounts = !s.show_mounts; s.list_parts(); if s.rows.len() == n { s.say("No mount or post is attached to an optic here, so the scene list stays as it is.") } }
+        "library.show_builtin" => { let on = !s.lib.builtin; set_show_builtin(mut s, on) }
+        "library.open" | "library.find" | "set.library.show" => { show(mut s, .Space); s.layer = .Library; s.naming = .None }
+        "library.save_bundle" => name_bundle(mut s)
+        "view.part_box" => { let id = s.selected(); open_part_box(mut s, id) }
+        "catalog.open" => open_catalog(mut s)
+        "part.connectors" => if s.project.doc.node(s.selected()) is .Some(n) { let part = n.part.clone(); s.define_connectors(part) }
+        "import.url" => { s.importing.stage = .Link; s.importing.from_link = true; s.importing.link = ""; s.layer = .Import }
+        "set.library.grid" | "set.library.list" => { s.own.rows = id == "set.library.list"; s.slid[1] = 0.0 }
+        "set.library.units.0" | "set.library.units.1" | "set.library.units.2" => { s.lib.units = (id.byte(18) - '0').to_u64(); s.slid[1] = 0.0 }
+        "set.catalog.list" | "set.catalog.grid" => { s.shelves.rows = id == "set.catalog.list"; s.slid[2] = 0.0 }
+        "platform.add" | "platform.preset" => { show(mut s, .Space); let near = if id == "platform.preset" { s.window_w - s.areas().right - 288.0 } else { s.spot.x }; s.layer = .Presets { x: near, y: s.spot.y + 4.0, change: id == "platform.preset" } }
+        "platform.zone.add_rect" | "platform.zone.add_circle" => start_zone(mut s, id == "platform.zone.add_circle")
+        "platform.corners.paste" | "room.corners.paste" => { s.pasted = ""; s.pasted_why = ""; s.wants_clipboard = true; s.layer = .Paste { room: id.starts_with("room.") } }
+        "set.paste.again" => { s.pasted_why = ""; s.wants_clipboard = true }
+        "set.paste.apply" => s.use_pasted()
+        "set.walls.0" | "set.walls.1" | "set.walls.2" => { s.veil.no_walls = false; s.veil.walls = if id.ends_with("0") { .Auto } else if id.ends_with("1") { .Always } else { .Hidden }; s.build() }
+        "palette.open" => { s.layer = .Palette; s.look_up("") }
+        "help.shortcuts" => s.layer = .Shortcuts
+        "help.about" => s.layer = .About
+        "start.close" => if s.start is .Some(p) && p.closable { s.start = .None }
+        "file.reopen_last" => { s.settings.reopen_last = !s.settings.reopen_last; s.say(if s.settings.reopen_last { "On" } else { "Off" }) }
+        "app.auto_updates" => { s.settings.check_updates = !s.settings.check_updates; s.say(if s.settings.check_updates { "On" } else { "Off" }) }
+        "update.show" => s.show_release()
+        "update.install" => s.install_release()
+        "update.cancel" => s.cancel_release()
+        "agent.panel" | "agent.stop" | "agent.resume" | "agent.allow" | "agent.deny" => s.agent_button(id)
+        "relation.suppress" => if lab_mates.suppress_joint(s.project.doc, s.selected()) is .Some(c) { let label = label_of(s, id); let _ = s.edit_as(move c, "$label Joint") }
+        "relation.delete" => if lab_mates.free_relation(s.project.doc, s.selected()) is .Some(c) { let _ = s.edit_as(move c, "Delete Relation") }
+        "tool.select" => set_tool(mut s, .Select)
+        "tool.move" => set_tool(mut s, .Move)
+        "tool.rotate" => set_tool(mut s, .Rotate)
+        "tool.measure" => set_tool(mut s, .Measure)
+        "tool.constrain" => set_tool(mut s, .Constrain)
+        "edit.aim_mirror" => aim_selected(mut s)
+        "tool.rotate_left" => turn(mut s, -15.0)
+        "tool.rotate_right" => turn(mut s, 15.0)
+        "edit.rotate_90" => turn(mut s, 90.0)
+        "tool.ground" => toggle_lock(mut s)
+        "beam.toggle" => toggle_laser(mut s)
+        "diagram.palette" => show_tab(mut s, "symbols")
+        "diagram.check" => show_tab(mut s, "check")
+        "view.labels" => s.names_on = !s.names_on
+        "file.export_svg" => s.open_svg_sheet()
+        "file.export_png" => s.open_png_sheet()
+        "unit.mm" => s.unit = .Millimetre
+        "unit.inch" => s.unit = .Inch
+        _ => if id.starts_with("dock:") { let side = (id.byte(5) - '0').to_u64(); move_tab(mut s, id[7..].clone(), side, "") } else if id.starts_with("beam.recalc.") { s.recalc_action(id[12..]) } else if id.starts_with("profile.") { s.profile_action(id) } else if id.starts_with("beamcam.") { s.cam_action(id) } else if id.starts_with("node.") { s.symbol_button(id) } else if id.starts_with("cpanel.") { s.constrain_button(id) } else if id.starts_with("constraint.") { s.constraint_button(id) } else if id.starts_with("platform.") || id.starts_with("room.") { s.change_by(id) } else if id.starts_with("set.png.") || id.starts_with("set.svg.") { s.export_step(id[4..].clone()) } else if id.starts_with("set.import.") { s.set_import(id) } else { s.trouble("There is no command $id.") }
+    }
+}
+
+/// One row of the scene list.
+pub struct SceneRow {
+    node: u64, name: str, locked: bool
+    /// The table it stands on; 0 for the room.
+    platform: u64 = 0
+    glyph: str = "▫"
+    laser: bool = false
+    /// The laser sends out light.
+    on: bool = true
+    /// The worst thing that the setup check found about it: 1 a problem, 2 a warning.
+    level: u64 = 0
+}
+
+/// LabSetup's small sign for the first optical surface of a part.
+priv fn glyph(def: Option<view lab_core.PartDef>) -> str {
+    let .Some(d) = def else { return "▫" }
+    if d.optical_ports.len() == 0 { return "▫" }
+    match d.optical_ports[0].kind {
+        "source" => "◉", "mirror" | "dichroic" => "╱", "lens" => "◯", "bs" | "pbs" | "splitter" => "◇", "hwp" | "qwp" | "waveplate" | "polarizer" => "│"
+        "isolator" => "▤", "eom" => "▥", "aom" => "▦", "detector" => "◐", "dump" => "■", "fiber" => "⊙", _ => "◆"
+    }
+}
+
+priv fn is_optic(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> bool {
+    if d.node(id) is .Some(n) && parts.get(n.part) is .Some(def) { def.optical_ports.len() > 0 } else { false }
+}
+
+/// The row that a part is shown in: that of the optic it carries or stands on, else its own.
+pub fn owner(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> u64 {
+    let at = id
+    for _ in 0..d.nodes.len() + 1 {
+        if is_optic(d, parts, at) { return at }
+        if d.node(at) is .Some(n) && n.parent is .Node(up) { at = up } else { break }
+    }
+    for x in d.descendants(id) { if is_optic(d, parts, x) { return x } }
+    id
+}
+
+/// The owner of every part at once, by its place in the project; `order` is that of `in_stacks`.
+pub fn owners(d: lab_core.Document, parts: lab_core.Parts, order: [u64]) -> Vec<u64> {
+    let n = d.nodes.len()
+    let at: Vec<u64> = [d.node_index(id) ?? 0 for id in order]
+    let up: Vec<u64> = [if k.parent is .Node(p) { d.node_index(p) ?? n } else { n } for k in d.nodes]
+    let optic: Vec<bool> = [is_optic(d, parts, k.id) for k in d.nodes]
+    // The optic that a part is or stands on, else the first one above it.
+    let below: Vec<u64> = Vec.filled(n, 0u64)
+    let above: Vec<u64> = Vec.filled(n, 0u64)
+    for i in at { below[i] = if optic[i] { d.nodes[i].id } else if up[i] < n { below[up[i]] } else { 0 } }
+    for k in 0..at.len() { let i = at[at.len() - 1 - k]; let found = if optic[i] { d.nodes[i].id } else { above[i] }; if found != 0 && up[i] < n { above[up[i]] = found } }
+    [if below[i] != 0 { below[i] } else if above[i] != 0 { above[i] } else { d.nodes[i].id } for i in 0..n]
+}
+
+/// The parts of the scene list in the order of the project. A mount or post that belongs to an optic is
+/// listed only when `mounts` is on.
+pub fn scene_rows(d: lab_core.Document, parts: lab_core.Parts, issues: Vec<lab_draw.Issue>, mounts: bool) -> Vec<SceneRow> {
+    let rows: Vec<SceneRow> = []
+    let order = d.in_stacks()
+    let whose = owners(d, parts, order)
+    // 1 for a part with something bad, 2 for one with something to look at.
+    let levels: Vec<u64> = Vec.filled(d.nodes.len(), 0u64)
+    for i in issues {
+        if i.kind == .Unattached { continue }
+        for id in [i.node, i.other] {
+            if id != 0 && d.node_index(id) is .Some(k) && d.node_index(whose[k]) is .Some(o) { levels[o] = if i.kind.is_bad() || levels[o] == 1 { 1 } else { 2 } }
+        }
+    }
+    for id in order {
+        let .Some(k) = d.node_index(id) else { continue }
+        let n = d.nodes[k]
+        if !mounts && whose[k] != id { continue }
+        let g = glyph(parts.get(n.part))
+        rows.push(SceneRow { node: id, name: if n.name != "" { n.name.clone() } else { n.part.clone() }, locked: n.locked, platform: d.root_platform(id) ?? 0, laser: g == "◉", glyph: g, on: !n.params.flag_is("beam_on", false), level: levels[k] })
+    }
+    move rows
+}

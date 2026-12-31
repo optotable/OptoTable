@@ -1,0 +1,201 @@
+/// What a picture is made of: triangles with their looks, and meshes with levels of detail.
+namespace lab_render
+
+/// How a surface takes the light. Colours are linear, from 0 to 1. `tool` is a handle or a ghost, not a beam.
+@repr(C) @derive(Copy, Eq)
+pub struct Stuff { color: math.Vec3, metal: f32 = 0.0, rough: f32 = 0.5, shine: f32 = 0.04, alpha: f32 = 1.0, lit: bool = true, tool: bool = false }
+
+/// A triangle of the scene in millimetres, with the direction of the surface at each corner.
+/// `node` and `table` say whose it is, `wall` counts from 1, and `grid` is the hole pattern plus 1.
+@repr(C) @derive(Copy)
+pub struct Face {
+    a: math.Vec3, b: math.Vec3, c: math.Vec3
+    na: math.Vec3, nb: math.Vec3, nc: math.Vec3
+    flat: math.Vec3
+    stuff: u32, node: u32 = 0, table: u32 = 0, wall: u32 = 0, grid: u32 = 0
+    /// Throws a shadow.
+    dark: bool = true
+    /// A leg of a table, which keeps its colour when the table is selected.
+    leg: bool = false
+}
+
+/// A wall of the room seen from above, to find out when it hides the tables.
+@derive(Copy)
+pub struct Wall { inner: (math.DVec2, math.DVec2), outer: (math.DVec2, math.DVec2), outward: math.DVec2, thickness: f64, height: f64 }
+
+/// The holes of one table top, in the frame of the table.
+pub struct Grid { at: math.Vec3, sin: f32, cos: f32, first: (f32, f32), pitch: (f32, f32), radius: f32, cols: u64, rows: u64, exists: Vec<bool>, zones: Vec<ZoneMark> = [], table: u64 = 0 }
+
+/// A zone without holes: its middle and half its size; a round one has its radius as `half.0` and -1 as `half.1`.
+@derive(Copy)
+pub struct ZoneMark { mid: (f32, f32), half: (f32, f32) }
+
+/// Everything to show. `lo` and `hi` hold the box around what counts: LabSetup leaves out legs, room and beams.
+pub struct Scene {
+    faces: Vec<Face> = []
+    stuffs: Vec<Stuff> = []
+    walls: Vec<Wall> = []
+    /// A wall that stands before the tables is left out.
+    clears: bool = true
+    grids: Vec<Grid> = []
+    /// The middle of each table top.
+    tops: Vec<math.DVec3> = []
+    lo: math.DVec3 = math.DVec3.new(1e18, 1e18, 1e18)
+    hi: math.DVec3 = math.DVec3.new(-1e18, -1e18, -1e18)
+    /// Parts that overlap others, in order. They are red.
+    clash: Vec<u64> = []
+    /// The CAD parts. Their triangles lie among the faces, once for every level of detail.
+    casts: Vec<Cast> = []
+    /// Tells this scene from others, and the stretches of `faces` that were changed since it was made. A painter with
+    /// memory of its own, such as `lab_cuda.Card`, then takes only those: see `Scene.changed`.
+    birth: u64 = std.perf.now_ns()
+    log: Vec<(u64, u64)> = []
+}
+
+/// Says that the faces from the first to before the second number are not what they were, or are new. Without a word
+/// all faces count as changed when the number `rev` of the next picture is another one.
+@inline
+pub fn Scene.changed(mut s: Scene, from: u64, to: u64) {
+    // A very long list is no shorter way any more: as a new scene all of it is taken once.
+    if s.log.len() >= 100000 { s.log.clear(); s.birth = std.perf.now_ns() }
+    s.log.push((from, to))
+}
+
+/// A part in the scene that has levels of detail: the ball around it, and where its triangles lie, finest first.
+@derive(Copy)
+pub struct Cast { node: u32, mid: math.Vec3, reach: f32, runs: [(u64, u64); 3] }
+
+/// A CAD part as it was read: for every level of detail its surfaces with their looks, finest first.
+pub struct Model { levels: Vec<Vec<(Stuff, lab_geom.Mesh)>> }
+
+/// The points of the coarsest level of a model.
+pub fn Model.points(m: Model) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = []
+    let l = m.levels.len()
+    while l > 0 && out.len() == 0 { l -= 1; for part in m.levels[l] { for q in part.1.points { out.push(q) } } }
+    move out
+}
+
+/// The look of a colour in linear light, as GLB files have it: red, green, blue and how solid.
+pub fn stuff_of(color: [f32; 4], metal: f32, rough: f32) -> Stuff {
+    Stuff { color: math.Vec3.new(color[0], color[1], color[2]), metal, rough: rough.max(0.089), alpha: color[3] }
+}
+
+/// A stored colour value as light.
+pub fn light_of(v: f64) -> f32 { (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }).to_f32() }
+pub fn rgb(r: f64, g: f64, b: f64) -> math.Vec3 { math.Vec3.new(light_of(r / 255.0), light_of(g / 255.0), light_of(b / 255.0)) }
+
+fn Scene.stuff(mut s: Scene, m: Stuff) -> u32 {
+    s.stuffs.push(m)
+    (s.stuffs.len() - 1).to_u32()
+}
+
+pub fn v3(p: math.DVec3) -> math.Vec3 { math.Vec3.new(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+/// Puts a mesh in the scene, turned and moved to its place. `like` says whose it is and what it is made of.
+pub fn Scene.add_mesh(mut s: Scene, m: lab_geom.TriMesh, position: math.DVec3, rotation: math.DQuat, like: Face, counts: bool) {
+    let first = s.faces.len()
+    for i in 0..m.triangle_count() {
+        if m.normals[i].dot(m.normals[i]) < 0.5 { continue }
+        let p = [position.add(rotation.mul_vec3(m.points[3 * i])), position.add(rotation.mul_vec3(m.points[3 * i + 1])), position.add(rotation.mul_vec3(m.points[3 * i + 2]))]
+        if counts {
+            for q in p {
+                s.lo = math.DVec3.new(s.lo.x.min(q.x), s.lo.y.min(q.y), s.lo.z.min(q.z))
+                s.hi = math.DVec3.new(s.hi.x.max(q.x), s.hi.y.max(q.y), s.hi.z.max(q.z))
+            }
+        }
+        s.faces.push(Face {
+            a: v3(p[0]), b: v3(p[1]), c: v3(p[2]), flat: v3(rotation.mul_vec3(m.normals[i]))
+            na: v3(rotation.mul_vec3(m.corners[3 * i])), nb: v3(rotation.mul_vec3(m.corners[3 * i + 1])), nc: v3(rotation.mul_vec3(m.corners[3 * i + 2]))
+            ..like
+        })
+    }
+    s.changed(first, s.faces.len())
+}
+
+/// A turn as three rows, so that many places are turned quickly.
+@derive(Copy)
+pub struct Turn { x: math.Vec3, y: math.Vec3, z: math.Vec3 }
+
+pub fn turn_of(q: math.DQuat) -> Turn {
+    let a = q.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0))
+    let b = q.mul_vec3(math.DVec3.new(0.0, 1.0, 0.0))
+    let c = q.mul_vec3(math.DVec3.new(0.0, 0.0, 1.0))
+    Turn { x: v3(math.DVec3.new(a.x, b.x, c.x)), y: v3(math.DVec3.new(a.y, b.y, c.y)), z: v3(math.DVec3.new(a.z, b.z, c.z)) }
+}
+@inline
+fn Turn.of(t: Turn, p: math.Vec3) -> math.Vec3 { math.Vec3.new(t.x.dot(p), t.y.dot(p), t.z.dot(p)) }
+
+/// Puts a CAD part in the scene.
+pub fn Scene.add_model(mut s: Scene, m: Model, position: math.DVec3, rotation: math.DQuat, node: u64) {
+    if m.levels.len() == 0 { return }
+    let turn = turn_of(rotation)
+    let to = v3(position)
+    let runs = [(0u64, 0u64), (0, 0), (0, 0)]
+    let lo = math.Vec3.new(1e9, 1e9, 1e9)
+    let hi = math.Vec3.new(-1e9, -1e9, -1e9)
+    let first = s.stuffs.len()
+    for x in m.levels[0] { let _ = s.stuff(x.0) }
+    for l in 0..least(m.levels.len(), 3) {
+        let from = s.faces.len()
+        for k in 0..m.levels[l].len() {
+            let part = m.levels[l][k]
+            // The looks are the same on every level, unless another program wrote the file.
+            let paint = if l > 0 && k < m.levels[0].len() && m.levels[0][k].0 == part.0 { (first + k).to_u32() } else if l == 0 { (first + k).to_u32() } else { s.stuff(part.0) }
+            let mesh = part.1
+            let places: Vec<math.Vec3> = [to.add(turn.of(v3(p))) for p in mesh.points]
+            let ways: Vec<math.Vec3> = [turn.of(v3(n)) for n in mesh.normals]
+            if l == 0 { for p in places { lo = lo.min(p); hi = hi.max(p) } }
+            for t in 0..mesh.triangle_count() {
+                let i = mesh.corners[3 * t].to_u64()
+                let j = mesh.corners[3 * t + 1].to_u64()
+                let q = mesh.corners[3 * t + 2].to_u64()
+                let a = places[i]
+                let b = places[j]
+                let c = places[q]
+                let n = b.sub(a).cross(c.sub(a))
+                let long = n.length_sq()
+                if !(long > 1e-14) { continue }
+                s.faces.push(Face { a, b, c, na: ways[i], nb: ways[j], nc: ways[q], flat: n.scale(1.0 / long.sqrt()), stuff: paint, node: node.to_u32() })
+            }
+        }
+        s.changed(from, s.faces.len())
+        for k in l..3 { runs[k] = (from, s.faces.len()) }
+    }
+    if hi.x < lo.x { return }
+    s.casts.push(Cast { node: node.to_u32(), mid: lo.add(hi).scale(0.5), reach: hi.sub(lo).length_sq().sqrt() / 2.0, runs })
+    s.lo = s.lo.min(math.DVec3.from_f32(lo))
+    s.hi = s.hi.max(math.DVec3.from_f32(hi))
+}
+
+/// The stretches of faces that count when every CAD part is at the level that `level` gives for it. With
+/// more than 2 a part is left out.
+fn Scene.runs(s: Scene, levels: [u64], mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let at: u64 = 0
+    for i in 0..s.casts.len() {
+        let c = s.casts[i]
+        if c.runs[0].0 > at { out.push((at, c.runs[0].0)) }
+        if levels[i] < 3 { out.push(c.runs[levels[i]]) }
+        at = c.runs[2].1
+    }
+    if s.faces.len() > at { out.push((at, s.faces.len())) }
+}
+
+pub const NONE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub fn like(stuff: u32) -> Face { Face { a: NONE, b: NONE, c: NONE, na: NONE, nb: NONE, nc: NONE, flat: NONE, stuff } }
+
+/// The box around some parts, or around everything without any.
+pub fn Scene.bounds_of(s: Scene, nodes: [u64]) -> (math.DVec3, math.DVec3) {
+    if nodes.len() == 0 { return (s.lo, s.hi) }
+    let lo = math.Vec3.new(1e9, 1e9, 1e9)
+    let hi = math.Vec3.new(-1e9, -1e9, -1e9)
+    let runs: Vec<(u64, u64)> = []
+    s.runs(Vec.filled(s.casts.len(), 0u64), mut runs)
+    for r in runs { for i in r.0..r.1 {
+        let f = s.faces[i]
+        if f.node == 0 || !holds(nodes, f.node) { continue }
+        for p in [f.a, f.b, f.c] { lo = math.Vec3.new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)); hi = math.Vec3.new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)) }
+    } }
+    (math.DVec3.new(lo.x.to_f64(), lo.y.to_f64(), lo.z.to_f64()), math.DVec3.new(hi.x.to_f64(), hi.y.to_f64(), hi.z.to_f64()))
+}

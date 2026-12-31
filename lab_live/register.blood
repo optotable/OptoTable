@@ -1,0 +1,40 @@
+namespace lab_live
+
+@derive(Copy, Eq)
+pub enum State { Working, Planned }
+
+/// One LabSetup function and its place in this project.
+pub struct Feature {
+    id: str
+    title: str
+    area: str
+    /// The LabSetup file it comes from.
+    source: str
+    /// The Blood function that does it, and that function with its types.
+    function: str
+    signature: str
+    state: State
+    /// The test that proves a working function, as "package: name".
+    proof: str
+    /// What a working function does not do yet.
+    limits: str
+}
+
+fn row(id: str, title: str, area: str, source: str, function: str, signature: str, state: State, proof: str, limits: str) -> Feature {
+    Feature {
+        id: id.clone(), title: title.clone(), area: area.clone(), source: source.clone(), function: function.clone(),
+        signature: signature.clone(), state, proof: proof.clone(), limits: limits.clone(),
+    }
+}
+
+pub fn feature(id: str) -> Option<Feature> {
+    for f in features() { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+/// Working and planned functions.
+pub fn count_features(all: Vec<Feature>) -> (u64, u64) {
+    let working: u64 = 0
+    for f in all { if f.state == .Working { working += 1 } }
+    (working, all.len() - working)
+}

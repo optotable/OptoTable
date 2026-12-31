@@ -1,0 +1,134 @@
+/// LabSetup's own tests for Aim Mirror, with its expected values.
+namespace lab_cli
+
+priv fn id_of(d: lab_core.Document, name: str) -> u64 { for n in d.nodes { if n.name.starts_with(name) && !n.name.contains("·") { return n.id } }; 0 }
+
+/// How far the beam that leaves the mirror passes from a point, seen from above.
+priv fn miss_of(d: lab_core.Document, parts: lab_core.Parts, mirror: u64, to: math.DVec2) -> f64 {
+    let t = lab_optics.trace_document(d, parts)
+    let i = t.segments.find_index({ g => g.hit is .Some(h) && h.node == mirror }) ?? 0
+    let out = t.segments[i + 1]
+    let way = out.end.sub(out.start).truncate().normalize_or_zero()
+    let p = to.sub(out.start.truncate())
+    (way.x * p.y - way.y * p.x).abs()
+}
+
+priv fn point(x: f64, y: f64) -> lab_optics.AimTarget { .Point(math.DVec3.new(x, y, 800.0)) }
+
+/// Why the mirror cannot be aimed, or empty.
+priv fn why_not(d: lab_core.Document, parts: lab_core.Parts, mirror: u64, to: lab_optics.AimTarget, rounds: u64) -> str {
+    try { let _ = lab_optics.aim_within(d, parts, mirror, to, rounds)?; "" } catch { lab_optics.AimError { text } => text }
+}
+
+priv fn turned(d: lab_core.Document, id: u64, by: f64) -> lab_core.Document {
+    let out = d.clone()
+    if d.node(id) is .Some(n) { let _ = try lab_core.apply(mut out, .SetPlacement { id, position: n.position, rotation: math.DQuat.from_rotation_z(by).mul(n.rotation) }) }
+    move out
+}
+
+test "a mirror is aimed at a part, a hole and far points within 0.01 mm" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let demo = lab_core.demo_document()
+        let m1 = id_of(demo, "M1")
+        let m2 = id_of(demo, "M2")
+        // Turned off its mark, the beam misses M2; aimed, it hits it again.
+        let off = turned(demo, demo.mate_root(m1), 0.05)
+        assert lab_optics.trace_document(off, parts).radius_at(m2).is_none()
+        let a = lab_optics.aim_mirror(off, parts, m1, .Node(m2))?
+        let h = lab_core.History {}
+        let _ = h.execute(mut off, a.command.clone())?
+        assert lab_optics.trace_document(off, parts).radius_at(m2).is_some()
+        assert a.message.starts_with("Turned M1 by -2.8") && a.label == "Aim M1"
+        // One undo step.
+        let _ = h.undo(mut off)?
+        assert !h.can_undo() && off.to_json() == turned(demo, demo.mate_root(m1), 0.05).to_json()
+        for q in [(-400.0f64, 300.0f64), (300.0, -250.0), (-500.0, -100.0), (120.0, 900.0), (-60.0, 450.0), (150.0, 220.0)] {
+            let d = demo.clone()
+            let made = lab_optics.aim_mirror(d, parts, m1, point(q.0, q.1))?
+            let _ = lab_core.apply(mut d, made.command.clone())?
+            assert miss_of(d, parts, m1, math.DVec2.new(q.0, q.1)) < 0.015
+            assert !made.message.contains("only turns flat")
+        }
+    }
+}
+
+test "an aim that cannot be made says why and changes nothing" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let d = lab_core.demo_document()
+        let m1 = id_of(d, "M1")
+        let far = why_not(d, parts, m1, point(-400.0, 300.0), 0)
+        assert far.contains("Could not aim") && far.contains("Nothing was changed")
+        assert why_not(d, parts, m1, .Node(m1), 30) == "Pick a target other than the mirror itself."
+        assert why_not(d, parts, id_of(d, "L1"), .Node(m1), 30) != ""
+        assert lab_optics.is_mirror(d, parts, m1) && !lab_optics.is_mirror(d, parts, id_of(d, "L1"))
+        // A mirror far above the beam.
+        let up = d.clone()
+        let m2 = id_of(d, "M2")
+        if d.node(m2) is .Some(n) { let _ = lab_core.apply(mut up, .SetPlacement { id: m2, position: n.position.add(math.DVec3.new(0.0, 0.0, 1000.0)), rotation: n.rotation })? }
+        assert why_not(up, parts, m2, .Node(m1), 30) == "No beam reaches M2."
+        for q in [(3.0 * std.f64.PI / 4.0, -std.f64.PI / 4.0), (0.1, 0.1)] { let q: (f64, f64) = q; assert (lab_optics.half_turn(q.0) - q.1).abs() < 1e-12 }
+    }
+}
+
+/// Holds a part where it is by an axis through `at` and a face across it, both in the frame of the part.
+priv fn hold(mut d: lab_core.Document, id: u64, at: math.DVec3, dir: math.DVec3, tight: bool) {
+    let i = d.node_index(id) ?? 0
+    let n = d.nodes[i].clone()
+    let p = n.position.add(n.rotation.mul_vec3(at))
+    let q = n.rotation.mul_vec3(dir)
+    d.nodes[i].attach = .Constrained { constraints: [
+        lab_core.Constraint { kind: .Concentric, child: .Axis { origin: at, dir, radius: 3.0, hole: false }, parent: .Axis { origin: p, dir: q, radius: 3.0, hole: false }, lock_rotation: tight },
+        lab_core.Constraint { kind: .Flush, child: .Plane { origin: at, normal: dir }, parent: .Plane { origin: p, normal: q } },
+    ] }
+}
+
+/// The demo with M1 bolted into a mount, in which it can only spin; the mount turns about its post unless `tight`.
+priv fn locked_mirror(tight: bool) -> (lab_core.Document, u64, u64) {
+    let d = lab_core.demo_document()
+    let m1 = id_of(d, "M1")
+    let i = d.node_index(m1) ?? 0
+    let m = d.nodes[i].clone()
+    let off = math.DVec3.new(0.0, 3.0, 0.0)
+    let post = d.next_id
+    let mount = post + 1
+    d.next_id += 2
+    let one = lab_core.Shape.Box { size: math.DVec3.new(1.0, 1.0, 1.0) }
+    d.nodes.push(lab_core.Node { id: post, name: "Post", part: "", shape: one, params: lab_core.Params {}, attach: .Free, position: m.position.sub(m.rotation.mul_vec3(off)), ..m.clone() })
+    d.nodes.push(lab_core.Node { id: mount, name: "Mount", part: "", shape: one, params: lab_core.Params {}, parent: .Node(post), attach: .Free, position: math.DVec3.ZERO, rotation: math.DQuat.IDENTITY, ..m.clone() })
+    d.nodes[i].parent = .Node(mount)
+    d.nodes[i].position = off
+    d.nodes[i].rotation = math.DQuat.IDENTITY
+    hold(mut d, m1, math.DVec3.ZERO, math.DVec3.Y, false)
+    // The pivot is not the origin of the mount.
+    hold(mut d, mount, math.DVec3.new(2.0, -1.0, 0.0), math.DVec3.Z, tight)
+    if tight { hold(mut d, post, math.DVec3.ZERO, math.DVec3.Z, true) }
+    (move d, m1, mount)
+}
+
+test "a mirror locked to its mount turns with the mount, and a stack that is locked says so" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let q = locked_mirror(false)
+        for to in [(150.0f64, 220.0f64), (-400.0, 300.0), (-500.0, -100.0)] {
+            let d = q.0.clone()
+            let a = lab_optics.aim_mirror(d, parts, q.1, point(to.0, to.1))?
+            assert a.message.contains("Mount turned with it")
+            let _ = lab_core.apply(mut d, a.command.clone())?
+            assert miss_of(d, parts, q.1, math.DVec2.new(to.0, to.1)) < 0.015
+            // Only the mount moved, and its constraints still hold.
+            assert [d.nodes[i].id for i in 0..d.nodes.len() if d.nodes[i] != q.0.nodes[i]] == [q.2]
+            let .Some(n) = d.node(q.2) else { return }
+            let .Constrained { constraints } = n.attach else { return }
+            let held = lab_mates.solve((n.position, n.rotation), constraints)
+            assert held.0.distance(n.position) < 1e-6 && lab_core.turn_between(held.1, n.rotation) < 1e-6
+        }
+        assert why_not(q.0, parts, q.1, point(300.0, -250.0), 30).contains("out of the beam")
+        let tight = locked_mirror(true)
+        assert why_not(tight.0, parts, tight.1, point(150.0, 220.0), 30).contains("cannot turn")
+        let i = q.0.node_index(q.2) ?? 0
+        q.0.nodes[i].locked = true
+        assert why_not(q.0, parts, q.1, point(150.0, 220.0), 30) == "Mount is locked; unlock it to turn it."
+    }
+}

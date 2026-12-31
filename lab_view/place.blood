@@ -1,0 +1,71 @@
+/// Adding a part from the library.
+namespace lab_view
+
+/// The height of the beams over a table, in millimetres. LabSetup's usual value.
+pub const BEAM_HEIGHT: f64 = 75.0
+
+/// Where a part from the library would stand, with the pointer on `at` of the page.
+pub fn place_ghost(s: Scene3, d: lab_core.Document, parts: lab_core.Parts, part: str, c: lab_render.Camera, size: lab_render.PageSize, at: math.DVec2, free: bool) -> Option<lab_mates.Placement> {
+    let .Some(def) = parts.get(part) else { return .None }
+    let ray = c.ray(at, size)
+    let hit = lab_render.pick(s.view, c, size, at)
+    let p = ray.0.add(ray.1.scale(hit.1))
+    let spot: lab_mates.Spot = match hit.0 {
+        .Part(id) => .Node(id, p)
+        .Table(id) => .Table(id, p)
+        .Nothing => if ray.1.z < -1e-9 { .Floor(ray.0.add(ray.1.scale(-ray.0.z / ray.1.z))) } else { return .None }
+    }
+    lab_mates.place_part(d, parts, def, spot, free)
+}
+
+/// A new part as it is saved: named as in the library, in its first colour.
+pub fn part_node(def: lab_core.PartDef, id: u64, p: lab_mates.Placement) -> lab_core.Node {
+    let finish: lab_core.Finish = .AnodizedBlack
+    if (try lab_parts.build(def, lab_core.Params {})).ok() is .Some(look) && look.pieces.len() > 0 { finish = look.pieces[0].finish }
+    // A CAD part carries its finish in its description.
+    if def.geometry is .Mesh { .. } { finish = match def.meta_text("finish") { "stainless" => .Stainless, "painted" => .Painted { r: 210, g: 210, b: 205 }, _ => .AnodizedBlack } }
+    lab_core.Node { id, name: def.name.clone(), part: def.id.clone(), parent: p.parent, attach: p.attach.clone(), position: p.position, rotation: p.rotation, finish }
+}
+
+/// The edit that adds a part, its id, what the undo list calls it, and a remark that may be empty. A laser
+/// that would shine below the beam height gets a riser under it.
+pub fn place_command(d: lab_core.Document, parts: lab_core.Parts, part: str, p: lab_mates.Placement) -> Option<(lab_core.Command, u64, str, str)> {
+    let .Some(def) = parts.get(part) else { return .None }
+    let id = d.next_id
+    let node = part_node(def, id, p)
+    let label = "Add ${def.name}"
+    let note = ""
+    if lift_of(d, def, p) is .Some(lift) {
+        if lift > 0.5 && parts.get("generic:riser") is .Some(block) && (try lab_parts.build(def, lab_core.Params {})).ok() is .Some(look) {
+            let b = look.bounds()
+            let size = b.1.sub(b.0)
+            let middle = b.0.add(size.scale(0.5)).truncate()
+            let under = lab_mates.Placement { parent: p.parent, attach: if middle.length() > 1e-6 { .Free } else { p.attach.clone() }, position: p.position.add(p.rotation.mul_vec3(middle.extend(0.0))), rotation: p.rotation, at: p.at, turn: p.turn }
+            let riser = part_node(block, id, under)
+            for q in [("length", size.y), ("width", size.x), ("height", lift)] { riser.params.set(q.0, .Number(q.1)) }
+            let top = lab_core.Frame { origin: math.DVec3.new(-middle.x, -middle.y, lift), z: math.DVec3.new(0.0, 0.0, 1.0), x: math.DVec3.new(1.0, 0.0, 0.0) }
+            let pose = if def.connector("seat") is .Some(c) { lab_mates.mate_pose(top, c.frame, 0.0, 0.0) } else { (top.origin, math.DQuat.IDENTITY) }
+            node.id = id + 1
+            node.parent = .Node(id)
+            node.attach = .Free
+            node.position = pose.0
+            node.rotation = pose.1
+            return .Some((.PlaceAssembly { nodes: [move riser, move node] }, id + 1, "$label on a riser", note))
+        }
+        if lift < -0.5 { note = "Beam at ${std.text.fmt_f64_fixed(BEAM_HEIGHT - lift, 1)} mm, above the ${std.text.fmt_f64_fixed(BEAM_HEIGHT, 1)} mm beam height" }
+    }
+    .Some((.AddNode { node: move node, index: .None }, id, move label, move note))
+}
+
+/// How much too low the light of a laser would leave it; none for other parts and on the floor.
+priv fn lift_of(d: lab_core.Document, def: lab_core.PartDef, p: lab_mates.Placement) -> Option<f64> {
+    let table: Option<u64> = match p.parent { .Platform(t) => .Some(t), .Node(n) => d.root_platform(n), .Room => .None }
+    let .Some(t) = table else { return .None }
+    let .Some(pose) = d.platform_pose(t) else { return .None }
+    for i in 0..def.optical_ports.len() {
+        if def.optical_ports[i].kind != "source" { continue }
+        let seat = if def.connector("seat") is .Some(c) { c.frame.origin.z } else { 0.0 }
+        return .Some(BEAM_HEIGHT - (p.at.z - pose.0.z) - (def.optical_ports[i].frame.origin.z - seat))
+    }
+    .None
+}

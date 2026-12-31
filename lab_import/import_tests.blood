@@ -1,0 +1,88 @@
+namespace lab_import
+
+priv fn into(library: str) needs { std.sys.Fs } fails { ImportError, lab_step.StepError } {
+    let m = import_step("testdata/step/assembly.step", library, lab_step.Wish { y_up: false }, |x| -> bool { x <= 1.0 })?
+    assert m.faces == 18 && m.skipped.len() == 0 && m.name != "" && m.triangles[0] >= m.triangles[1] && m.triangles[1] >= m.triangles[2]
+    let bytes = (try std.sys.Fs.read(m.path)).ok() ?? []
+    assert asset_name(bytes) == m.asset && m.path.contains(m.asset[7..])
+    let l = lab_step.read_levels(bytes)?
+    assert l.len() == 3
+    let b = l[0][0].mesh.bounds()
+    for s in l[0] { let c = s.mesh.bounds(); b = (b.0.min(c.0), b.1.max(c.1)) }
+    assert b.0.z.abs() < 1e-5 && (b.0.x + b.1.x).abs() < 1e-4 && (b.0.y + b.1.y).abs() < 1e-4
+    // The same file again is the same mesh.
+    assert import_step("testdata/step/assembly.step", library, lab_step.Wish { y_up: false }, |x| -> bool { true })?.asset == m.asset
+    let stopped = try { import_step("testdata/step/vase.step", library, lab_step.Wish {}, |x| -> bool { false })?.asset } catch { ImportError { text } => text }
+    assert stopped == "Cancelled."
+    let none = try { import_step("testdata/step/none.step", library, lab_step.Wish {}, |x| -> bool { true })?.asset } catch { ImportError { text } => text }
+    assert none.contains("cannot be read")
+}
+
+test "a STEP file goes into the library and comes back with three levels" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        let worked = (try into(dir.path())).ok().is_some()
+        dir.close_quiet()
+        assert worked
+    }
+}
+
+/// The triangles of a sample, all in one mesh.
+priv fn whole(name: str) -> lab_geom.Mesh needs { std.sys.Fs } fails { std.sys.IoError, lab_step.StepError } {
+    let m = lab_step.convert(std.sys.Fs.read("testdata/step/$name.step")?, lab_step.Wish { y_up: false })?
+    let out = lab_geom.Mesh {}
+    for p in m.parts {
+        let from = out.points.len().to_u32()
+        for q in p.1.points { out.points.push(q) }
+        for q in p.1.normals { out.normals.push(q) }
+        for c in p.1.corners { out.corners.push(c + from) }
+    }
+    move out
+}
+
+/// A sample with its holes and shafts: how many of each radius.
+priv fn axes(list: [lab_core.Feature], r: f64, want: bool) -> u64 {
+    let n: u64 = 0
+    for f in list { if f is .Axis { radius, hole, .. } && (radius - r).abs() < 0.02 && hole == want { n += 1 } }
+    n
+}
+
+test "holes, shafts and flat faces are found in the triangles" {
+    provide { std.sys.Host } {
+        let box = detect_features(whole("box")?)
+        assert box.len() == 6 && (box.all { f => f is .Plane { .. } })
+        // A tube of 10 and 4 mm radius, 30 mm long.
+        let mesh = whole("tube")?
+        let tube = detect_features(mesh)
+        assert tube.len() == 4 && axes(tube, 10.0, false) == 1 && axes(tube, 4.0, true) == 1
+        let b = mesh.bounds()
+        let top = b.1.z
+        let mid = math.DVec3.new((b.0.x + b.1.x) / 2.0, (b.0.y + b.1.y) / 2.0, top)
+        // From the face around the hole, and from its wall.
+        let h = fit_axis(mesh, mid.add(math.DVec3.new(6.0, 0.0, 0.0)), math.DVec3.Z)
+        assert h is .Some(x) && (x.diameter - 8.0).abs() < 0.02 && x.origin.distance(mid) < 0.01 && x.z.z > 0.9999
+        let w = pick_feature(mesh, mid.add(math.DVec3.new(4.0, 0.0, -15.0)), math.DVec3.new(-1.0, 0.0, 0.0))
+        assert w is .Some(x) && x is .Axis { radius, hole, .. } && hole && (radius - 4.0).abs() < 0.02
+        assert fit_axis(whole("box")?, math.DVec3.new(0.0, 0.0, 0.0), math.DVec3.Z) is .None
+        assert detect_features(lab_geom.Mesh {}).len() == 0
+    }
+}
+
+test "a click snaps to round edges, corners, edges and faces" {
+    provide { std.sys.Host } {
+        let mesh = whole("tube")?
+        let b = mesh.bounds()
+        let mid = math.DVec3.new((b.0.x + b.1.x) / 2.0, (b.0.y + b.1.y) / 2.0, b.1.z)
+        let s = snap_points(relief(mesh), mid.add(math.DVec3.new(9.0, 0.0, 0.0)), math.DVec3.Z, 2.0)
+        assert s is .Some(x) && x.kind == .EdgeCentre && x.origin.distance(mid) < 0.01 && x.z.z > 0.9999
+        let box = whole("box")?
+        let r = relief(box)
+        let c = box.bounds()
+        let high = c.1.z
+        let half = math.DVec3.new((c.0.x + c.1.x) / 2.0, (c.0.y + c.1.y) / 2.0, high)
+        assert snap_points(r, c.1.sub(math.DVec3.new(0.5, 0.5, 0.0)), math.DVec3.Z, 2.0) is .Some(x) && x.kind == .Vertex && x.origin.distance(c.1) < 0.001
+        let edge = math.DVec3.new(c.1.x, half.y, high)
+        assert snap_points(r, edge.sub(math.DVec3.new(0.5, 1.0, 0.0)), math.DVec3.Z, 2.0) is .Some(x) && x.kind == .MidEdge && x.origin.distance(edge) < 0.001
+        assert snap_points(r, half.add(math.DVec3.new(1.0, 0.0, 0.0)), math.DVec3.Z, 1.0) is .Some(x) && x.kind == .FaceCentre && x.origin.distance(half) < 0.001 && x.z.z > 0.9999
+    }
+}

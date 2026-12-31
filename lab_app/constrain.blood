@@ -1,0 +1,467 @@
+/// The Constrain tool: a panel with two components, each with a face or an axis. The constraint is made as soon
+/// as both are picked and is one undo step; OK keeps it and Cancel takes it back.
+namespace lab_app
+
+pub const CONSTRAIN_W: f32 = 380.0
+pub const ALL_KINDS: [lab_core.ConstraintKind; 4] = [.Mate, .Flush, .Concentric, .Angle]
+
+/// A component of the constraint, and the face or axis that was picked on it.
+pub struct Slot { target: Option<lab_core.SelectionTarget> = .None, feature: Option<lab_core.Feature> = .None }
+
+/// Component 1, always a part, moves; Component 2 is a part or a table.
+pub struct Joining {
+    one: Slot = Slot {}
+    two: Slot = Slot {}
+    /// The component that the next pick is for: 0 or 1.
+    next: u64 = 0
+    kind: Option<lab_core.ConstraintKind> = .None
+    /// The constraints of Component 1 before the new one, once it is made.
+    base: Option<Vec<lab_core.Constraint>> = .None
+    /// The state of the project after the last edit that Cancel takes back.
+    mark: Option<u64> = .None
+    /// Something was made, so OK says so.
+    made: bool = false
+    row: Option<u64> = .None
+}
+
+fn Joining.slot(j: Joining, i: u64) -> Slot { let q = if i == 0 { j.one } else { j.two }; Slot { target: q.target, feature: q.feature.clone() } }
+
+/// Picks Component 2. The constraints that were loaded for another one are local to that one, so they go.
+fn Joining.set_second(mut j: Joining, target: lab_core.SelectionTarget, move feature: Option<lab_core.Feature>) {
+    if j.two.target != .Some(target) { j.base = .None; j.row = .None }
+    j.two = Slot { target: .Some(target), feature: move feature }
+}
+
+/// Opens the panel with the selected part as Component 1.
+fn open_constrain(mut s: State) {
+    if s.joining.is_some() { return }
+    s.history.end_gesture()
+    let id = s.selected()
+    if s.project.doc.node(id) is .Some(n) && n.locked { id = 0; s.say("Part is locked") }
+    s.joining = .Some(Joining { one: Slot { target: if id == 0 { .None } else { .Some(.Node(id)) } } })
+    if id != 0 { open_part_box(mut s, id) }
+}
+
+/// OK, or Cancel with `back`: closes the panel and the part box, and goes back to Select.
+pub fn close_constrain(mut s: State, back: bool) {
+    let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+    s.history.end_gesture()
+    s.box = .None
+    s.sign = .None
+    if s.tool == .Constrain { s.tool = .Select }
+    s.rev += 1
+    if back { s.undo_constrain(j.mark) } else if j.made { s.say("Constrained") }
+}
+
+/// Takes the last constraint back, when nothing else came after it.
+priv fn State.undo_constrain(mut s: State, mark: Option<u64>) { if mark is .Some(m) && m == s.history.state_id() { run_action(mut s, "edit.undo") } }
+
+/// Escape: takes back what was picked and starts over. False when nothing was picked.
+fn State.constrain_escape(mut s: State) -> bool {
+    let .Some(j) = s.joining else { return false }
+    if j.one.target.is_none() && j.two.target.is_none() && j.mark.is_none() { return false }
+    let mark = j.mark
+    s.history.end_gesture()
+    s.box = .None
+    s.sign = .None
+    s.joining = .Some(Joining {})
+    s.undo_constrain(mark)
+    s.rev += 1
+    true
+}
+
+/// Components that are gone leave the panel.
+fn State.tidy_constrain(mut s: State) {
+    let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+    for i in 0..2u64 {
+        let gone = match j.slot(i).target { .Some(.Node(n)) => s.project.doc.node(n).is_none(), .Some(.Platform(p)) => s.project.doc.platform(p).is_none(), _ => false }
+        if gone { if i == 0 { j.one = Slot {} } else { j.two = Slot {} }; j.base = .None; j.row = .None }
+    }
+    s.joining = .Some(move j)
+}
+
+fn State.constrain_hint(s: State) -> str {
+    let .Some(j) = s.joining else { return "" }
+    let esc = if j.one.target.is_some() || j.two.target.is_some() { "Esc cancels" } else { "Esc: back to Select" }
+    if j.slot(j.next).target.is_none() { "Click Component ${j.next + 1} in the view ($esc)" } else { "Pick a face or axis for Component ${j.next + 1} in the box ($esc)" }
+}
+
+/// A CAD part as one mesh, in its finest level; empty when it was not read yet.
+fn State.whole_mesh(s: State, asset: str) -> lab_geom.Mesh {
+    let mesh = lab_geom.Mesh {}
+    for m in s.shelf.models { if m.0 == asset && m.1.levels.len() > 0 { for part in m.1.levels[0] {
+        let from = mesh.points.len().to_u32()
+        mesh.points.append_copy(part.1.points)
+        mesh.normals.append_copy(part.1.normals)
+        for c in part.1.corners { mesh.corners.push(c + from) }
+    } } }
+    move mesh
+}
+
+/// The mesh of a part as it is made in these sizes; empty while its file is not read.
+priv fn State.part_mesh(s: State, part: str, params: lab_core.Params) -> lab_geom.Mesh {
+    let mesh = lab_geom.Mesh {}
+    let .Some(def) = s.parts.get(part) else { return mesh }
+    if def.geometry is .Mesh { asset } { return s.whole_mesh(asset) }
+    if (try lab_parts.build(def, params)).ok() is .Some(look) {
+        for p in look.pieces { for q in p.mesh.points { mesh.corners.push(mesh.points.len().to_u32()); mesh.points.push(q) }; mesh.normals.append_copy(p.mesh.normals) }
+    }
+    move mesh
+}
+
+/// The flat faces, holes and rods that are found on a part. Those of the last parts are kept.
+fn State.found_faces(mut s: State, part: str, params: lab_core.Params) -> Vec<lab_core.Feature> {
+    if s.faces.find_index({ r => r.0 == part && r.1 == params }) is .Some(i) { return s.faces[i].2.clone() }
+    let found = lab_import.detect_features(s.part_mesh(part, params))
+    if s.faces.len() >= 100 { let _ = try s.faces.remove(0) }
+    s.faces.push((part.clone(), params.clone(), found.clone()))
+    move found
+}
+
+/// The surface of a part, to find faces and axes on it. It is kept, because the pointer asks for it all the time.
+priv fn State.relief_of(mut s: State, part: str, params: lab_core.Params) -> Option<u64> {
+    let .Some(def) = s.parts.get(part) else { return .None }
+    let own = if def.geometry is .Mesh { asset } { asset.clone() } else { part.clone() }
+    let sizes = if def.geometry is .Mesh { .. } { lab_core.Params {} } else { params.clone() }
+    if s.reliefs.find_index({ r => r.0 == own && r.1 == sizes }) is .Some(i) { return .Some(i) }
+    let mesh = s.part_mesh(part, params)
+    if mesh.corners.len() == 0 { return .None }
+    if s.reliefs.len() >= 12 { let _ = try s.reliefs.remove(0) }
+    s.reliefs.push((move own, move sizes, lab_import.relief(mesh)))
+    .Some(s.reliefs.len() - 1)
+}
+
+/// The face or axis under the pointer. On a part the surface decides which of the two, and a feature of that
+/// kind that was found at the import makes it exact. On a table it is the nearest hole, else its top.
+fn State.feature_of(mut s: State, t: lab_view.Touch) -> Option<lab_core.Feature> {
+    match t.target {
+        .Platform(id) => lab_view.table_feature(s.project.doc, id, t.point)
+        .Room => .None
+        .Node(id) => {
+            let .Some(n) = s.project.doc.node(id) else { return .None }
+            let part = n.part.clone()
+            let params = n.params.clone()
+            let .Some(def) = s.parts.get(part) else { return .None }
+            let known = def.features.clone()
+            let at = s.relief_of(part, params)
+            let picked: Option<lab_core.Feature> = if at is .Some(i) { s.reliefs[i].2.pick(t.point, t.normal) } else { .None }
+            let .Some(f) = picked else { return lab_view.near_feature(known, t.point, t.normal) }
+            let flat = f is .Plane { .. }
+            let same: Vec<lab_core.Feature> = [k.clone() for k in known if (k is .Plane { .. }) == flat]
+            if lab_view.near_feature(same, t.point, t.normal) is .Some(better) { .Some(better) } else { .Some(move f) }
+        }
+    }
+}
+
+fn State.touch(s: State, x: f64, y: f64) -> Option<lab_view.Touch> { lab_view.pick_feature(s.scene, s.project.doc, s.camera, s.size(), math.DVec2.new(x, y)) }
+
+/// The surface under a point of the part box.
+fn State.box_touch(s: State, x: f32, y: f32) -> Option<lab_view.Touch> {
+    let .Some(b) = s.box else { return .None }
+    let side = BOX_PICTURE.to_f64()
+    let .Some(p) = lab_render.pick_point(b.scene.view, b.camera, lab_render.PageSize { width: side, height: side }, math.DVec2.new(x.to_f64(), y.to_f64())) else { return .None }
+    .Some(lab_view.Touch { target: .Node(b.node), point: p.0, normal: p.1 })
+}
+
+/// Shows what a click would pick: on parts only when they are a component, on tables anywhere.
+fn State.hover_feature(mut s: State, t: Option<lab_view.Touch>) {
+    let .Some(j) = s.joining else { return }
+    let next: Option<(lab_core.SelectionTarget, lab_core.Feature)> = .None
+    if t is .Some(q) && !(q.target is .Node(_) && j.one.target != .Some(q.target) && j.two.target != .Some(q.target)) {
+        if s.feature_of(q) is .Some(f) { next = .Some((q.target, f)) }
+    }
+    s.sign = move next
+}
+
+/// A click in the part box: it picks the face or axis.
+fn State.pick_in_box(mut s: State, x: f32, y: f32) {
+    let .Some(t) = s.box_touch(x, y) else { return }
+    if s.joining.is_none() { return }
+    let .Some(f) = s.feature_of(t) else { s.say("No face or axis there"); return }
+    let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+    let here = Option.Some(t.target)
+    let at: Option<u64> = if j.slot(j.next).target == here { .Some(j.next) } else if j.one.target == here { .Some(0) } else if j.two.target == here { .Some(1) } else { .None }
+    let open: u64 = 0
+    if at is .Some(i) {
+        if i == 0 { j.one.feature = .Some(move f) } else { j.two.feature = .Some(move f) }
+        let other = j.slot(1 - i)
+        if other.feature.is_none() { j.next = 1 - i; if other.target is .Some(.Node(n)) { open = n } }
+    }
+    s.joining = .Some(move j)
+    if open != 0 { open_part_box(mut s, open) }
+    s.constrain_when_ready()
+}
+
+/// A click in the picture: it chooses a component. A table gives its hole or its top at once, because the box
+/// cannot show one.
+fn State.pick_component(mut s: State, x: f64, y: f64) {
+    let .Some(t) = s.touch(x, y) else { return }
+    let first: Option<lab_core.SelectionTarget> = if s.joining is .Some(j) { j.one.target } else { return }
+    match t.target {
+        .Node(id) => {
+            if first.is_none() && s.project.doc.node(id) is .Some(n) && n.locked { s.say("Part is locked"); return }
+            let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+            if first == .Some(t.target) { j.next = 0 }
+            else if first.is_none() {
+                // A new Component 1 starts a new constraint.
+                j.base = .None
+                j.row = .None
+                j.one = Slot { target: .Some(t.target) }
+                j.next = 0
+                s.history.end_gesture()
+                select(mut s, id)
+            } else { j.set_second(t.target, .None); j.next = 1 }
+            s.joining = .Some(move j)
+            open_part_box(mut s, id)
+        }
+        .Platform(_) => {
+            let .Some(f) = s.feature_of(t) else { s.say("No face or axis there"); return }
+            let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+            j.set_second(t.target, .Some(move f))
+            j.next = if j.one.feature.is_none() { 0 } else { 1 }
+            s.joining = .Some(move j)
+        }
+        .Room => return
+    }
+    s.constrain_when_ready()
+}
+
+priv fn State.constrain_when_ready(mut s: State) { if s.joining is .Some(j) && j.one.feature.is_some() && j.two.feature.is_some() { s.make_constraint(.None) } }
+
+/// Makes the constraint from the two picks, or makes it again as another kind.
+priv fn State.make_constraint(mut s: State, wish: Option<lab_core.ConstraintKind>) {
+    let .Some(j) = s.joining else { return }
+    let .Some(.Node(child)) = j.one.target else { return }
+    let .Some(target) = j.two.target else { return }
+    let .Some(cf) = j.one.feature else { return }
+    let .Some(pf) = j.two.feature else { return }
+    let mine = cf.clone()
+    let theirs = pf.clone()
+    let parent: lab_core.Parent = match target { .Node(n) => .Node(n), .Platform(p) => .Platform(p), .Room => return }
+    let .Some(first) = lab_mates.default_kind(mine, theirs) else { s.say("Pick two faces or two axes"); return }
+    let kind = wish ?? first
+    if !lab_mates.kinds_for(mine).contains(kind) { s.say("${kind.name()} needs ${if kind == .Concentric { "two axes" } else { "two faces" }}"); return }
+    let d = s.project.doc
+    if parent is .Node(n) && (n == child || d.descendants(child).contains(n)) { s.say("Pick a part this one does not carry"); return }
+    let .Some(n) = d.node(child) else { return }
+    if n.locked { s.say("Part is locked"); return }
+    // Whichever end of an axis points along the other one now stays so.
+    let flip = false
+    if mine is .Axis { dir: a, .. } && theirs is .Axis { dir: b, .. } && lab_mates.frame_of(d, .Node(child)) is .Some(q) && lab_mates.frame_of(d, parent) is .Some(p) { flip = lab_mates.least_motion_flip(q.1, a, p.1, b) }
+    let base = if j.base is .Some(b) { b.clone() } else { lab_mates.constraints_to(n, parent) }
+    let all = base.clone()
+    all.push(lab_core.Constraint { kind, child: move mine, parent: move theirs, flip })
+    let .Some(c) = lab_mates.constrain(d, child, parent, move all) else { return }
+    let row = base.len()
+    if s.joining is .Some(j) { s.joining = .Some(Joining { kind: .Some(kind), row: .Some(row), base: .Some(move base), one: j.slot(0), two: j.slot(1), next: j.next, mark: j.mark, made: j.made }) }
+    let _ = s.live(child, move c, "Constrain")
+}
+
+/// An edit of part `id` while the panel is open: all of them until OK or "+" are one undo step. A step
+/// brings back only the part that it began with, so an edit of another part starts a new one.
+fn State.live(mut s: State, id: u64, move c: lab_core.Command, label: str) -> bool {
+    try {
+        let done = s.history.execute_coalescing(mut s.project.doc, move c, label, "constrain $id")?
+        if done.is_empty() { return true }
+        let now = s.history.state_id()
+        if std.mem.replace(mut s.joining, .None) is .Some(j) { j.mark = .Some(now); j.made = true; s.joining = .Some(move j) }
+        s.message = label.clone()
+        s.refresh_edit()
+        true
+    } catch { lab_core.CommandError { text } => { s.trouble(text); false } }
+}
+
+/// Changes a constraint of the selected part, from the panel or from the properties.
+fn State.refit(mut s: State, i: u64, how: lab_mates.Refit) -> bool {
+    let .Some(n) = s.project.doc.node(s.selected()) else { return false }
+    if n.locked && how != .Delete { s.say("Part is locked"); return false }
+    let label = "Edit ${n.name}"
+    let .Some(c) = lab_mates.change_constraint(n, i, how) else { return true }
+    if s.joining.is_some() { let id = n.id; s.live(id, move c, label) } else { s.edit_as(move c, label) }
+}
+
+/// "constraint.<i>.kind|flip|lock|delete|kinds", or "constraint.<i>.kind.<Kind>".
+fn State.constraint_button(mut s: State, id: str) {
+    let w = std.text.split(id, ".")
+    if w.len() < 3 { return }
+    let i = (try std.num.parse_u64(w[1])).ok() ?? 0
+    match w[2] {
+        "kinds" => { s.open_layer(.Kinds { at: i, x: s.spot.x, y: s.spot.y + 2.0 }); return }
+        "kind" => if w.len() > 3 { for k in ALL_KINDS { if k.name() == w[3] { let _ = s.refit(i, .Kind(k)) } } } else { let _ = s.refit(i, .NextKind) }
+        "flip" => { let _ = s.refit(i, .Flip) }
+        "lock" => { let _ = s.refit(i, .Lock) }
+        "delete" => { let _ = s.refit(i, .Delete) }
+        _ => {}
+    }
+}
+
+/// The buttons of the panel, "cpanel.<what>".
+fn State.constrain_button(mut s: State, id: str) {
+    if id == "cpanel.ok" || id == "cpanel.cancel" { close_constrain(mut s, id == "cpanel.cancel"); return }
+    let .Some(j) = std.mem.replace(mut s.joining, .None) else { return }
+    let open: u64 = 0
+    let wish: Option<lab_core.ConstraintKind> = .None
+    let drop: Option<u64> = .None
+    match id {
+        "cpanel.select.0" | "cpanel.select.1" => {
+            j.next = if id.ends_with("0") { 0 } else { 1 }
+            if j.slot(j.next).target is .Some(.Node(n)) { open = n }
+        }
+        "cpanel.add" => {
+            // What was made stays as its own step; the next pair starts a new constraint.
+            s.history.end_gesture()
+            j = Joining { one: j.slot(0), next: 1, made: j.made }
+        }
+        "cpanel.delete" => drop = j.row
+        _ => {
+            if id.starts_with("cpanel.row.") { j.row = (try std.num.parse_u64(id[11..])).ok() }
+            for k in ALL_KINDS { if id == "cpanel.kind.${k.name()}" { if j.base.is_some() { wish = .Some(k) } else { j.kind = .Some(k) } } }
+        }
+    }
+    s.joining = .Some(move j)
+    if open != 0 { open_part_box(mut s, open) }
+    if wish.is_some() { s.make_constraint(wish) }
+    if drop is .Some(i) && s.refit(i, .Delete) && std.mem.replace(mut s.joining, .None) is .Some(j) {
+        // The list changed under the new constraint: the picks start over.
+        j.row = .None
+        j.base = .None
+        j.two = Slot {}
+        j.next = 1
+        s.joining = .Some(move j)
+    }
+}
+
+/// The constraints of the selected part.
+fn State.held(s: State) -> Vec<lab_core.Constraint> { if s.project.doc.node(s.selected()) is .Some(n) && n.attach is .Constrained { constraints } { constraints.clone() } else { [] } }
+
+priv fn State.target_name(s: State, t: Option<lab_core.SelectionTarget>) -> str {
+    match t { .Some(.Node(n)) => s.name_of(n), .Some(.Platform(p)) => if s.project.doc.platform(p) is .Some(q) { q.name.clone() } else { "" }, _ => "" }
+}
+
+/// The panel, on the right of the part box.
+pub fn constrain_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Some(j) = s.joining else { return }
+    if s.shown != .Space { return }
+    let p = s.picture_place()
+    let at = if s.box is .Some(b) { b.at } else { (p.0 + 16.0, p.1 + 16.0) }
+    let left = (at.0 + BOX_W + 8.0).min(s.window_w - CONSTRAIN_W - 4.0).max(0.0)
+    let shape = [if q.feature is .Some(f) { if f is .Plane { .. } { "Face" } else { "Axis" } } else { "" } for q in [j.slot(0), j.slot(1)]]
+    let axis = shape[0] == "Axis" || shape[1] == "Axis"
+    let face = shape[0] == "Face" || shape[1] == "Face"
+    let rows = s.held()
+    v.col("constrain place", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Hug, h: .Hug, pad: ui.Insets { left, top: at.1 } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 10.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        v.col("constrain", ui.Box { style: st, w: .Fixed(CONSTRAIN_W), h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                lab_widgets.ink_text(mut v, "text", "CONSTRAIN COMPONENTS", 13.0, lab_widgets.SEMIBOLD, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.round_button(mut v, "close", "x", "Cancel the constraint", t, 28.0, 14.0, true, .Run("cpanel.cancel"))
+            }
+            v.row("types", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                small_label(mut v, "Type", t)
+                for k in ALL_KINDS {
+                    let ready = match k { .Mate | .Flush => !axis, .Concentric => !face, .Angle => !(axis && face) }
+                    let on = j.kind == .Some(k)
+                    let id = "cpanel.kind.${k.name()}"
+                    let st = v.style(ui.Style { bg: .Some(if on { t.accent } else { lab_widgets.clear() }), hover_bg: if on || !ready { .None } else { .Some(t.control_hover) }, radius: 6.0, border_w: t.line.max(1.0), border: .Some(t.panel_border) })
+                    let w = std.f32.ceil(v.measure_text(k.name(), lab_widgets.body())) + 16.0
+                    v.row(id, ui.Box { style: st, w: .Fixed(w), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "label", k.name(), 13.0, lab_widgets.REGULAR, if on { t.on_accent } else if ready { t.text } else { t.faint }) }
+                    v.describe_label("Type ${k.name()}")
+                    lab_widgets.act(mut v, ready, on, "", .Run(id))
+                }
+            }
+            for i in 0..2u64 {
+                v.row("component $i", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                    small_label(mut v, "Component ${i + 1}", t)
+                    let name = s.target_name(j.slot(i).target)
+                    lab_widgets.ink_text(mut v, "name", if name == "" { "-" } else { lab_widgets.cut(mut v, name, lab_widgets.body(), 160.0) }, 13.0, lab_widgets.REGULAR, t.text)
+                    v.spacer("free", .Fill, .Fixed(1.0))
+                    lab_widgets.pill(mut v, "pick", if shape[i] == "" { "Select" } else { shape[i] }, t, true, if j.next == i { 1 } else { 0 }, .Run("cpanel.select.$i"))
+                }
+            }
+            v.row("heads", ui.Box { h: .Hug, gap: 6.0 }) { mut v => for c in COLUMNS { v.row(c.0, ui.Box { w: .Fixed(c.1), h: .Hug }) { mut v => lab_widgets.ink_text(mut v, "text", c.0, 11.0, lab_widgets.REGULAR, t.faint) } } }
+            for i in 0..rows.len() { constrain_row(s, mut v, t, rows[i], i, j.row == .Some(i)) }
+            v.row("tools", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
+                lab_widgets.round_button(mut v, "add", "plus", "Add another constraint", t, 28.0, 14.0, true, .Run("cpanel.add"))
+                lab_widgets.round_button(mut v, "delete", "x", "Delete the chosen constraint", t, 28.0, 14.0, j.row is .Some(r) && r < rows.len(), .Run("cpanel.delete"))
+            }
+            v.row("end", ui.Box { h: .Fixed(28.0), gap: 6.0, justify: .End }) { mut v =>
+                lab_widgets.pill(mut v, "cancel", "Cancel  Esc", t, true, 0, .Run("cpanel.cancel"))
+                lab_widgets.pill(mut v, "ok", "OK  Enter", t, true, 1, .Run("cpanel.ok"))
+            }
+        }
+    }
+}
+
+const COLUMNS: [(str, f32); 5] = [("Name", 64.0), ("Type", 78.0), ("Geometry", 60.0), ("Offset", 96.0), ("Flip", 34.0)]
+
+priv fn small_label(mut v: ui.View<Msg>, text: str, t: lab_widgets.Look) { v.row("label", ui.Box { w: .Fixed(92.0), h: .Hug }) { mut v => lab_widgets.ink_text(mut v, "text", text, 13.0, lab_widgets.REGULAR, t.soft) } }
+
+/// One constraint in the list of the panel.
+priv fn constrain_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, c: lab_core.Constraint, i: u64, on: bool) {
+    let id = "constraint.$i"
+    v.row("row $i", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.control_high } else { lab_widgets.clear() }), radius: 4.0 }), h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(COLUMNS[0].1), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "C${i + 1}", 13.0, lab_widgets.REGULAR, t.text) }
+        v.describe_label("Constraint C${i + 1}")
+        v.on_click(.Run("cpanel.row.$i"))
+        pill_tight(mut v, "$id.kind", c.kind.name(), t, false, COLUMNS[1].1, "Change the type of C${i + 1}")
+        v.row("shape", ui.Box { w: .Fixed(COLUMNS[2].1), h: .Hug }) { mut v => lab_widgets.ink_text(mut v, "text", if c.kind == .Concentric { "Axis" } else { "Face" }, 13.0, lab_widgets.REGULAR, t.soft) }
+        if c.kind == .Mate || c.kind == .Flush { edit_field(s, mut v, "offset", "Offset of C${i + 1}", .Offset(i), t, .Fixed(COLUMNS[3].1), 26.0, lab_widgets.body(), s.unit.name(), "") } else { v.spacer("offset", .Fixed(COLUMNS[3].1), .Fixed(1.0)) }
+        pill_tight(mut v, "$id.flip", if c.flip { "✓" } else { " " }, t, c.flip, COLUMNS[4].1, "Turn C${i + 1} over")
+    }
+}
+
+/// A text button without much space around the words.
+priv fn pill_tight(mut v: ui.View<Msg>, id: str, label: str, t: lab_widgets.Look, on: bool, w: f32, says: str) {
+    let st = v.style(ui.Style { bg: .Some(if on { t.accent } else { t.control_up }), hover_bg: .Some(if on { t.accent.with_alpha(0.85) } else { t.control_high }), radius: 13.0, border_w: if on { 0.0 } else { t.line }, border: .Some(t.field_border) })
+    v.row(id, ui.Box { style: st, w: .Fixed(w), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "label", label, 12.0, lab_widgets.SEMIBOLD, if on { t.on_accent } else { t.text }) }
+    v.describe_label(says)
+    lab_widgets.act(mut v, true, on, "", .Run(id.clone()))
+}
+
+/// The constraints of a part in the properties.
+fn constraint_fields(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let all = s.held()
+    if all.len() == 0 { return }
+    title(mut v, "CONSTRAINTS", t)
+    for i in 0..all.len() {
+        let c = all[i]
+        let id = "constraint.$i"
+        v.row("held $i", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("kind", ui.Box { style: v.style(ui.Style { bg: .Some(t.control_up), hover_bg: .Some(t.control_high), radius: 4.0 }), w: .Fixed(112.0), h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+                lab_widgets.ink_text(mut v, "text", c.kind.name(), 13.0, lab_widgets.MEDIUM, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.icon(mut v, "sign", "chevron-down", 14.0, t.soft)
+            }
+            v.describe_label("Type of constraint ${i + 1}")
+            lab_widgets.act(mut v, true, false, "Type of this constraint", .Run("$id.kinds"))
+            if c.kind == .Concentric {
+                lab_widgets.pill(mut v, "flip", "Flip", t, true, if c.flip { 1 } else { 0 }, .Run("$id.flip"))
+                lab_widgets.pill(mut v, "lock", "Lock", t, true, if c.lock_rotation { 1 } else { 0 }, .Run("$id.lock"))
+            }
+            v.spacer("free", .Fill, .Fixed(1.0))
+            lab_widgets.round_button(mut v, "delete", "x", "Delete this constraint", t, 24.0, 12.0, true, .Run("$id.delete"))
+        }
+        if c.kind == .Mate || c.kind == .Flush { v.col("offset $i", ui.Box { h: .Hug }) { mut v => field_row(s, mut v, "Offset", s.unit.name(), .Offset(i), "", t) } }
+        if c.kind == .Angle || c.kind == .Concentric && c.lock_rotation { v.col("angle $i", ui.Box { h: .Hug }) { mut v => field_row(s, mut v, "Angle", "°", .Angle(i), "", t) } }
+    }
+}
+
+/// The sign of what the pointer is on, over the picture or over the part box.
+fn sign_lines(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32, box: bool) {
+    let .Some(f) = s.sign else { return }
+    let at: (math.DVec3, math.DQuat) = (math.DVec3.ZERO, math.DQuat.IDENTITY)
+    if box { if s.box is .Some(b) && f.0 != .Node(b.node) { return } } else if lab_view.target_pose(s.project.doc, f.0) is .Some(p) { at = p } else { return }
+    room_lines(mut v, "sign", [(at.0.add(at.1.mul_vec3(l.0)), at.0.add(at.1.mul_vec3(l.1))) for l in lab_view.feature_sign(f.1)], camera, w, h, box)
+}
+
+/// Lines of the room, drawn over a picture.
+fn room_lines(mut v: ui.View<Msg>, key: str, lines: [(math.DVec3, math.DVec3)], camera: lab_render.Camera, w: f32, h: f32, over: bool) {
+    if lines.len() == 0 { return }
+    let size = lab_render.PageSize { width: w.to_f64(), height: h.to_f64() }
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        for l in lines {
+            if camera.place(l.0, size) is .Some(a) && camera.place(l.1, size) is .Some(b) { c.line(ui.canvas.Pt.new(a.x.to_f32(), a.y.to_f32()), ui.canvas.Pt.new(b.x.to_f32(), b.y.to_f32()), ui.canvas.StrokeStyle { width: 1.5, ink: handle_ink(), caps: if over { ui.canvas.STROKE_OVERLAY } else { 0 } }) }
+        }
+    }
+}

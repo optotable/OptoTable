@@ -1,0 +1,15 @@
+Package {
+    name: "lab_view"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_render", caps: [.Scheduler] }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_draw" }
+        Dep { name: "lab_parts" }
+        Dep { name: "math", source: .Blood }
+    ]
+}

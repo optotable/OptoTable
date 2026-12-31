@@ -1,0 +1,92 @@
+/// The fields of a selected part: what a typed text changes, or why it cannot.
+namespace lab_mates
+
+pub struct CannotEdit { text: str }
+
+/// Why the place of a part cannot be typed; empty when it can.
+pub fn held_by(d: lab_core.Document, id: u64) -> str {
+    let .Some(n) = d.node(id) else { return "" }
+    if n.locked { return "Locked. Unlock it to change its place." }
+    if n.attach is .Joint { .. } || n.attach is .Constrained { .. } { return "A jointed or constrained part is moved through its joint or constraints." }
+    ""
+}
+
+/// The angle of a part about the vertical; that of a mated part is its twist in its holder.
+pub fn yaw(n: lab_core.Node) -> f64 {
+    if n.attach is .Mate { twist, .. } { return twist }
+    let x = n.rotation.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0))
+    std.f64.atan2(x.y, x.x)
+}
+
+priv fn length_of(text: str, unit: lab_core.LengthUnit) -> f64 fails { CannotEdit } {
+    try { lab_core.parse_length(text, unit)? } catch { lab_core.ParseError { text: why } => fail CannotEdit { text: why.clone() } }
+}
+
+priv fn number_in(text: str) -> f64 fails { CannotEdit } {
+    let x = (try std.num.parse_f64(text.replace("°", "").replace("×", "").trim())).ok() ?? std.f64.NAN
+    if !x.is_finite() { fail CannotEdit { text: "“$text” is not a number" } }
+    x
+}
+
+/// The edit for a text typed into a field of a part: `name`, `note`, `x`, `y`, `z`, `rotation`, `slide` or
+/// `param.<size>`. None when it changes nothing.
+pub fn edit_field(d: lab_core.Document, parts: lab_core.Parts, id: u64, field: str, text: str, unit: lab_core.LengthUnit) -> Option<lab_core.Command> fails { CannotEdit } {
+    let .Some(n) = d.node(id) else { fail CannotEdit { text: "That part is no longer there." } }
+    let t = text.trim()
+    if field == "name" {
+        if t == "" { fail CannotEdit { text: "A part needs a name." } }
+        return if t == n.name { .None } else { .Some(.Rename { id, name: t.clone() }) }
+    }
+    if field == "note" { return if t == n.note { .None } else { .Some(.SetNote { id, note: t.clone() }) } }
+    if field.starts_with("param.") {
+        let key = field[6..].clone()
+        let to = if key == "units" { number_in(t)? } else { length_of(t, unit)? }
+        if to <= 0.0 { fail CannotEdit { text: "A size must be more than 0." } }
+        let params = n.params.clone()
+        if params.number(key) is .Some(x) && (x - to).abs() < 1e-9 { return .None }
+        params.set(key, .Number(to))
+        return .Some(with_params(d, parts, id, move params))
+    }
+    let why = held_by(d, id)
+    if why != "" { fail CannotEdit { text: why } }
+    if field == "rotation" {
+        let to = lab_core.to_radians(number_in(t)?)
+        let by = to - yaw(n)
+        if lab_core.format_angle_deg(to) == lab_core.format_angle_deg(yaw(n)) { return .None }
+        if n.attach is .Mate { self_conn, parent_conn, slide, .. } {
+            let .Some(f) = mate_frames(d, parts, n) else { fail CannotEdit { text: "The connectors of this part are not in the library." } }
+            let pose = mate_pose(f.0, f.1, slide, to)
+            return .Some(.SetAttach { id, parent: n.parent, attach: .Mate { self_conn: self_conn.clone(), parent_conn: parent_conn.clone(), slide, twist: to }, position: pose.0, rotation: pose.1 })
+        }
+        return .Some(.SetPlacement { id, position: n.position, rotation: math.DQuat.from_rotation_z(by).mul(n.rotation).normalize_or_identity() })
+    }
+    let to = length_of(t, unit)?
+    if field == "slide" {
+        let .Mate { slide, .. } = n.attach else { fail CannotEdit { text: "Only a part in a holder can slide." } }
+        let .Some(f) = mate_frames(d, parts, n) else { fail CannotEdit { text: "The connectors of this part are not in the library." } }
+        if to < f.2.0 - 1e-9 || to > f.2.1 + 1e-9 { fail CannotEdit { text: "The slide must be between ${lab_core.format_length_with_unit(f.2.0, unit)} and ${lab_core.format_length_with_unit(f.2.1, unit)}." } }
+        return if lab_core.format_length(to, unit) == lab_core.format_length(slide, unit) { .None } else { slide_to(d, parts, id, to) }
+    }
+    if n.attach is .Mate { .. } { fail CannotEdit { text: "A part in a holder moves with its slide and rotation." } }
+    let was = match field { "x" => n.position.x, "y" => n.position.y, "z" => n.position.z, _ => { fail CannotEdit { text: "There is no field \"$field\"." } } }
+    if lab_core.format_length(to, unit) == lab_core.format_length(was, unit) { return .None }
+    let at = match field { "x" => math.DVec3.new(to, n.position.y, n.position.z), "y" => math.DVec3.new(n.position.x, to, n.position.z), _ => math.DVec3.new(n.position.x, n.position.y, to) }
+    // A typed place leaves the hole; a typed height keeps it.
+    let attach: lab_core.Attach = if n.attach is .Hole { hole: _ } && field != "z" { .Free } else { n.attach.clone() }
+    .Some(.SetAttach { id, parent: n.parent, attach: move attach, position: at, rotation: n.rotation })
+}
+
+/// New sizes for a part. What stands on a connector that moves with them goes along.
+pub fn with_params(d: lab_core.Document, parts: lab_core.Parts, id: u64, move params: lab_core.Params) -> lab_core.Command {
+    let after = d.clone()
+    for i in 0..after.nodes.len() { if after.nodes[i].id == id { after.nodes[i].params = params.clone() } }
+    let all: Vec<lab_core.Command> = [.SetParams { id, params: move params }]
+    for n in after.nodes {
+        if n.id != id && n.parent != .Node(id) { continue }
+        let .Mate { slide, twist, .. } = n.attach else { continue }
+        let .Some(f) = mate_frames(after, parts, n) else { continue }
+        let pose = mate_pose(f.0, f.1, slide, twist)
+        if pose.0.distance(n.position) > 1e-9 { all.push(.SetAttach { id: n.id, parent: n.parent, attach: n.attach.clone(), position: pose.0, rotation: pose.1 }) }
+    }
+    if all.len() == 1 { all.pop() ?? .Batch([]) } else { .Batch(move all) }
+}

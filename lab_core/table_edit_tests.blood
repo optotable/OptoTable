@@ -1,0 +1,100 @@
+namespace lab_core
+
+/// The new project with a second, small table.
+fn two_tables() -> Document {
+    let d = default_document()
+    let h = History {}
+    if (try table_action(d, 0, "platform.add.bb-m-300x300")).ok() is .Some(made) && made is .Some(c) { let _ = try h.execute(mut d, c.command) }
+    move d
+}
+/// Does one edit; gives its name for Undo, or why it was refused. Undo and redo must bring back equal projects.
+fn run(mut d: Document, move made: Option<Change>) -> str fails { CommandError } {
+    let .Some(c) = made else { return "nothing" }
+    let before = d.clone()
+    let h = History {}
+    let label = c.label.clone()
+    let _ = h.execute(mut d, c.command)?
+    let after = d.clone()
+    let _ = h.undo(mut d)?
+    if !d.content_eq(before) { return "undo differs" }
+    let _ = h.redo(mut d)?
+    if !d.content_eq(after) { return "redo differs" }
+    label
+}
+fn act_table(mut d: Document, id: str) -> str { try { let t = d.platforms[0].id; let c = table_action(d, t, id)?; run(mut d, move c)? } catch { CommandError { text } => text } }
+fn act_room(mut d: Document, id: str) -> str { try { let c = room_action(d, id)?; run(mut d, move c)? } catch { CommandError { text } => text } }
+fn type_table(mut d: Document, f: TableField, text: str) -> str { try { let t = d.platforms[0].id; let c = edit_table(d, t, f, text, .Millimetre)?; run(mut d, move c)? } catch { CommandError { text: why } => why } }
+fn type_room(mut d: Document, f: RoomField, text: str) -> str { try { let c = edit_room(d, f, text, .Millimetre)?; run(mut d, move c)? } catch { CommandError { text: why } => why } }
+
+test "every field and choice of a table is one edit that can be undone" {
+    let d = two_tables()
+    assert d.platforms.len() == 2 && d.platforms[1].name == "Breadboard 1"
+    assert type_table(mut d, .Wide, "1200") == "nothing" && type_table(mut d, .Wide, "1200 mm") == "nothing" && type_table(mut d, .Wide, "1.2 m") == "nothing"
+    assert type_table(mut d, .Wide, "1500") == "Change Width" && type_table(mut d, .Deep, "abc") == "“abc” is not a number"
+    assert type_table(mut d, .Wide, "20") == "Size must be between 50 and 20000 mm"
+    assert act_table(mut d, "platform.outline.kind.1") == "Change Outline to Rounded Rectangle" && type_table(mut d, .Radius, "40") == "Change Corner Radius"
+    assert act_table(mut d, "platform.outline.kind.2") == "Change Outline to L-shape" && d.platforms[0].shows(.NotchWide, .Millimetre) == .Some("500")
+    assert type_table(mut d, .NotchDeep, "200") == "Change Notch Depth" && act_table(mut d, "platform.outline.notch_corner.0") == "Change notch corner"
+    assert act_table(mut d, "platform.outline.kind.3") == "Change Outline to Custom Polygon" && d.platforms[0].outline.corners().len() == 6
+    assert act_table(mut d, "platform.corner.0.insert") == "Add Corner" && type_table(mut d, .CornerR(0), "5000").contains("radius is too large") && act_table(mut d, "platform.corner.1.delete") == "Remove Corner 2"
+    assert act_table(mut d, "platform.outline.kind.0") == "Change Outline to Rectangle"
+    assert act_table(mut d, "platform.grid.standard.2") == "Use Imperial Holes" && type_table(mut d, .PitchX, "30") == "Change Grid Pitch X" && act_table(mut d, "platform.grid.origin.1") == "Change origin"
+    assert type_table(mut d, .OriginX, "3") == "Change Grid Origin" && act_table(mut d, "platform.grid.thread.0") == "Change thread"
+    assert act_table(mut d, "platform.support.3") == "Change support" && d.platforms[0].support == .OnPlatform { parent: d.platforms[1].id, standoff: 100.0 }
+    assert type_table(mut d, .Standoff, "150") == "Change standoff" && act_table(mut d, "platform.support.1") == "Change support" && type_table(mut d, .LegInset, "160") == "Change Leg Inset"
+    assert act_table(mut d, "platform.surface.1") == "Change surface" && act_table(mut d, "platform.kind.2") == "Change kind"
+    assert act_table(mut d, "platform.preset.table-m-1800x1200") == "Apply 1800 × 1200 mm" && act_table(mut d, "platform.add.raised-bb") == "Add Raised breadboard" && d.platforms.len() == 3
+    assert type_table(mut d, .Turn, "270°") == "Change Rotation" && (d.platforms[0].rotation_z - 1.5 * std.f64.PI).abs() < 1e-12
+    let first = d.platforms[0].id
+    assert act_table(mut d, "platform.delete") == "other platforms sit on platform PlatformId($first)" && d.platforms.len() == 3
+}
+
+test "zones without holes are added, typed, moved and removed" {
+    let d = default_document()
+    let all = compute_holes(d.platforms[0])?.len()
+    assert act_table(mut d, "platform.zone.add_rect") == "Add Zone" && act_table(mut d, "platform.zone.add_circle") == "Add Zone"
+    assert type_table(mut d, .ZoneW(0), "200") == "Change Zone 1" && type_table(mut d, .ZoneR(1), "60") == "Change Zone 2" && type_table(mut d, .ZoneX(1), "300") == "Change Zone 2" && type_table(mut d, .ZoneName(0), "Laser head") == "Rename Zone 1"
+    assert type_table(mut d, .ZoneR(0), "60") == GONE && compute_holes(d.platforms[0])?.len() < all
+    let id = d.platforms[0].id
+    let c = add_rect_zone(d, id, v2(-300.0, 0.0), v2(100.0, 50.0))
+    let h = History {}
+    if c is .Some(k) { let _ = h.execute(mut d, k)? }
+    assert d.platforms[0].shows(.ZoneName(2), .Millimetre) == .Some("Zone 3") && d.platforms[0].shows(.ZoneH(2), .Inch) == .Some("1.969")
+    assert set_zone(d, id, 1, .Circle { center: v2(0.0, 0.0), radius: -1.0 }).is_none() && add_circle_zone(d, id, v2(0.0, 0.0), 30.0).is_some()
+    assert act_table(mut d, "platform.zone.1.delete") == "Remove Zone 2" && d.platforms[0].shows(.ZoneName(1), .Millimetre) == .Some("Zone 3")
+}
+
+test "the holes stay where they are when a table with parts changes its shape" {
+    let d = demo_document()
+    let id = d.platforms[0].id
+    let was = lattice_origin(d.platforms[0].hole_grid ?? HoleGrid.metric(), d.platforms[0].outline.bounds())
+    assert type_table(mut d, .Wide, "1300") == "Change Width"
+    let g = d.platforms[0].hole_grid ?? HoleGrid.metric()
+    assert g.origin == .At(was) && id == d.platforms[0].id
+}
+
+test "doors and windows are added, typed, moved to another wall and removed" {
+    let d = default_document()
+    assert act_room(mut d, "room.walls") == "Add Room" && d.room.walls && act_room(mut d, "room.walls") == "Remove Room" && !d.room.walls
+    assert act_room(mut d, "room.door.add") == "Add Door" && d.room.walls && d.room.openings[0].name == "Door 1" && d.room.openings[0].wall == 0 && d.room.openings[0].offset == 2500.0
+    assert act_room(mut d, "room.window.add") == "Add Window" && act_room(mut d, "room.door.add") == "Add Door"
+    assert d.room.openings[1].wall == 2 && d.room.openings[2].name == "Door 2" && d.room.openings[1].id != d.room.openings[2].id
+    let id = d.room.openings[0].id
+    assert type_room(mut d, .DoorOffset(id), "5500") == "Door 1 does not fit on wall 1: it must lie between 50 and 5950 mm from the wall start"
+    assert type_room(mut d, .DoorOffset(id), "600") == "Change Door Offset" && type_room(mut d, .DoorSill(id), "0") == "nothing" && act_room(mut d, "room.door.$id.wall.1") == "Change Door Wall" && d.room.openings[0].wall == 1
+    assert type_room(mut d, .Wide, "8 m") == "Change Width" && type_room(mut d, .CornerX(0), "-3000") == "Move Corner 1" && type_room(mut d, .Wide, "3000") == GONE
+    assert act_room(mut d, "room.make_l") == "Make L-shape" && act_room(mut d, "room.corner.append") == "Add Corner" && act_room(mut d, "room.make_rect") == "Make Rectangle"
+    assert type_room(mut d, .High, "2500") == "Change Height" && type_room(mut d, .Thick, "5") == "Wall thickness must be 20–1000 mm"
+    assert act_room(mut d, "room.door.$id.delete") == "Remove Door" && d.room.openings.len() == 2
+    assert act_room(mut d, "room.door.$id.delete") == GONE
+}
+
+test "corners are pasted as lines of numbers" {
+    let d = default_document()
+    let c = paste_corners(d, 0, "0,0\n4 m,0\r\n4000\t3000\n\n0 3000", .Millimetre)?
+    assert run(mut d, .Some(c))? == "Paste Corners" && d.room.outline == [v2(0.0, 0.0), v2(4000.0, 0.0), v2(4000.0, 3000.0), v2(0.0, 3000.0)]
+    let t = paste_corners(d, d.platforms[0].id, "0 0\n500 0 20\n500 400", .Millimetre)?
+    assert run(mut d, .Some(t))? == "Paste Corners" && d.platforms[0].outline.corners()[1].radius == 20.0
+    assert try { let _ = parse_corners("0 0\n5", .Millimetre, false)?; "" } catch { CommandError { text } => text } == "line 2: expected at least x and y coordinates"
+    assert try { let _ = parse_corners("0 0\n5 x", .Millimetre, false)?; "" } catch { CommandError { text } => text } == "line 2: “x” is not a number"
+}

@@ -1,0 +1,29 @@
+# Builds and tests the macOS version on a Mac of GitHub. It starts only by hand (Actions > macOS > Run workflow), uses no
+# secrets, makes no release, and keeps the .zip as an artifact for a few days.
+name: macOS
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Get Blood 0.0.27
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-macos-arm64.tar.gz
+          echo "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a  blood-0.0.27-macos-arm64.tar.gz" | shasum -a 256 -c
+          mkdir blood && tar xzf blood-0.0.27-macos-arm64.tar.gz -C blood
+          dirname "$(find "$PWD/blood" -type f -name blood | head -1)" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: sh scripts/package_macos.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: OptoTable-macos-arm64
+          path: build/OptoTable-v*-macos-arm64.zip
+          retention-days: 7

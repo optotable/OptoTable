@@ -1,0 +1,10 @@
+Package {
+    name: "lab_parts"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_core" }
+        Dep { name: "math", source: .Blood }
+    ]
+}

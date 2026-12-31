@@ -1,0 +1,323 @@
+# id | function(args) returns | test that proves it, or nothing for a planned function | limits, for working rows
+# `= id` means: the same function as that row.
+# Short argument names: d project, parts library, t beams, ids/id parts, path file, at point.
+
+# ---- app actions ----
+file.new | lab_core.default_document() Doc | lab_core: presets build valid platforms with LabSetup's names and places
+file.new_diagram | lab_core.new_diagram() Doc | lab_app: a new 2D diagram opens on its symbols, and one of them is put on the page
+file.open | lab_file.open(path) Project | lab_file: a project survives save and open, as a file and as a folder
+file.open_demo | lab_core.demo_document() Doc | lab_core: the demo is LabSetup's demo
+file.start_page | lab_app.start_page(recent: Vec<str>) Vec<StartRow> | lab_app: the Start page lists the last projects and the last one is opened again
+file.reopen_last | lab_app.State.begin(s, named: str, recover: bool) - | lab_app: the Start page lists the last projects and the last one is opened again
+file.save | lab_file.save(p) - | lab_file: a project survives save and open, as a file and as a folder
+file.save_as | = file.save
+file.save_folder | = file.save | lab_file: a project survives save and open, as a file and as a folder
+file.export_png | lab_app.State.png_picture(wide: u64, high: u64, page: bool) Image | lab_app: the 3D view and the page are written as pictures of the asked size
+file.export_svg | lab_draw.top_view_svg(d, parts, t, set: lab_core.PageSettings) str | lab_cli: the drawings of the demo equal those of LabSetup
+file.export_modes | lab_draw.export_modes(d, parts) str | lab_cli: the modes of a setup are those of v0.0.27
+file.export_bom | lab_draw.bom_csv(rows) str | lab_cli: the parts list of the demo equals LabSetup's, byte for byte
+file.compare | lab_draw.compare(d, newer: lab_core.Document, parts) Diff | lab_cli: two versions of a project differ as in v0.0.27
+view.parts_list | lab_draw.bom_rows(d, parts) Vec<BomRow> | lab_app: stock and prices are kept, and only what is missing is ordered
+import.step | lab_app.take_in(o: Order, tell: |str, f64| -> bool) Arrived | lab_app: a link is downloaded, checked and imported
+import.url | lab_app.download_step(url: str, folder: str, stop) str | lab_app: a link is downloaded, checked and imported
+catalog.open | lab_app.catalog_sheet(s, view, look) - | lab_app: the catalog finds parts, keeps a list and says what it cannot download
+library.import_folder | lab_app.import_folder(s, path) - | lab_app: a folder is imported one file after another
+import.step_insert | lab_app.insert_steps(s, paths: Vec<str>, x: f64, y: f64, spread: f64) - | lab_app: a STEP file is inserted where it was dropped
+edit.undo | lab_core.History.undo(h, d) ChangeSet | lab_core: undo and redo follow the saved state
+edit.redo | lab_core.History.redo(h, d) ChangeSet | lab_core: undo and redo follow the saved state
+selection.delete | lab_core.remove_nodes_command(d, ids) Cmd | lab_core: deleting a part puts its group right, and one undo brings both back
+edit.copy | lab_core.copy_nodes(d, ids) Vec<Node> | lab_core: a copied stack lands one hole further with its own parts
+edit.cut | lab_core.cut_nodes(d, ids) Cmd | lab_app: copy, cut, paste, duplicate and groups work on what is selected
+edit.paste | lab_core.paste_nodes(d, clip: Vec<Node>) Option<(Cmd, Vec<u64>)> | lab_core: a copied stack lands one hole further with its own parts
+edit.duplicate | lab_core.duplicate_nodes(d, ids) Option<(Cmd, Vec<u64>)> | lab_core: a copied stack lands one hole further with its own parts
+edit.group | lab_core.group_nodes(d, ids) Cmd | lab_core: groups are named, checked and taken apart
+edit.ungroup | lab_core.ungroup(group: u64) Cmd | lab_core: groups are named, checked and taken apart
+workspace.layout | lab_app.show(s, page) - | lab_app: every working action does its work
+workspace.diagram | = workspace.layout
+view.3d | lab_render.Camera.orbit_view() Camera | lab_render: the view buttons turn the camera
+view.top | lab_render.Camera.top_view() Camera | lab_render: the view buttons turn the camera
+view.split | lab_app.split_view(s, on: bool, flat: bool) - | lab_app: the split view has a camera for each half, and the pointer works in the one it is in
+view.frame_all | lab_render.Camera.frame(c, lo, hi, size) - | lab_view: framing puts every corner on the page
+view.frame_selection | lab_render.Scene.bounds_of(node) (math.DVec3, math.DVec3) | lab_view: framing puts every corner on the page
+view.isolate | lab_view.isolate_platform(d, id) Vec<u64> | lab_view: hidden and isolated parts leave the picture, and come back
+view.show_all | lab_view.show_all(veil) - | lab_view: hidden and isolated parts leave the picture, and come back
+library.show_builtin | lab_app.set_show_builtin(s, on: bool) - | lab_app: a part from the library is placed with its ghost
+library.open | lab_app.library_panel(catalog, own, f: Filter, folded: Vec<str>) (Vec<LibraryRow>, str) | lab_app: the library lists the real parts by group, and search finds them
+library.save_bundle | lab_catalog.save_bundle(d, picked: lab_core.Selection, name: str) Option<Bundle> | lab_app: parts saved as a bundle are placed again
+library.find | lab_catalog.Catalog.search(c, query, limit) Vec<str> | lab_app: the library lists the real parts by group, and search finds them
+view.beams | lab_app.toggle_beams(s) - | lab_app: every working action does its work
+view.beams_recalc | lab_view.trace_blocked(d, parts, near: lab_view.Nearby) Trace | lab_cli: in a crowded room the overlaps and the blocked beams are those of LabSetup's window
+beam.recalc.path | lab_view.trace_lasers(d, parts, near: lab_view.Nearby, lasers: Option<Vec<u64>>) lab_optics.Trace | lab_app: beams wait for Recalculate, and one laser or one path can be calculated alone
+beam.recalc.laser | lab_app.State.recalculate(s, lasers: Option<Vec<u64>>) - | lab_app: beams wait for Recalculate, and one laser or one path can be calculated alone
+view.theme.dark | lab_app.set_theme(s, mode) - | lab_app: every working action does its work
+view.theme.light | = view.theme.dark
+view.theme.contrast | = view.theme.dark
+agents.connect | lab_agent.change_agents(agents: Vec<Agent>, exe: Option<str>) Vec<(str, Outcome)> | lab_agent: Connect AI Agents enters this program, keeps the rest and a copy, and takes only its own entry out
+app.settings | lab_file.load_settings(path) Settings | lab_file: settings are kept, and a damaged file is put aside
+agent.panel | lab_app.agent_panel(s: State, v: ui.View<Msg>, t: Look) - | lab_app: Stop refuses an agent until Resume, and the badge and the panel tell what it does
+help.shortcuts | lab_app.shortcut_rows(s) Vec<(str, str)> | lab_app: the menus hold every action once, and no two share a key
+help.changelog | lab_app.changelog(library: str) Page | lab_app: What's New shows LabSetup's own list, once for each version
+view.beam_profile | lab_draw.beam_profile(d, t, ports: [lab_optics.Port], way: [u64]) Option<PathView> | lab_draw: the profile of a split beam
+edit.aim_mirror | lab_optics.aim_mirror(d, parts, mirror: u64, target: AimTarget) Aim | lab_app: a mirror is turned to a part, a hole or a point as one undo step
+view.bottom_dock | lab_app.toggle_bottom_dock(s) - | lab_app: every working action does its work
+view.panels_reset | lab_app.reset_panels(s) - | lab_app: tabs move between the sides, and the arrangement is kept
+view.preflight | lab_draw.preflight(d, parts, t, overlaps: [(u64, u64)]) Vec<Issue> | lab_cli: in a crowded room the overlaps and the blocked beams are those of LabSetup's window
+help.about | lab_app.about_rows(s) Vec<(str, str)> | lab_app: About tells real numbers
+app.check_updates | lab_app.newer_release(json: str, current: str) Option<Release> | lab_app: the update check finds the newest release and only opens its page
+app.auto_updates | lab_app.State.first_steps(s) - | lab_app: the update check finds the newest release and only opens its page
+palette.open | lab_live.search(query) Vec<Feature> | lab_live: search ranks titles as LabSetup does | app actions only, no parts
+tool.select | lab_app.select(s, id) - | lab_app: every working action does its work
+tool.move | lab_mates.Drag.update(drag, d, parts, ray, shift: bool, ctrl: bool) Option<Cmd> | lab_app: parts are dragged with their handles, and one drag is one undo step
+tool.rotate | lab_mates.turn_node(d, parts, id, angle: f64) Option<Cmd> | lab_app: parts are dragged with their handles, and one drag is one undo step
+tool.measure | lab_view.measure_point(scene, d, camera, size, at) Option<math.DVec3> | lab_app: two clicks measure a distance, in millimetres or inches
+tool.beam_camera | lab_draw.beam_camera(t, at) Option<Spot> | lab_draw: a spot has the size of the beam at that point
+tool.constrain | lab_mates.constrain(d, id: u64, parent: lab_core.Parent, constraints: Vec<lab_core.Constraint>) Option<Cmd> | lab_app: the Constrain panel picks two components, edits, adds and deletes constraints
+tool.rotate_left | = lab-app/nudge
+tool.rotate_right | = tool.rotate_left
+tool.ground | lab_app.toggle_lock(s) - | lab_app: every working action does its work
+view.focus | lab_app.focus_mode(s, on: bool) - | lab_app: parts and walls are hidden, isolated and shown again, and focus mode clears the window | F11 also fills the screen
+view.hide | lab_view.toggle_hidden(hidden: Vec<u64>, ids) Vec<u64> | lab_app: parts and walls are hidden, isolated and shown again, and focus mode clears the window
+view.walls | lab_view.hide_walls(veil, on: bool) - | lab_app: parts and walls are hidden, isolated and shown again, and focus mode clears the window
+scene.show_mounts | lab_app.scene_rows(d, parts, issues, mounts: bool) Vec<SceneRow> | lab_app: the scene list has the rows of LabSetup
+view.isolate_selection | lab_view.isolate_nodes(d, ids) Vec<u64> | lab_view: hidden and isolated parts leave the picture, and come back
+view.part_box | lab_app.open_part_box(s, id) - | lab_app: a part is looked at in its own box
+edit.rotate_90 | = tool.rotate_left
+platform.zone.add_rect | lab_app.start_zone(s, round: bool) - | lab_app: zones are drawn, moved and resized with the pointer, each as one undo step
+platform.zone.add_circle | = platform.zone.add_rect
+platform.import_dxf | lab_draw.outline_from_dxf(text: str) DxfOutline | lab_draw: the drawings of LabSetup become outlines with zones
+platform.delete | lab_app.delete_table(s) - | lab_app: tables are added from the menu, raised, resized and deleted with their parts
+room.walls | lab_core.toggle_walls(d) Cmd | lab_app: the room is added, reshaped and gets doors, and the scene has real openings
+room.door.add | lab_core.add_door(d) Change | lab_app: the room is added, reshaped and gets doors, and the scene has real openings
+room.window.add | lab_core.add_window(d) Change | lab_app: the room is added, reshaped and gets doors, and the scene has real openings
+
+# ---- edits (Command) ----
+command.* | lab_core.apply(d, command) Applied | lab_core: every edit can be taken back exactly
+
+# ---- live commands for AI agents ----
+live.status | lab_agent.status_json(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.list | lab_agent.list_nodes(x: Desk, platform: Option<u64>) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.platforms | lab_agent.list_platforms(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.holes | lab_agent.list_holes(x: Desk, platform: u64) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.part | lab_agent.describe_part(x: Desk, id: str) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.catalog | lab_agent.search_parts(x: Desk, search: str, limit: u64) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.features | lab_agent.list_features(x: Desk, node: u64) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.beams | lab_agent.list_beams(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.bundles | lab_agent.list_bundles(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.snapshot | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent's picture never takes the place of another file
+live.beam-paths | lab_agent.list_beam_paths(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.beam-profile | lab_agent.read_beam_profile(x: Desk, path: Option<str>, node: Option<u64>, samples: u64) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.beam-at | lab_agent.read_beam_at(x: Desk, point: Option<math.DVec3>, path: Option<str>, z: Option<f64>) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.beam-pins | lab_agent.list_beam_pins(x: Desk) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.measure | lab_agent.measure_between(a: math.DVec3, b: math.DVec3) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.presets | lab_agent.list_presets() str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.symbols | lab_agent.list_symbols() str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.problems | lab_agent.list_problems(d, rows: [lab_draw.Issue], note: str, kind: Option<str>, node: Option<u64>) str | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.place | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.stack | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.place-bundle | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.constrain | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.move | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.set-params | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.rename | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.note | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.set-symbol | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.remove | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.detach | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.aim-mirror | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.pin-add | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.pin-remove | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.pin-rename | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.zone-add | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.zone-edit | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.zone-remove | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.room-set | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.room-walls | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.platform-add | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.undo | lab_app.State.agent_tick(s, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.redo | lab_app.State.agent_tick(s, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.book | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.book-list | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.book-add | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.book-remove | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.book-import | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.reload | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.file | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent touches a file only when the user allows it
+live.file-status | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent touches a file only when the user allows it
+live.check | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+live.set-view | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent can turn the view, select, frame and show a beam path
+live.frame | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent can turn the view, select, frame and show a beam path
+live.select | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent can turn the view, select, frame and show a beam path
+live.show-path | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent can turn the view, select, frame and show a beam path
+live.recalculate-beams | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent can turn the view, select, frame and show a beam path
+
+# ---- command line ----
+cli.help | lab_cli.usage() str | lab_cli: the command line reads its arguments as labsetup-cli does
+cli.version | = cli.help
+cli.info | lab_cli.info_text(p) str | lab_cli: info, list and validate print LabSetup's lines
+cli.list | lab_cli.list_text(d, parts) str | lab_cli: info, list and validate print LabSetup's lines
+cli.bom | = file.export_bom
+cli.validate | lab_draw.preflight(d, parts, t, overlaps: [(u64, u64)]) Vec<Issue> | lab_cli: the setup check finds what LabSetup finds
+cli.export-svg | = file.export_svg
+cli.export-modes | = file.export_modes
+cli.diff | = file.compare
+cli.catalog | = library.find
+cli.live | lab_cli.call_window(pid: Option<u64>, line: str) str | lab_cli: live and mcp ask the window through its pipe, and tell when there is none
+cli.mcp | lab_agent.mcp_line(line: str, version: str) McpStep | lab_agent: an MCP client gets the answers that LabSetup's server gives
+cli.agents install | = agents.connect
+cli.agents uninstall | lab_cli.agents(what: str, exe: str, all: Vec<lab_agent.Agent>) Reply | lab_cli: agents install, status and uninstall change only the entry of this program
+cli.agents status | lab_agent.agent_states(agents: Vec<Agent>, exe: str) Vec<(str, str)> | lab_cli: agents install, status and uninstall change only the entry of this program
+
+# ---- functions without an action id: one row for each module ----
+lab-app/actions | lab_live.features() Vec<Feature> | lab_live: the register is sound
+lab-app/agent | lab_app.State.agent_line(s, ticket: u64, line: str, now: u64) - | lab_app: an agent's edits wait their turn, are one undo step each, and need the project that it read
+lab-app/agents | = agents.connect
+lab-app/aim | = edit.aim_mirror
+lab-app/app_state | lab_app.State.new(doc, parts) State | lab_app: every working action does its work
+lab-app/beam_camera | = tool.beam_camera
+lab-app/beam_camera_ui | lab_app.beam_camera_panel(s: State, v: ui.View<Msg>, t: Look) - | lab_app: the Beam Camera follows the beam and keeps named pins in the project
+lab-app/beam_paths | lab_draw.beam_paths(t) Vec<Vec<u64>> | lab_draw: the ways of the beams part at the splitter
+lab-app/beams | = view.beams_recalc
+lab-app/big_room_speed | lab_view.big_room(parts, count: u64) Doc | lab_cli: the made-up big rooms are those of LabSetup
+lab-app/block_move | lab_mates.move_block(d, lead: Cmd, others: Vec<u64>) Cmd | lab_mates: parts move together by whole holes, or not at all
+lab-app/bom | lab_app.save_text(host, path, text) - | lab_app: files are opened and saved through the window
+lab-app/bom_rows | lab_draw.bom_rows(d, parts) Vec<BomRow> | lab_cli: the parts list of the demo equals LabSetup's, byte for byte
+lab-app/bottom_dock | = view.bottom_dock
+lab-app/bridge | lab_app.on(s, msg, cmds) - | lab_app: every working action does its work
+lab-app/bundle | lab_catalog.bundle_command(d, parts, b: Bundle, parent, attach, position, rotation) Option<(Cmd, u64, u64)> | lab_catalog: a bundle keeps its stacks and is placed again with new numbers
+lab-app/catalog_book | = catalog.open
+lab-app/catalog_update | lab_app.update_books(folders, known, ask, tell) str | lab_app: an update goes on where it stopped and keeps the old parts when the shop changed
+lab-app/clipboard | = edit.copy
+lab-app/compare_panel | lab_app.compare_panel(s: State, v: ui.View<Msg>, t: Look, w: f32, high: f32) - | lab_app: Compare with lists the changes and finds their parts
+lab-app/constrain | lab_app.constrain_panel(s: State, v: ui.View<Msg>, t: Look) - | lab_app: the Constrain panel picks two components, edits, adds and deletes constraints
+lab-app/context_menu | lab_app.layer_rows(s) Vec<str> | lab_app: the right-click menu offers only what works now
+lab-app/controller | lab_app.run_action(s, id) - | lab_app: every working action does its work
+lab-app/diagram | lab_draw.page(d, parts, t, set: lab_core.PageSettings, o: lab_draw.PageOptions) Page | lab_cli: the demo page holds every optic, the beams and the scale bar
+lab-app/diagram_image | lab_app.make_pages(fonts: Vec<str>, jobs, done) - | lab_app: an edit does not wait for the page of a large project, and the old page is never taken for the new one
+lab-app/dialogs | lab_app.choose_file(host) str | lab_app: files are opened and saved through the window
+lab-app/diff | = file.compare
+lab-app/docks | = view.panels_reset
+lab-app/dxf | = platform.import_dxf
+lab-app/edit | lab_mates.edit_field(d, parts, id, field: str, text: str, unit) - | lab_mates: a typed place leaves the hole, a typed height keeps it, and a mated part only slides and twists
+lab-app/embed | lab_catalog.collect(d, catalog, libraries: [str], had: [str]) (Vec<Packed>, Vec<str>) | lab_catalog: a project takes the imported parts it uses along
+lab-app/export_png | = file.export_png
+lab-app/file_drop | lab_app.drop_files(s, paths: Vec<str>, x: f64, y: f64) - | lab_app: a STEP file is inserted where it was dropped
+lab-app/files | lab_app.open_path(s, path) - | lab_app: files are opened and saved through the window
+lab-app/import | = import.step
+lab-app/import_url | = import.url
+lab-app/lib | lab_app.main() u8 | lab_app: the window draws the demo in 2D and 3D
+lab-app/library | = library.open
+lab-app/main | = lab-app/lib
+lab-app/measure | lab_draw.measure_text(a, b, unit) str | lab_draw: a measured distance is told in millimetres and inches
+lab-app/modes | = file.export_modes
+lab-app/multi_select | lab_core.Selection.click(d, hit: Option<SelectionTarget>) Selection | lab_app: several parts are selected in the list, the pictures and the panels
+lab-app/nudge | lab_mates.nudge(d, ids, how: Nudge) Cmd | lab_mates: the arrow keys move a stack hole by hole
+lab-app/overlay | lab_app.State.top_items(camera: lab_render.Camera, size: lab_render.PageSize) (Vec<TopLabel>, Vec<TopLine>) | lab_app: the Top view names the parts and measures the tables
+lab-app/palette | = palette.open
+lab-app/part_box | = view.part_box
+lab-app/parts_panel | = view.parts_list
+lab-app/place | lab_mates.place_part(d, parts, def, spot, free: bool) Option<Placement> | lab_mates: a new part goes to a hole, on a part that it fits, or stands free
+lab-app/preflight | = view.preflight
+lab-app/preflight_panel | = view.preflight
+lab-app/profile | lab_draw.coupling_readout(d, parts, t, coupler: u64) Vec<str> | lab_cli: a fiber coupler tells how much light goes in
+lab-app/profile_panel | lab_app.profile_pane(s: State, v: ui.View<Msg>, t: Look, w: f32, high: f32) - | lab_app: the Beam profile tab draws the chosen path and tells the numbers under the pointer
+lab-app/relations | lab_mates.relations(d, id) - | lab_mates: joints and constraints are shown as a tree of the selected chain only
+lab-app/scene | lab_app.scene_lines(s) Vec<Line> | lab_app: the filter finds parts by name
+lab-app/scene_dock | lab_app.scene_rows(d, parts) Vec<SceneRow> | lab_app: the scene list has the rows of LabSetup
+lab-app/session | lab_app.State.is_changed(s) bool | lab_app: files are opened and saved through the window
+lab-app/settings_ui | lab_app.State.settings_step(s, id) - | lab_app: the Settings sheet changes nothing before Apply and its file keeps the rest
+lab-app/stock | lab_draw.order_costs(rows: Vec<BomRow>, book: StockBook) CostSummary | lab_draw: stock and prices tell what to order
+lab-app/svg | = file.export_svg
+lab-app/svg_beams | lab_draw.beam_radius(q_re: f64, q_im: f64, lm2: f64, z: f64) f64 | lab_cli: the drawings of the demo equal those of LabSetup
+lab-app/svg_panel | lab_draw.Editor.action(g: Diagram, all: Vec<Symbol>, action: str) bool | lab_draw: every tool draws its own thing, by a drag and by a click
+lab-app/svg_symbols | lab_draw.symbol_for(all: Vec<Symbol>, part: str, kind: str, generator: str, lens: str) Option<u64> | lab_draw: each kind of optic has its own symbol
+lab-app/thumbs | lab_app.picture_of_part(parts: Vec<Piece>, file: str, fresh: bool) Vec<u8> | lab_app: small pictures are drawn once and kept
+lab-app/transform | = tool.move
+lab-app/ui_models | lab_app.draw(s, v) - | lab_app: the window draws the demo in 2D and 3D
+lab-app/update | = app.check_updates
+lab-app/view_cube | lab_widgets.cube_faces(turn: f64, tilt: f64, size: f64) Vec<CubeFace> | lab_widgets: the view cube shows the sides that look at the eye
+lab-app/views | = lab-app/scene_dock
+lab-app/window_chrome | lab_app.menu_bar(s, v, t) - | lab_app: every layer is drawn in every theme and size
+lab-app/wizard | lab_import.connector_wizard(def, mesh: lab_geom.Mesh) lab_import.Wizard | lab_import: the wizard finds a hole, takes a face and makes a laser head
+lab-app/zone | lab_view.reshape_zone(x: str) - | lab_app: zones are drawn, moved and resized with the pointer, each as one undo step
+lab-app/live/features | = live.features
+lab-app/live/mcp | = cli.mcp
+lab-app/live/mod | = lab-app/agent
+lab-app/live/pipe | = cli.live
+lab-app/live/protocol | lab_agent.parse_request(line: str) Request | lab_app: an agent's edits wait their turn, are one undo step each, and need the project that it read
+lab-app/live/read | = live.status
+lab-app/live/resolve | lab_agent.resolve(x: Desk, r: Request) Edit | lab_app: the live commands answer as LabSetup 0.0.27 does on the same project
+lab-app/live/tools | lab_agent.tools() Vec<Tool> | lab_agent: the help of the live commands is LabSetup's, with the name of this program
+lab-viewport/beam_camera | lab_view.beam_camera_probe(t, camera: Camera, size: PageSize, at: math.DVec2, reach: f64) Option<math.DVec3> | lab_view: the Beam Camera finds the beam under the pointer
+lab-viewport/beams | lab_view.build_scene(d, parts, t) Scene3 | lab_cli: the demo scene has the table, the parts and the beams
+lab-viewport/big_room | = lab-app/big_room_speed
+lab-viewport/camera | lab_render.Camera.orbit(c, turn, tilt) - | lab_render: the view buttons turn the camera
+lab-viewport/collide | lab_view.Nearby.update(near, d, parts, shelf: lab_view.Shelf) - | lab_view: parts that overlap by more than half a millimetre collide, and a carried part never does
+lab-viewport/export | = file.export_png
+lab-viewport/feature_pick | lab_view.pick_feature(scene, d, camera, size, at) Option<Touch> | lab_app: faces, axes and holes are picked in the picture and in the part box
+lab-viewport/gizmo | lab_view.gizmo(d, parts, id, tool) Option<Gizmo> | lab_view: the handles of a part are shown, taken hold of, and carry it
+lab-viewport/glb | lab_step.read_glb(bytes: [u8], level: u64) Vec<Skin> | lab_step: a mesh file comes back as it was written
+lab-viewport/hole_material | lab_render.Painter.draw(scene, camera, shot, rev, selected, marked) - | lab_view: the picture shows the table, its holes and a selected part
+lab-viewport/host | lab_render.Painter.draw(scene, camera, shot, rev, selected, marked) - | lab_view: the picture shows the table, its holes and a selected part | drawn by the processor, or by an NVIDIA card (lab_cuda)
+lab-viewport/inspect | lab_view.inspect_part(def, params, model, marks) lab_view.Scene3 | lab_view: a part alone is drawn on a clear ground and can be clicked
+lab-viewport/isolate | = view.isolate
+lab-viewport/lib | lab_view.build_scene(d, parts, t) Scene3 | lab_cli: the demo scene has the table, the parts and the beams
+lab-viewport/measure | = tool.measure
+lab-viewport/mesh | lab_render.Scene.add_mesh(scene, mesh, pose, look) - | lab_cli: the demo scene has the table, the parts and the beams
+lab-viewport/nearby | lab_view.Nearby.first_hit(near, d, parts, from: math.DVec3, way: math.DVec3, reach: f64, own: [Option<u64>; 2]) Option<(u64, f64)> | lab_view: parts that overlap by more than half a millimetre collide, and a carried part never does
+lab-viewport/outline | lab_render.Painter.draw(scene, camera, shot, rev, selected, marked) - | lab_view: the picture shows the table, its holes and a selected part
+lab-viewport/overlay | = lab-app/overlay
+lab-viewport/part_box | = view.part_box
+lab-viewport/picking | lab_render.pick(scene, camera, size, at) (Under, f64) | lab_view: a click finds the part under the pointer
+lab-viewport/place | lab_view.place_ghost(scene, d, parts, part: str, camera, size, at, free: bool) Option<lab_mates.Placement> | lab_app: a part from the library is placed with its ghost
+lab-viewport/platform | lab_view.platform_mesh(p) TriMesh | lab_cli: the demo scene has the table, the parts and the beams
+lab-viewport/room | lab_render.wall_hides(w, eye, targets) bool | lab_view: a wall that stands before the table is hidden
+lab-viewport/scene | = lab-viewport/lib
+lab-viewport/sync | lab_view.Scene3.follow(s, d, parts, t, old: [u64], veil: Veil, shelf: Shelf) bool | lab_app: a scene that follows edits is the scene made new
+lab-viewport/thumbnail | lab_render.thumbnail(scene, size: u64) Vec<u8> | lab_view: a part alone is drawn on a clear ground and can be clicked
+lab-viewport/zone | = lab-app/zone
+lab-core/command | lab_core.apply_with_groups(d, command) Applied | lab_core: every edit can be taken back exactly
+lab-core/history | lab_core.History.execute(h, d, command) ChangeSet | lab_core: undo and redo follow the saved state
+lab-core/holes | lab_core.compute_holes(p) HoleSet | lab_core: hole counts, places and labels match LabSetup
+lab-core/limits | = lab-core/validate
+lab-core/migrate | lab_core.migrate(v: std.json.Value, from: u64) std.json.Value | lab_core: projects of the formats 1 and 2 are converted as in v0.0.27
+lab-core/model | lab_core.Document.from_json(text) Loaded | lab_core: a project reads back equal, with the parts this trial does not know
+lab-core/outline | lab_core.Outline.flatten(o) Vec | lab_core: hole counts, places and labels match LabSetup
+lab-core/part | lab_core.Parts.get(p, id) PartDef | lab_catalog: a part definition is read, and a broken one says why
+lab-core/prefs | lab_app.State.read_settings(s) - | lab_app: the Settings sheet changes nothing before Apply and its file keeps the rest
+lab-core/presets | lab_core.platform_from_preset(d, preset, id, on) Platform | lab_core: presets build valid platforms with LabSetup's names and places
+lab-core/room | lab_core.reshape_room(x: str) - | lab_core: corners of the room are added, moved and removed, and its doors follow
+lab-core/sample | = file.open_demo
+lab-core/selection | = lab-app/multi_select
+lab-core/units | lab_core.parse_length(text, default_unit) f64 | lab_core: lengths read and print as in LabSetup
+lab-core/validate | lab_core.Document.problems(d) Vec<str> | lab_core: files that are not LabSetup projects are refused with a reason
+lab-geom/distance | lab_geom.distance_to_region(points, p) f64 | lab_geom: distances and inside test
+lab-geom/fillet | lab_geom.flatten_fillets(corners) Vec | lab_geom: a fillet stays within its tolerance and reports the largest radius
+lab-geom/mesh | lab_geom.extrude(points, z0, z1) TriMesh | lab_geom: a box mesh faces outward
+lab-geom/polygon | lab_geom.validate_simple_polygon(points, limits) - | lab_geom: polygon rules give LabSetup's messages
+lab-geom/triangulate | lab_geom.triangulate(points) Vec | lab_geom: ear clipping keeps the area of an L shape
+lab-geom/walls | lab_geom.wall_meshes(outline: Vec<math.DVec2>, height: f64, thickness: f64, holes: Vec<lab_geom.WallHole>) Vec<lab_geom.WallBody> | lab_geom: walls are closed bodies with real openings
+lab-file/atomic | lab_file.write_whole(path, bytes) - | lab_file: a project survives save and open, as a file and as a folder
+lab-file/autosave | lab_file.find_recoverable(root: str, own: str) Vec<Claimed> | lab_file: what a window left behind is offered once, newest first
+lab-file/project | = file.open
+lab-file/settings | = app.settings
+lab-file/worker | lab_app.keep_files(root: str, pid: u64, jobs, done) - | lab_app: the file worker saves, autosaves and offers what a crash left
+lab-file/zip | lab_file.decode(bytes, path) Project | lab_cli: this program writes the same project text as LabSetup | the zip package of Blood does the packing
+lab-catalog/book | lab_catalog.read_book(json: [u8]) Vec<BookItem> | lab_catalog: catalog files are read, searched and kept ready
+lab-catalog/db | lab_catalog.Books.search(b, query: str, category: str, limit: u64) (Vec<u64>, u64) | lab_catalog: catalog files are read, searched and kept ready
+lab-catalog/lib | lab_catalog.load(dirs) Loaded | lab_catalog: a user part replaces the built-in one, and search finds it
+lab-catalog/thorlabs | lab_catalog.read_shop_page(json: [u8], section: str) ShopPage | lab_catalog: a page of the shop becomes catalog parts, and an update plans its questions
+lab-import/features | lab_import.detect_features(mesh: lab_geom.Mesh) Vec<Feature> | lab_import: holes, shafts and flat faces are found in the triangles
+lab-import/fit | lab_import.fit_axis(mesh: lab_geom.Mesh, point: math.DVec3, normal: math.DVec3) Option<Hole> | lab_import: holes, shafts and flat faces are found in the triangles
+lab-import/glb | = lab-viewport/glb
+lab-import/lib | = import.step
+lab-import/lod | lab_geom.reduce_mesh(mesh: lab_geom.Mesh, triangles: u64) lab_geom.Mesh | lab_step: a coarser ball keeps its size
+lab-import/snaps | lab_import.snap_points(r: lab_import.Relief, point: math.DVec3, normal: math.DVec3, radius: f64) Option<Snap> | lab_import: a click snaps to round edges, corners, edges and faces
+lab-mates/constraints | lab_mates.solve(from: (math.DVec3, math.DQuat), cons: [lab_core.Constraint]) - | lab_mates: a concentric part comes into line and keeps its height
+lab-mates/joints | lab_mates.joint_pose(joint: lab_core.Joint) - | lab_mates: a revolute joint turns about its axis, and a slider moves along it, within limits
+lab-mates/lib | lab_mates.mate_pose(parent, child, slide, twist) pose | lab_mates: a post stands upright in its holder
+lab-mates/solver | lab_mates.solve_stack(mount, beam_height, parts) StackSolution | lab_mates: a KM100 at 75 mm gets LabSetup's stack
+lab-optics/coupling | lab_optics.Trace.best_lens(t, i: u64, ports: [Port], wavelength_nm: f64, mfd_mm: f64) Option<LensMatch> | lab_optics: the best lens beats the lens in place, and chains follow the beam
+lab-optics/lib | = view.beams_recalc
+lab-optics/pol | lab_optics.polarization_of(f, dir, h) Polarization | lab_optics: wave plates keep the power, also from behind and at an angle
+lab-parts/lib | lab_parts.build(def, params) Look | lab_cli: every part of the library has a shape
+lab-ui/lib | = lab-app/ui_models

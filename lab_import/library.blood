@@ -1,0 +1,76 @@
+/// CAD files taken into the library: converted, set on their foot, stored with three levels of detail.
+namespace lab_import
+
+/// Why a file could not be read or written. The text is written for the user.
+@derive(Eq)
+pub struct ImportError { text: str }
+
+/// The name of a mesh file in the library, which follows from its bytes.
+pub fn asset_name(bytes: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(bytes)
+    let hex: Vec<u8> = []
+    for b in h.finish() { hex.push_hex(b.to_u64(), 2, .Lower) }
+    "blake3:${std.text.from_utf8_lossy(hex)}"
+}
+
+/// A mesh file for the library. Its name follows from its bytes, so the same part is stored once.
+pub struct Stored { asset: str, glb: Vec<u8>, triangles: [u64; 3], size: math.DVec3 }
+
+/// A CAD part that is in the library now.
+pub struct Imported {
+    asset: str
+    path: str
+    /// The name that the file gives the part, or else the name of the file.
+    name: str
+    /// The name of the file without its ending.
+    stem: str
+    coloured: bool
+    triangles: [u64; 3]
+    size: math.DVec3
+    faces: u64
+    skipped: Vec<str>
+}
+
+/// The mesh file of a converted part: its middle over the origin and its lowest place at height 0.
+fn stored(m: lab_step.Made) -> Stored {
+    let b = m.bounds()
+    let shift = math.DVec3.new(-0.5 * (b.0.x + b.1.x), -0.5 * (b.0.y + b.1.y), -b.0.z)
+    let parts: Vec<(u64, lab_geom.Mesh)> = [(p.0, lab_geom.Mesh { points: [q.add(shift) for q in p.1.points], normals: p.1.normals.clone(), corners: p.1.corners.clone() }) for p in m.parts]
+    let levels = lab_geom.levels_of(parts)
+    let count = [0u64, 0, 0]
+    for l in 0..3u64 { for p in levels[l] { count[l] += p.1.triangle_count() } }
+    let glb = lab_step.write_glb(m.coats, levels)
+    Stored { asset: asset_name(glb), glb: move glb, triangles: count, size: b.1.sub(b.0) }
+}
+
+/// Names that CAD programs write when nobody gave the part one.
+priv fn means_nothing(name: str) -> bool {
+    let n = std.text.lower(name.trim())
+    n == "" || n == "compound" || n == "solid" || n == "shell" || n == "part" || n == "unnamed" || n == "none" || n.starts_with("open cascade")
+}
+
+/// Converts a STEP file and stores its mesh in the library folder. `tell` hears how much is done, from 0 to
+/// 1, and stops the work by answering false. This is slow, so it belongs beside the window.
+pub fn import_step(path: str, library: str, move wish: lab_step.Wish, tell: |f64| -> bool) -> Imported needs { std.sys.Fs } fails { ImportError } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { fail ImportError { text: "$path cannot be read." } }
+    let m = try {
+        let c = lab_step.start(bytes, move wish)?
+        while c.next()? { if c.done() % 16 == 0 && !tell(0.9 * c.progress()) { fail ImportError { text: "Cancelled." } } }
+        c.finish()?
+    } catch { lab_step.StepError { text, .. } => fail ImportError { text }, _ => ? }
+    if !tell(0.9) { fail ImportError { text: "Cancelled." } }
+    let s = stored(m)
+    if !tell(0.99) { fail ImportError { text: "Cancelled." } }
+    let folder = std.path.join(library, "meshes")
+    let to = std.path.join(folder, "${s.asset[7..]}.glb")
+    if !((try std.sys.Fs.exists(to)).ok() ?? false) {
+        let _ = try std.sys.Fs.make_dir_all(folder)
+        if (try std.sys.Fs.write_atomic(to, s.glb)).ok().is_none() { fail ImportError { text: "$to could not be written." } }
+    }
+    let _ = tell(1.0)
+    let file = std.path.file_name(lab_system.plain(path)) ?? path.clone()
+    let dot = (try file.rfind(".")).ok() ?? file.len()
+    let stem = file[0..dot].clone()
+    Imported { asset: s.asset.clone(), path: move to, stem: stem.clone(), name: if means_nothing(m.name) { move stem } else { m.name.clone() }, coloured: m.coloured, triangles: s.triangles, size: s.size, faces: m.faces, skipped: [x.clone() for x in m.skipped] }
+}

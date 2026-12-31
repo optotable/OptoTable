@@ -1,0 +1,24 @@
+/// Where the pointer meets a beam on the page.
+namespace lab_view
+
+/// How near the pointer must be to a beam, in points: for the Beam Camera, and to read how high the beam runs.
+pub const SNAP: f64 = 24.0
+pub const TOUCHES: f64 = 6.0
+
+/// The point on the beam nearest to a place of the picture, or none when no beam is within `reach` points. It lies as
+/// far along its piece as the place lies along the drawn line.
+pub fn beam_camera_probe(t: lab_optics.Trace, camera: lab_render.Camera, size: lab_render.PageSize, at: math.DVec2, reach: f64) -> Option<math.DVec3> {
+    let best = reach
+    let out: Option<math.DVec3> = .None
+    for g in t.segments {
+        let .Some(a) = camera.place(g.start, size) else { continue }
+        let .Some(b) = camera.place(g.end, size) else { continue }
+        let d = b.sub(a)
+        let k = if d.dot(d) > 0.0 { (at.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 }
+        let off = at.distance(a.add(d.scale(k)))
+        if off > best || (off == best && out.is_some()) { continue }
+        best = off
+        out = .Some(g.start.lerp(g.end, k))
+    }
+    out
+}

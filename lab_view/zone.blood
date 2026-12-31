@@ -1,0 +1,119 @@
+/// The zone tool: a drag on a table top draws an area without holes, moves one or makes it larger. The edges
+/// of a rectangle snap between the holes and the middle of a round zone to a hole; with Alt all steps are 1 mm.
+namespace lab_view
+
+/// What a drag holds: a new zone from a place, a zone at a place, a corner or an edge of a rectangle
+/// (bottom, right, top, left), or the radius of a round one.
+@derive(Copy, Eq)
+pub enum Grip { Draw(math.DVec2), Whole(math.DVec2), Corner(u64), Edge(u64), Radius }
+
+/// The holes of a table to snap to: the place of one, and the steps.
+@derive(Copy, Eq)
+pub struct Lattice { origin: math.DVec2, pitch: math.DVec2 }
+
+/// The lattice of a table; none when it has no holes.
+pub fn lattice(p: lab_core.Platform) -> Option<Lattice> {
+    let .Some(h) = (try lab_core.compute_holes(p)).ok() else { return .None }
+    if h.pitch.x <= 0.0 || h.pitch.y <= 0.0 { return .None }
+    .Some(Lattice { origin: h.position(h.first), pitch: h.pitch })
+}
+
+/// The nearest place between the holes, so that a hole is either in a zone or outside it.
+pub fn gap_at(l: Option<Lattice>, p: math.DVec2) -> math.DVec2 {
+    let .Some(g) = l else { return math.DVec2.new(p.x.round(), p.y.round()) }
+    let o = g.origin.add(g.pitch.scale(0.5))
+    math.DVec2.new(o.x + ((p.x - o.x) / g.pitch.x).round() * g.pitch.x, o.y + ((p.y - o.y) / g.pitch.y).round() * g.pitch.y)
+}
+
+/// The nearest hole.
+pub fn hole_at(l: Option<Lattice>, p: math.DVec2) -> math.DVec2 {
+    let .Some(g) = l else { return math.DVec2.new(p.x.round(), p.y.round()) }
+    math.DVec2.new(g.origin.x + ((p.x - g.origin.x) / g.pitch.x).round() * g.pitch.x, g.origin.y + ((p.y - g.origin.y) / g.pitch.y).round() * g.pitch.y)
+}
+
+priv fn stepped(l: Option<Lattice>, r: f64) -> f64 {
+    let .Some(g) = l else { return r.round().max(1.0) }
+    let step = g.pitch.x.min(g.pitch.y) / 2.0
+    (r / step).round().max(1.0) * step
+}
+
+priv fn rect(a: math.DVec2, b: math.DVec2) -> Option<lab_core.ZoneShape> {
+    let lo = a.min(b)
+    let size = a.max(b).sub(lo)
+    if size.x > 0.0 && size.y > 0.0 { .Some(.Rect { center: lo.add(size.scale(0.5)), size }) } else { .None }
+}
+
+/// The corners of a rectangle from the lower left one, against the clock.
+pub fn rect_corners(center: math.DVec2, size: math.DVec2) -> [math.DVec2; 4] {
+    let h = size.scale(0.5)
+    [center.sub(h), math.DVec2.new(center.x + h.x, center.y - h.y), center.add(h), math.DVec2.new(center.x - h.x, center.y + h.y)]
+}
+
+/// The zone for the pointer at `p`; none while a drawn zone has no size yet.
+pub fn reshape_zone(grip: Grip, start: Option<lab_core.ZoneShape>, round: bool, p: math.DVec2, l: Option<Lattice>) -> Option<lab_core.ZoneShape> {
+    if grip is .Draw(a) { return if round { .Some(.Circle { center: a, radius: stepped(l, p.distance(a)) }) } else { rect(a, gap_at(l, p)) } }
+    let .Some(z) = start else { return .None }
+    match z {
+        .Rect { center, size } => {
+            let c = rect_corners(center, size)
+            match grip {
+                .Whole(from) => .Some(.Rect { center: gap_at(l, c[0].add(p.sub(from))).add(size.scale(0.5)), size })
+                .Corner(i) => rect(c[(i + 2) % 4], gap_at(l, p))
+                .Edge(i) => {
+                    let lo = c[0]
+                    let hi = c[2]
+                    let q = gap_at(l, p)
+                    match i { 0 => lo.y = q.y, 1 => hi.x = q.x, 2 => hi.y = q.y, _ => lo.x = q.x }
+                    rect(lo, hi)
+                }
+                _ => .None
+            }
+        }
+        .Circle { center, radius } => match grip {
+            .Whole(from) => .Some(.Circle { center: hole_at(l, center.add(p.sub(from))), radius })
+            .Radius => .Some(.Circle { center, radius: stepped(l, p.distance(center)) })
+            _ => .None
+        }
+    }
+}
+
+/// The handles of a zone.
+pub fn zone_handles(z: lab_core.ZoneShape) -> Vec<(math.DVec2, Grip)> {
+    match z {
+        .Rect { center, size } => {
+            let c = rect_corners(center, size)
+            let out: Vec<(math.DVec2, Grip)> = []
+            for i in 0..4u64 { out.push((c[i], .Corner(i))) }
+            for i in 0..4u64 { out.push((c[i].add(c[(i + 1) % 4]).scale(0.5), .Edge(i))) }
+            move out
+        }
+        .Circle { center, radius } => [(math.DVec2.new(center.x + radius, center.y), Grip.Radius)]
+    }
+}
+
+/// What a press at `p` holds: a handle of the chosen zone within `near`, else the last zone under it.
+pub fn grab_zone(zones: Vec<lab_core.ZoneShape>, chosen: Option<u64>, p: math.DVec2, near: f64) -> Option<(u64, Grip)> {
+    if chosen is .Some(i) && i < zones.len() { for h in zone_handles(zones[i]) { if h.0.distance(p) <= near { return .Some((i, h.1)) } } }
+    let i = zones.len()
+    while i > 0 { i -= 1; if zones[i].distance(p) <= 0.0 { return .Some((i, .Whole(p))) } }
+    .None
+}
+
+/// The zones of a table.
+pub fn zones_of(d: lab_core.Document, table: u64) -> Vec<lab_core.ZoneShape> { if d.platform(table) is .Some(p) && p.hole_grid is .Some(g) { [z.shape for z in g.exclusions] } else { [] } }
+
+/// Where a line of sight meets the top of a table, in the frame of the table.
+pub fn on_table(d: lab_core.Document, table: u64, from: math.DVec3, dir: math.DVec3) -> Option<math.DVec2> {
+    let .Some(pose) = d.platform_pose(table) else { return .None }
+    if dir.z.abs() < 1e-12 { return .None }
+    let t = (pose.0.z - from.z) / dir.z
+    if t <= 0.0 { return .None }
+    let q = math.DQuat.from_rotation_z(-pose.1).mul_vec3(from.add(dir.scale(t)).sub(pose.0))
+    .Some(math.DVec2.new(q.x, q.y))
+}
+
+/// The point of the room for a place on a table top.
+pub fn table_point(d: lab_core.Document, table: u64, p: math.DVec2) -> math.DVec3 {
+    let .Some(pose) = d.platform_pose(table) else { return math.DVec3.ZERO }
+    pose.0.add(math.DQuat.from_rotation_z(pose.1).mul_vec3(p.extend(0.0)))
+}

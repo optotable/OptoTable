@@ -1,0 +1,104 @@
+/// Menus: the titles of a menu bar, and a sheet of rows for an open menu or a right click.
+namespace lab_widgets
+
+/// Steps inside a menu or the palette.
+@derive(Copy, Eq)
+pub enum Step { Next, Back, First, Last, Left, Right, Take }
+
+/// A row of a menu: a line, words that only name a group, or something to choose with its keys.
+pub enum MenuRow { Line, Title(str), Item { label: str, keys: str, ready: bool } }
+
+/// Where a menu opens and how wide it is. It moves so far that it fits the window, but never over `top`.
+@derive(Copy)
+pub struct MenuPlace {
+    x: f32, y: f32, w: f32
+    top: f32 = 0.0
+    /// The height of a long menu that is moved with the wheel; its rows are all items. `off` is how far it is moved up.
+    high: Option<f32> = .None
+    off: f32 = 0.0
+}
+
+/// What the user does in a menu: takes a row by its number, moves with a key, types a letter, turns the wheel, or leaves.
+pub enum MenuEvent { Take(u64), Go(Step), Letter(str), Slide(f32), Away }
+
+/// The width of a title in the menu bar.
+pub fn title_w<Msg>(mut v: ui.View<Msg>, name: str) -> f32 { std.f32.ceil(v.measure_text(name, body())) + 20.0 }
+
+/// The titles of a menu bar, side by side with 4 points between them. With one menu open, the pointer opens the others.
+pub fn menu_titles<Msg>(mut v: ui.View<Msg>, t: Look, names: [str], open: Option<u64>, send: |u64| -> Msg) {
+    for i in 0..names.len() {
+        let on = open == .Some(i)
+        let st = v.style(ui.Style { bg: .Some(if on { t.control_hover } else { clear() }), hover_bg: .Some(t.control_hover), radius: 5.0 })
+        let w = title_w(mut v, names[i])
+        v.row(names[i], ui.Box { style: st, w: .Fixed(w), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v => ink_text(mut v, "label", names[i], 13.0, REGULAR, t.text) }
+        v.describe_label(names[i])
+        v.on_click(send(i))
+        if open.is_some() && !on { v.on_input_masked(ui.InputMask.of(.Move)) { move e => if e.kind is .Move { .Send(send(i)) } else { .Pass } } }
+        v.spacer("after $i", .Fixed(4.0), .Fixed(1.0))
+    }
+}
+
+/// An open menu over the whole window; `lit` is the row that the keys have reached.
+pub fn menu_sheet<Msg: Tips + std.Storable + std.Clone>(mut v: ui.View<Msg>, t: Look, rows: Vec<MenuRow>, lit: Option<u64>, at: MenuPlace, send: |MenuEvent| -> Msg) {
+    let w = at.w
+    let h: f32 = 8.0
+    for r in rows { h += if r is .Line { 9.0 } else { 28.0 } }
+    if at.high is .Some(x) { h = x + 8.0 }
+    let x = at.x.min(v.width() - w - 4.0).max(0.0)
+    let top = at.top
+    let y = at.y.min(v.height() - h - 4.0).max(top) - top
+    v.col("menu layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top } }) { mut v =>
+        v.stack("back", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+            v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(clear()) }), w: .Fill, h: .Fill })
+            v.on_click(send(.Away))
+            v.decorative()
+            v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+                let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 8.0, border_w: t.line, border: .Some(t.panel_border), pad: ui.Insets.all(4.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.35 })
+                v.col("menu", ui.Box { style: st, w: .Fixed(w), h: .Hug }) { mut v =>
+                    let takes: Vec<Msg> = [send(.Take(i)) for i in 0..rows.len()]
+                    if at.high.is_some() { long_list(mut v, "list", t, w - 8.0, h - 8.0, Vec.filled(rows.len(), 28.0f32), at.off, { y => send(.Slide(y)) }) { mut v, i => menu_row(mut v, t, rows[i], lit == .Some(i), i, w - 16.0, takes[i].clone()) } }
+                    else { for i in 0..rows.len() { menu_row(mut v, t, rows[i], lit == .Some(i), i, w - 8.0, takes[i].clone()) } }
+                    let none = ui.Mods {}
+                    for k in [(ui.KeyIn.Down, Step.Next), (.Up, .Back), (.Home, .First), (.End, .Last), (.Left, .Left), (.Right, .Right), (.Enter, .Take)] { v.key(k.0, none, send(.Go(k.1))) }
+                    v.key(.Escape, none, send(.Away))
+                    let letters = "abcdefghijklmnopqrstuvwxyz"
+                    for i in 0..letters.len() { for k in same_key(.Char { ch: letters.byte(i).to_u32() }) { v.key(k, none, send(.Letter(letters[i..i + 1].clone()))) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_row<Msg: Tips>(mut v: ui.View<Msg>, t: Look, r: MenuRow, lit: bool, i: u64, w: f32, move msg: Msg) {
+    if r is .Line {
+        v.col("r$i", ui.Box { h: .Fixed(9.0), pad: ui.Insets.xy(8.0, 4.0) }) { mut v => line_h(mut v, "line", t) }
+        return
+    }
+    if r is .Title(text) { v.row("r$i", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => ink_text(mut v, "label", text, 11.0, REGULAR, t.faint) }; return }
+    let .Item { label, keys, ready } = r else { return }
+    let st = v.style(ui.Style { bg: .Some(if lit { t.accent_soft } else { clear() }), hover_bg: if ready { .Some(t.accent_soft) } else { .None }, radius: 5.0 })
+    v.row("r$i", ui.Box { style: st, w: .Fixed(w), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        ink_text(mut v, "label", label, 13.0, REGULAR, if ready { t.text } else { t.faint })
+        v.spacer("free", .Fill, .Fixed(1.0))
+        if keys != "" { ink_text(mut v, "keys", keys, 11.0, REGULAR, if ready { t.soft } else { t.faint }) }
+    }
+    v.describe_label(label)
+    act(mut v, ready, false, "", move msg)
+}
+
+/// The signs that a key can bring: small and capital, for Caps Lock and Shift change it, and those of the Thai keyboard
+/// (Kedmanee) at the same place. The held keys tell the shortcuts apart.
+pub fn same_key(k: ui.KeyIn) -> Vec<ui.KeyIn> {
+    let .Char { ch } = k else { return [k] }
+    let out: Vec<ui.KeyIn> = [k]
+    if ch >= 'a' && ch <= 'z' { out.push(.Char { ch: ch - 32 }) }
+    let latin = "qwertyuiopasdfghjklzxcvbnm,?"
+    let thai = std.text.chars("ๆไำพะัีรนยฟหกดเ้่าสผปแอิืทมฝ")
+    let shifted = std.text.chars("๐\"ฎฑธํ๊ณฯญฤฆฏโฌ็๋ษศ()ฉฮฺ์?ฒฦ")
+    let at: u64 = 0
+    let place: Option<u64> = .None
+    for i in 0..latin.len() { if latin.byte(i).to_u32() == ch { place = .Some(i) } }
+    let .Some(p) = place else { return move out }
+    for all in [thai, shifted] { at = 0; for c in all { if at == p { let u: u32 = c; if u > 127 { out.push(.Char { ch: u }) } }; at += 1 } }
+    move out
+}

@@ -1,0 +1,20 @@
+/// Draws the scenes of `lab_render` on an NVIDIA card, by its driver alone. The library of the driver (nvcuda.dll on
+/// Windows, libcuda.so.1 on Linux) is looked for when the program runs, so a PC without it can start the program;
+/// nothing of NVIDIA is needed to build. The one C file, kernels.c, runs on the card and is here as finished code for
+/// it (kernels_ptx.blood).
+Package {
+    name: "lab_cuda"
+    version: "0.1.0"
+    src: "."
+    caps: [.Scheduler]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "lab_render", caps: [.Scheduler] }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [Dep { name: "lab_geom" }]
+    ffi: Ffi {
+        symbols: ["LoadLibraryExW", "GetProcAddress", "LocalAlloc", "RtlMoveMemory", "dlopen", "dlsym", "malloc", "memcpy", "@indirect"]
+        windows: Link { libs: ["kernel32", "ntdll"] }
+    }
+}

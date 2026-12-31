@@ -1,0 +1,31 @@
+/// One part alone, without room and tables: for the small pictures of the library, the connector wizard and the part box.
+namespace lab_view
+
+/// The number that the part has in its scene.
+pub const ALONE: u64 = 4000000000
+
+/// A scene with one part at the origin, and marks at some places of it: blue along z and red along x. `model` is
+/// the mesh of a CAD part.
+pub fn inspect_part(def: lab_core.PartDef, params: lab_core.Params, model: Option<view lab_render.Model>, marks: [lab_core.Frame]) -> Scene3 {
+    let s = Scene3 {}
+    add_part(mut s, def, params, model, math.DVec3.ZERO, math.DQuat.IDENTITY)
+    if marks.len() == 0 { return s }
+    let blue = s.view.stuff(lab_render.Stuff { color: BLUE, lit: false, tool: true })
+    let red = s.view.stuff(lab_render.Stuff { color: lab_render.rgb(255.0, 69.0, 58.0), lit: false, tool: true })
+    for f in marks {
+        for a in [(f.z, 12.0f64, blue), (f.x, 6.0, red)] {
+            let way = a.0.normalize_or_zero()
+            let turn = math.DQuat.from_rotation_arc(math.DVec3.Z, way)
+            s.view.add_mesh(lab_geom.cylinder_mesh(0.35, a.1, 8), f.origin.add(way.scale(a.1 / 2.0)), turn, lab_render.Face { dark: false, ..lab_render.like(a.2) }, false)
+            s.view.add_mesh(lab_geom.cylinder_mesh(0.9, 1.8, 8), f.origin.add(way.scale(a.1)), turn, lab_render.Face { dark: false, ..lab_render.like(a.2) }, false)
+        }
+    }
+    move s
+}
+
+/// Adds a part to such a scene.
+pub fn add_part(mut s: Scene3, def: lab_core.PartDef, params: lab_core.Params, model: Option<view lab_render.Model>, at: math.DVec3, turn: math.DQuat) {
+    if model is .Some(m) { s.view.add_model(m, at, turn, ALONE) } else if (try lab_parts.build(def, params)).ok() is .Some(look) {
+        for p in look.pieces { let k = s.view.stuff(finish_stuff(p.finish)); s.view.add_mesh(p.mesh, at, turn, lab_render.Face { node: ALONE.to_u32(), ..lab_render.like(k) }, true) }
+    } else { s.missing += 1 }
+}

@@ -1,0 +1,47 @@
+/// What one edit costs in a large room, with `lab_app --time-edit FILE`: the counterpart of LabSetup's big_room_speed.
+namespace lab_app
+
+/// Runs something three times and prints the shortest time.
+priv fn told(what: str, best: u64) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("  ${std.text.fmt_f64_fixed(best.to_f64() / 1000000.0, 2)} ms  $what") }
+
+pub fn State.time_edits(mut s: State) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let base = s.project.doc.nodes[0].id
+    for n in s.project.doc.nodes { if n.name == "S5 base" { base = n.id } }
+    s.picked = lab_core.Selection.of_nodes([base])
+    s.recalculate(.None)
+    let painter = lab_render.Painter {}
+    std.sys.Stdio.eprintln("${s.project.doc.nodes.len()} parts, ${s.scene.view.faces.len()} triangles")
+    let maker = PageMaker { all: lab_draw.symbols(), letters: s.letters.clone() }
+    let names = ["a whole edit", "a whole undo and redo", "a step of a drag", "a picture after an edit", "a picture of a turn", "a quick picture of a turn", "  who overlaps, whose beams", "  scene", "  copy of the document", "  problems", "  parts list", "  rows of the scene list", "  the page's parts", "  the page as text", "  the page's checks", "  the page as pixels", "a whole edit on the page", "an edit, until its page is there", "  beams of all lasers"]
+    for k in 0..names.len() {
+        let best: u64 = 0xFFFFFFFFFFFF
+        for i in 0..3u64 {
+            let from = std.perf.now_ns()
+            match k {
+                0 => { let n = s.project.doc.node(base); if n is .Some(m) { let to = m.position.add(math.DVec3.new(1.0, 0.0, 0.0)); let turn = m.rotation; s.edit(.SetPlacement { id: base, position: to, rotation: turn }) } }
+                1 => { run_action(mut s, "edit.undo"); run_action(mut s, "edit.redo") }
+                2 => { s.drag_round(i) }
+                3 => { s.rev += 1; painter.draw(s.scene.view, s.camera, shot(s, 1000, 700), s.rev, s.picked.nodes(), s.marked()) }
+                4 => { s.moving = false; painter.draw(s.scene.view, s.camera, shot(s, 1000, 700), s.rev, s.picked.nodes(), s.marked()) }
+                5 => { s.moving = true; painter.draw(s.scene.view, s.camera, shot(s, 1000, 700), s.rev, s.picked.nodes(), s.marked()); s.moving = false }
+                6 => s.follow()
+                7 => s.build()
+                8 => { let c = s.project.doc.clone(); assert c.nodes.len() == s.project.doc.nodes.len() }
+                9 => s.check()
+                10 => s.bom = lab_draw.bom_rows(s.project.doc, s.parts)
+                11 => s.list_parts()
+                12 => s.sheet = s.page_sheet()
+                13 => { s.page_due = false; s.ed.draw(s.sheet, s.all) }
+                14 => { let c = s.ed.checks(s.sheet); assert c.len() < 1000000 }
+                15 => { let text = s.page_picture(); let pic = svg_pixels(text, 1000, 700); assert pic.is_some() }
+                16 => { s.shown = .Diagram; s.page_beside = true; let n = s.project.doc.node(base); if n is .Some(m) { let to = m.position.add(math.DVec3.new(1.0, 0.0, 0.0)); let turn = m.rotation; s.edit(.SetPlacement { id: base, position: to, rotation: turn }) } }
+                17 => { let n = s.project.doc.node(base); if n is .Some(m) { let to = m.position.add(math.DVec3.new(1.0, 0.0, 0.0)); let turn = m.rotation; s.edit(.SetPlacement { id: base, position: to, rotation: turn }) }; if s.page_is_old() { let made = maker.make(s.page_job(1000, 700)); let new = s.take_page(mut made); assert new } else { let text = s.page_picture(); let pic = svg_pixels(text, 1000, 700); assert pic.is_some() } }
+                _ => s.recalculate(.None)
+            }
+            let took = std.perf.now_ns() - from
+            if took < best { best = took }
+        }
+        told(names[k], best)
+        if k == 2 { s.refresh() }
+    }
+}

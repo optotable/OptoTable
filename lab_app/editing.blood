@@ -1,0 +1,195 @@
+/// What is done with the selected parts: delete, copy, group, lock, and the arrow keys.
+namespace lab_app
+
+/// Makes one edit as one undo step and draws everything new. A refused edit leaves a message and gives false.
+pub fn State.edit_as(mut s: State, move command: lab_core.Command, label: str) -> bool {
+    try {
+        let _ = s.history.execute_labeled(mut s.project.doc, move command, label)?
+        s.message = label.clone()
+        s.refresh_edit()
+        true
+    } catch { lab_core.CommandError { text } => { s.trouble(text); false } }
+}
+
+/// Makes one edit of a table or the room, selects what it says and tells what happened to doors and windows.
+pub fn State.change(mut s: State, move c: lab_core.Change) -> bool {
+    let told = std.text.join([f.text() for f in c.fixes], " · ")
+    let next = c.select
+    let label = c.label.clone()
+    if !s.edit_as(move c.command, label) { return false }
+    if next is .Some(t) { s.picked = lab_core.Selection.of(t).kept(s.project.doc) }
+    if told != "" { s.say_undo(told) }
+    true
+}
+
+/// A button or a choice of the table and room panels, by its id.
+fn State.change_by(mut s: State, id: str) {
+    if id == "platform.delete" { delete_table(mut s); return }
+    if id.starts_with("room.door.") && id.ends_with(".wall") { s.open_layer(.Walls { door: (try std.num.parse_u64(id[10..id.len() - 5])).ok() ?? 0, x: s.spot.x, y: s.spot.y + 2.0 }); return }
+    let table = id.starts_with("platform.")
+    if !table || id.starts_with("platform.add.") { show(mut s, .Space) }
+    let what = id.replace("platform.zone.new_", "platform.zone.add_")
+    try {
+        let made = if table { lab_core.table_action(s.project.doc, s.table(), what)? } else { lab_core.room_action(s.project.doc, id)? }
+        if made is .Some(c) { let _ = s.change(move c) }
+    } catch { lab_core.CommandError { text } => s.trouble(text) }
+}
+
+/// Takes away the selected table, or the only one, with everything on it.
+pub fn delete_table(mut s: State) {
+    let d = s.project.doc
+    let id = if s.table() != 0 { s.table() } else if d.platforms.len() == 1 { d.platforms[0].id } else { return }
+    let .Some(p) = d.platform(id) else { return }
+    let name = p.name.clone()
+    let was = d.nodes.len()
+    if !s.edit_as(lab_core.remove_platform_command(d, id), "Delete Platform") { return }
+    let gone = was - s.project.doc.nodes.len()
+    s.say_undo(if gone == 0 { "Deleted $name" } else if gone == 1 { "Deleted $name and 1 part" } else { "Deleted $name and $gone parts" })
+}
+
+/// Makes the pasted corners the outline of the room or of the selected table. The sheet stays when it cannot.
+fn State.use_pasted(mut s: State) {
+    let .Paste { room } = s.layer else { return }
+    try {
+        let c = lab_core.paste_corners(s.project.doc, if room { 0 } else { s.table() }, s.pasted, s.unit)?
+        s.layer = .None
+        let _ = s.change(move c)
+    } catch { lab_core.CommandError { text } => s.pasted_why = text }
+}
+
+/// The table with what it stands on, and the room, as boxes for the camera.
+fn State.table_box(s: State, id: u64) -> (math.DVec3, math.DVec3) {
+    let .Some(p) = s.project.doc.platform(id) else { return (math.DVec3.ZERO, math.DVec3.ZERO) }
+    let b = s.project.doc.platform_footprint(p)
+    let top = if s.project.doc.platform_pose(id) is .Some(q) { q.0.z } else { p.top_height }
+    // Legs reach down to the floor.
+    let low = match p.support { .Legs { .. } | .Isolators { .. } => 0.0, _ => top - p.thickness }
+    (b.0.extend(low), b.1.extend(top))
+}
+fn State.room_box(s: State) -> (math.DVec3, math.DVec3) { let r = s.project.doc.room; let b = lab_geom.bounds(r.outline); let t = math.DVec2.new(r.wall_thickness, r.wall_thickness); (b.0.sub(t).extend(0.0), b.1.add(t).extend(r.wall_height)) }
+
+/// Everything for "Frame all": the tables with their legs and all parts, or the empty room.
+fn State.whole_box(s: State) -> (math.DVec3, math.DVec3) {
+    if s.project.doc.platforms.len() == 0 { return s.room_box() }
+    let b = s.scene.view.bounds_of([])
+    for p in s.project.doc.platforms { let q = s.table_box(p.id); b.0 = b.0.min(q.0); b.1 = b.1.max(q.1) }
+    b
+}
+
+fn State.edit(mut s: State, move command: lab_core.Command) {
+    let label = command.label(s.project.doc)
+    let _ = s.edit_as(move command, label)
+}
+
+pub fn some_parts(n: u64, name: str) -> str { if n == 1 { name.clone() } else { "$n parts" } }
+
+pub fn State.name_of(s: State, id: u64) -> str { if s.project.doc.node(id) is .Some(n) { n.name.clone() } else { "" } }
+
+/// The selected parts in words: a name, or how many.
+pub fn State.selected_text(s: State) -> str { some_parts(s.picked.nodes().len(), s.name_of(s.selected())) }
+
+pub fn delete_selected(mut s: State) { if s.table() != 0 { delete_table(mut s); return }; let c = lab_core.remove_nodes_command(s.project.doc, s.picked.nodes()); s.edit(move c) }
+
+pub fn copy_selected(mut s: State) {
+    s.clip = lab_core.copy_nodes(s.project.doc, s.picked.nodes())
+    s.message = "Copied ${some_parts(s.clip.len(), if s.clip.len() > 0 { s.clip[0].name } else { "" })}."
+}
+
+pub fn cut_selected(mut s: State) {
+    copy_selected(mut s)
+    let c = lab_core.cut_nodes(s.project.doc, s.picked.nodes())
+    let _ = s.edit_as(move c, "Cut")
+}
+
+/// Adds what was copied, or the selected parts once more, and selects the new ones.
+priv fn add_copies(mut s: State, from: [lab_core.Node], move made: Option<(lab_core.Command, Vec<u64>)>, label: str) {
+    let .Some(p) = made else { return }
+    let lost = if p.0 is .PlaceAssembly { nodes } { lab_core.given_up(from, nodes) } else { 0 }
+    if !s.edit_as(move p.0, label) { return }
+    s.picked = lab_core.Selection.of_nodes(p.1)
+    if lost > 0 { s.say_undo("$label: the copy is free of ${if lost == 1 { "1 constraint that holds" } else { "$lost constraints that hold" }} the first part in its place.") }
+}
+
+pub fn paste(mut s: State) { let made = lab_core.paste_nodes(s.project.doc, s.clip); add_copies(mut s, s.clip.clone(), move made, "Paste") }
+
+pub fn duplicate_selected(mut s: State) { let made = lab_core.duplicate_nodes(s.project.doc, s.picked.nodes()); add_copies(mut s, lab_core.copy_nodes(s.project.doc, s.picked.nodes()), move made, "Duplicate") }
+
+pub fn group_selected(mut s: State) {
+    let ids = s.picked.nodes()
+    let why = lab_core.why_not_grouped(s.project.doc, ids)
+    if why != "" { s.trouble(why); return }
+    let c = lab_core.group_nodes(s.project.doc, ids)
+    if s.edit_as(move c, "Group") { s.picked = lab_core.Selection.of_nodes(s.project.doc.chain_roots(ids)) }
+}
+
+/// The group that the selected part is in; 0 for none.
+pub fn State.group(s: State) -> u64 { if s.selected() == 0 { 0 } else { s.project.doc.group_of(s.project.doc.chain_root(s.selected())) ?? 0 } }
+
+pub fn ungroup_selected(mut s: State) { let g = s.group(); if g != 0 { let _ = s.edit_as(lab_core.ungroup(g), "Ungroup") } }
+
+/// Locks the selected parts, or frees them.
+pub fn toggle_lock(mut s: State) {
+    let locked = if s.project.doc.node(s.selected()) is .Some(n) { !n.locked } else { return }
+    let all: Vec<lab_core.Command> = [.SetLocked { id, locked } for id in s.picked.nodes()]
+    s.edit(.Batch(move all))
+}
+
+/// Turns the selected parts, each stack around its own bottom part.
+fn turn(mut s: State, degrees: f64) { nudge(mut s, .Turn { degrees }) }
+
+/// Moves the selected parts by one step. Steps that follow each other are one undo step.
+pub fn nudge(mut s: State, how: lab_mates.Nudge) {
+    let turns = how is .Turn { .. }
+    let label = "${if turns { "Rotate" } else { "Move" }} ${s.selected_text()}"
+    try {
+        let c = lab_mates.nudge(s.project.doc, s.picked.nodes(), how)?
+        if turns { let _ = s.history.execute_labeled(mut s.project.doc, move c, label)? } else { let _ = s.history.execute_coalescing(mut s.project.doc, move c, label, "nudge ${s.selected()}")? }
+        s.message = move label
+        s.refresh_edit()
+    } catch { lab_core.CommandError { text } => s.trouble(text) }
+}
+
+/// An arrow key. With a part selected in the 3D view it moves the part: by a hole, five holes with Shift, or
+/// a millimetre with Alt. In the scene list, or with nothing selected, up and down step through the list.
+pub fn arrow(mut s: State, x: i64, y: i64, mods: ui.Mods) {
+    if s.shown == .Space && s.selected() != 0 && !s.in_list {
+        let k: i64 = if mods.shift { 5 } else { 1 }
+        nudge(mut s, if mods.opt { .Fine { x: x.to_f64(), y: y.to_f64() } } else { .Step { x: x * k, y: y * k } })
+    } else if y != 0 && !mods.shift && !mods.opt { s.walk(y < 0) }
+}
+
+/// The selected parts with everything that stands on them, for the outline in 3D.
+pub fn State.marked(s: State) -> Vec<u64> {
+    let out: Vec<u64> = s.picked.nodes()
+    for id in s.picked.nodes() { for x in s.project.doc.descendants(id) { if !out.contains(x) { out.push(x) } } }
+    move out
+}
+
+/// Hides parts, or shows them again when all are hidden.
+pub fn hide_parts(mut s: State, ids: Vec<u64>) {
+    s.veil.hidden = lab_view.toggle_hidden(s.veil.hidden, ids)
+    s.build()
+    s.message = if ids.len() == 0 { "All hidden parts are shown." } else if s.veil.hidden.contains(ids[0]) { "Hidden: ${some_parts(ids.len(), s.name_of(ids[0]))}." } else { "Shown: ${some_parts(ids.len(), s.name_of(ids[0]))}." }
+}
+
+/// The eye of a row: hides the part with the mounts and posts that the row stands for.
+pub fn hide_row(mut s: State, id: u64) {
+    let ids: Vec<u64> = [id]
+    if !s.show_mounts { for n in s.project.doc.nodes { if n.id != id && s.owner_of(n.id) == id { ids.push(n.id) } } }
+    hide_parts(mut s, ids)
+}
+
+/// Isolation, which a second click ends, everything again, and the walls.
+priv fn change_veil(mut s: State, id: str) {
+    show(mut s, .Space)
+    match id {
+        "view.isolate_selection" => { s.veil.only = if s.veil.only.len() > 0 { [] } else { s.picked.nodes() }; s.veil.plate = 0 }
+        "view.isolate" => { s.veil.plate = if s.veil.plate != 0 { 0 } else { s.table() }; s.veil.only = [] }
+        "view.walls" => { let on = !s.veil.no_walls; lab_view.hide_walls(mut s.veil, on) }
+        _ => lab_view.show_all(mut s.veil)
+    }
+    s.build()
+}
+
+/// Shows only the picture with its bar, or everything again.
+pub fn focus_mode(mut s: State, on: bool) { s.focus = on; s.repage() }

@@ -1,0 +1,13 @@
+Package {
+    name: "lab_live"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_draw" }
+        Dep { name: "math", source: .Blood }
+    ]
+}

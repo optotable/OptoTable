@@ -1,0 +1,268 @@
+/// Every way that a beam can go from its laser, one for each choice at a splitter, the list of them, and how thick
+/// the beam is along one of them.
+namespace lab_draw
+
+/// Points in each piece of beam, besides its ends and its waist.
+priv const SAMPLES: u64 = 32
+/// More ways than this are not listed: between two mirrors a beam can split without end.
+pub const MAX_PATHS: u64 = 64
+
+/// The pieces that go on where piece `j` ends; more than one behind a splitter.
+pub fn beams_after(t: lab_optics.Trace, j: u64) -> Vec<u64> {
+    if t.segments[j].hit.is_none() { return [] }
+    [m for m in j + 1..t.segments.len() if t.joins(j, m)]
+}
+
+priv fn first_pieces(t: lab_optics.Trace) -> Vec<u64> { [i for i in 0..t.segments.len() if t.chain_to(i).len() == 1] }
+
+/// Every whole way, from the laser to the end, as numbers of pieces.
+pub fn beam_paths(t: lab_optics.Trace) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for r in first_pieces(t) {
+        let open: Vec<Vec<u64>> = [[r]]
+        while (try open.pop()).ok() is .Some(p) {
+            if out.len() >= MAX_PATHS { return move out }
+            let next = beams_after(t, p[p.len() - 1])
+            if next.len() == 0 { out.push(move p); continue }
+            // Backwards, so that the first beam comes out first.
+            next.reverse()
+            for k in next { let q = p.clone(); q.push(k); open.push(move q) }
+        }
+    }
+    move out
+}
+
+/// A way by its laser and what each piece ends on, so that it is found again after an edit.
+pub fn path_key_of(t: lab_optics.Trace, way: [u64]) -> str {
+    if way.len() == 0 { return "" }
+    let ends: Vec<str> = []
+    for i in way { ends.push(if t.segments[i].hit is .Some(h) { "${h.node}${h.port}" } else { "x" }) }
+    "${t.segments[way[0]].source}:${std.text.join(ends, ",")}"
+}
+
+/// The way with most light through piece `i`.
+pub fn strongest_through(t: lab_optics.Trace, i: u64) -> Vec<u64> {
+    let way = t.chain_to(i)
+    for k in t.chain_from(i) { if k != i { way.push(k) } }
+    move way
+}
+
+priv fn part_name(d: lab_core.Document, id: u64) -> str { if d.node(id) is .Some(n) { n.name.clone() } else { "optic" } }
+fn f0(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 0) }
+
+/// "lin 45°", "circ R", "ell 30°".
+pub fn pol_short(s: lab_optics.Segment) -> str {
+    let p = s.polarization()
+    let turn = f0(p.azimuth_deg.round().rem_euclid(180.0))
+    if p.ellipticity_deg.abs() > 44.5 { if p.ellipticity_deg > 0.0 { "circ R" } else { "circ L" } } else if p.ellipticity_deg.abs() < 0.5 { "lin $turn°" } else { "ell $turn°" }
+}
+
+/// "25 %", or "< 1 %" for a trace of light.
+pub fn percent(share: f64) -> str { if share > 0.0 && share < 0.005 { "< 1 %" } else { "${f0(share * 100.0)} %" } }
+
+priv fn port_of(ports: [lab_optics.Port], hit: Option<lab_optics.Hit>) -> Option<u64> { if hit is .Some(h) { lab_optics.find_port(ports, h.node, h.port) } else { .None } }
+
+/// Which way out of a splitter the beam takes from piece `a` to piece `b`: "T" or "R", with "p" or "s" at a
+/// polarizing one, and the order at an AOM.
+pub fn splitter_side(t: lab_optics.Trace, ports: [lab_optics.Port], a: u64, b: u64) -> (str, str) {
+    let straight = seg_dir(t.segments[a]).dot(seg_dir(t.segments[b])) > 0.999
+    let side = if straight { "T" } else { "R" }
+    let .Some(i) = port_of(ports, t.segments[a].hit) else { return (side, "") }
+    match ports[i].kind { .Pbs => (side, if straight { "p" } else { "s" }), .Aom => (if straight { "0th" } else { "1st" }, ""), _ => (side, "") }
+}
+
+priv fn source_power(t: lab_optics.Trace, way: [u64]) -> f64 { (if way.len() > 0 { t.segments[way[0]].power } else { 1.0 }).max(1e-12) }
+
+priv fn side_text(t: lab_optics.Trace, ports: [lab_optics.Port], a: u64, b: u64, full: f64) -> str {
+    let s = splitter_side(t, ports, a, b)
+    "${s.0}${if s.1 == "" { "" } else { " · ${s.1}" }} · ${percent(t.segments[b].power / full)}"
+}
+
+/// An optic on the way. `kind` is none for the part that stops the beam.
+pub struct PathOptic { z: f64, node: u64, label: str, kind: Option<lab_optics.PortKind>, aperture: f64 = 0.0, diameter: f64 }
+
+/// How much of the opening the beam fills; 0 for lasers and stops, which cut nothing off.
+pub fn PathOptic.fill(o: PathOptic) -> f64 { if o.aperture <= 0.0 || o.kind == .Some(.Source) || o.kind == .Some(.Stop) { 0.0 } else { o.diameter / o.aperture } }
+
+@derive(Copy, Eq)
+pub struct PathWaist { z: f64, w0: f64, zr: f64 }
+/// The other way out of a splitter, and the way to change to.
+pub struct PathStub { z: f64, text: str, key: str }
+/// A stretch with the same power and polarization.
+pub struct PowerRun { z0: f64, z1: f64, share: f64, pol: str }
+
+/// One way with the thickness of the beam: points of the way from the laser and the 1/e² radius there, in mm.
+pub struct PathView {
+    key: str
+    source: u64
+    pieces: Vec<u64>
+    points: Vec<math.DVec2> = []
+    optics: Vec<PathOptic> = []
+    waists: Vec<PathWaist> = []
+    stubs: Vec<PathStub> = []
+    power: Vec<PowerRun> = []
+    /// Where the beam turns back on itself: the next pass begins.
+    passes: Vec<f64> = []
+    length: f64
+    title: str
+    wavelength_nm: f64
+}
+
+pub fn PathView.max_radius(v: PathView) -> f64 { let w: f64 = 0.0; for p in v.points { w = w.max(p.y) }; w }
+
+/// The optic that the beam fills most.
+pub fn PathView.tightest(v: PathView) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..v.optics.len() { if v.optics[i].fill() > 0.0 && (best is .None || (best is .Some(b) && v.optics[i].fill() >= v.optics[b].fill())) { best = .Some(i) } }
+    best
+}
+
+pub fn beam_profile(d: lab_core.Document, t: lab_optics.Trace, ports: [lab_optics.Port], way: [u64]) -> Option<PathView> {
+    if way.len() == 0 { return .None }
+    let first = way[0]
+    let laser = t.segments[first].source
+    let full = source_power(t, way)
+    let v = PathView { key: path_key_of(t, way), source: laser, pieces: way.to_vec(), length: t.path_length(way[way.len() - 1]), title: part_name(d, laser), wavelength_nm: t.segments[first].wavelength_nm }
+    let exit = ports.find_index { p => p.node == laser && p.kind == .Source }
+    v.optics.push(PathOptic { z: 0.0, node: laser, label: part_name(d, laser), kind: .Some(.Source), aperture: if exit is .Some(i) { 2.0 * ports[i].radius } else { 0.0 }, diameter: 2.0 * t.segments[first].w_start })
+    for n in 0..way.len() {
+        let i = way[n]
+        let s = t.segments[i].clone()
+        let far = seg_length(s)
+        let dir = seg_dir(s)
+        let at: Vec<f64> = [far * k.to_f64() / SAMPLES.to_f64() for k in 0..SAMPLES + 1]
+        if s.waist is .Some(w) {
+            let x = w.0.sub(s.start).dot(dir).clamp(0.0, far)
+            let k: u64 = 0
+            while k < at.len() && at[k] <= x { k += 1 }
+            let _ = try at.insert(k, x)
+            let z = s.path_start + x
+            if v.waists.all({ o => (o.z - z).abs() > 1e-3 }) { v.waists.push(PathWaist { z, w0: w.1, zr: s.q_im }) }
+        }
+        for x in at { v.points.push(math.DVec2.new(s.path_start + x, s.w_at(s.start.add(dir.scale(x))))) }
+        let end = s.path_start + far
+        let share = s.power / full
+        let pol = pol_short(s)
+        let last = v.power.len()
+        if last > 0 && (v.power[last - 1].share - share).abs() < 0.005 && v.power[last - 1].pol == pol { v.power[last - 1].z1 = end } else { v.power.push(PowerRun { z0: s.path_start, z1: end, share, pol }) }
+        let next: Option<u64> = if n + 1 < way.len() { .Some(way[n + 1]) } else { .None }
+        if next is .Some(m) && dir.dot(seg_dir(t.segments[m])) < -0.95 { v.passes.push(end) }
+        let kids = beams_after(t, i)
+        let p = port_of(ports, s.hit)
+        let open: f64 = if p is .Some(k) { 2.0 * ports[k].radius } else { 0.0 }
+        let kind: Option<lab_optics.PortKind> = if p is .Some(k) { .Some(ports[k].kind) } else { .None }
+        if s.hit is .Some(h) {
+            let label = part_name(d, h.node)
+            if kids.len() > 1 && next is .Some(m) { label = "$label (${splitter_side(t, ports, i, m).0})" }
+            v.title.push(" → $label")
+            v.optics.push(PathOptic { z: end, node: h.node, label, kind, aperture: open, diameter: 2.0 * s.w_end })
+        } else if s.blocked != 0 {
+            let label = "end · ${part_name(d, s.blocked)}"
+            v.title.push(" → $label")
+            v.optics.push(PathOptic { z: end, node: s.blocked, label, kind, aperture: open, diameter: 2.0 * s.w_end })
+        }
+        for k in kids {
+            if next == .Some(k) { continue }
+            let other: Vec<u64> = [way[j] for j in 0..n + 1]
+            for x in t.chain_from(k) { other.push(x) }
+            let goes = if t.segments[k].hit is .Some(h) { part_name(d, h.node) } else { "open end" }
+            v.stubs.push(PathStub { z: end, text: "${side_text(t, ports, i, k, full)} → $goes", key: path_key_of(t, other) })
+        }
+    }
+    v.title.push(" · ${f0(v.length)} mm")
+    .Some(move v)
+}
+
+/// The beam at one place of a way: `r` is the radius of its wave fronts, endless at a waist.
+@derive(Copy)
+pub struct PathReading { at: math.DVec3, w: f64, r: f64, share: f64, pass: u64 }
+
+pub fn PathView.reading(v: PathView, t: lab_optics.Trace, z: f64) -> Option<PathReading> {
+    for i in v.pieces {
+        let from = t.segments[i].path_start
+        let far = seg_length(t.segments[i])
+        if z < from - 1e-9 || z > from + far + 1e-9 { continue }
+        let x = (z - from).clamp(0.0, far)
+        let at = t.segments[i].start.add(seg_dir(t.segments[i]).scale(x))
+        let re = t.segments[i].q_re + x
+        let zr = t.segments[i].q_im
+        let pass: u64 = 1
+        for p in v.passes { if p < z - 1e-9 { pass += 1 } }
+        return .Some(PathReading { at, w: t.segments[i].w_at(at), r: if re.abs() < 1e-9 { std.f64.INFINITY } else { re + zr * zr / re }, share: t.segments[i].power / source_power(t, v.pieces), pass })
+    }
+    .None
+}
+
+/// How far along the way a point of the room lies; none when it is not on the beam.
+pub fn PathView.z_of(v: PathView, t: lab_optics.Trace, at: math.DVec3) -> Option<f64> {
+    let best: Option<(f64, f64)> = .None
+    for i in v.pieces {
+        let from = t.segments[i].start
+        let dir = seg_dir(t.segments[i])
+        let x = at.sub(from).dot(dir).clamp(0.0, seg_length(t.segments[i]))
+        let off = at.distance(from.add(dir.scale(x)))
+        if off > lab_optics.PROBE_TOL_MM || (best is .Some(b) && b.0 <= off) { continue }
+        best = .Some((off, t.segments[i].path_start + x))
+    }
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum PathRowKind { Source, Branch, Leaf }
+
+/// One line of the list of ways. `key` is that of a way for a leaf, else that of the fold.
+pub struct PathRow { level: u64, kind: PathRowKind, text: str, detail: str, key: str, source: u64, folded: bool = false, weak: bool = false }
+
+/// The list: each laser, then a line for each stretch up to a splitter, down to the ends.
+pub fn path_rows(d: lab_core.Document, t: lab_optics.Trace, ports: [lab_optics.Port], folded: Vec<str>) -> Vec<PathRow> {
+    let out: Vec<PathRow> = []
+    let room = MAX_PATHS * 4
+    for r in first_pieces(t) {
+        let laser = t.segments[r].source
+        let key = "src:$laser"
+        let shut = folded.contains(key)
+        out.push(PathRow { level: 0, kind: .Source, text: part_name(d, laser), detail: "${f0(t.segments[r].wavelength_nm)} nm", key, source: laser, folded: shut })
+        if !shut { add_stretch(d, t, ports, folded, mut out, mut room, [r], 1) }
+    }
+    move out
+}
+
+/// The stretch that begins with the last piece of `way`, down to its end or the next splitter.
+priv fn add_stretch(d: lab_core.Document, t: lab_optics.Trace, ports: [lab_optics.Port], folded: Vec<str>, mut out: Vec<PathRow>, mut room: u64, move way: Vec<u64>, level: u64) {
+    if room == 0 { return }
+    room -= 1
+    let full = source_power(t, way)
+    let from = way.len() - 1
+    let words: Vec<str> = []
+    if from > 0 { words.push(side_text(t, ports, way[from - 1], way[from], full)) }
+    let kids = beams_after(t, way[from])
+    while kids.len() == 1 { way.push(kids[0]); kids = beams_after(t, way[way.len() - 1]) }
+    let last = way[way.len() - 1]
+    let names: Vec<str> = []
+    for n in from..way.len() {
+        if t.segments[way[n]].hit is .Some(h) { let name = part_name(d, h.node); if names.len() == 0 || names[names.len() - 1] != name { names.push(move name) } }
+    }
+    if kids.len() == 0 && t.segments[last].hit.is_none() { names.push(if t.segments[last].blocked != 0 { "end · ${part_name(d, t.segments[last].blocked)}" } else { "open end" }) }
+    if names.len() > 0 { words.push(std.text.join(names, " → ")) }
+    let text = std.text.join([w.clone() for w in words if w != ""], " → ")
+    let key = path_key_of(t, way)
+    let laser = t.segments[way[0]].source
+    let weak = t.segments[last].power / full < 0.005
+    if kids.len() == 0 { out.push(PathRow { level, kind: .Leaf, text, detail: "${f0(t.path_length(last))} mm", key, source: laser, weak }); return }
+    let fold = "b:$key"
+    let shut = folded.contains(fold)
+    out.push(PathRow { level, kind: .Branch, text, detail: "${count_ends(t, last)} paths", key: fold, source: laser, folded: shut, weak })
+    if shut { return }
+    for k in kids { let next = way.clone(); next.push(k); add_stretch(d, t, ports, folded, mut out, mut room, move next, level + 1) }
+}
+
+priv fn count_ends(t: lab_optics.Trace, i: u64) -> u64 {
+    let open: Vec<u64> = [i]
+    let n: u64 = 0
+    while n < MAX_PATHS && (try open.pop()).ok() is .Some(j) {
+        let kids = beams_after(t, j)
+        if kids.len() == 0 { n += 1 }
+        for k in kids { open.push(k) }
+    }
+    n
+}

@@ -1,0 +1,889 @@
+namespace lab_app
+
+/// Asks for STEP files; none when the user closes the dialog.
+priv fn choose_steps(title: str) -> Vec<str> needs { lab_dialogs.Host } fails { lab_dialogs.Error } {
+    let found = lab_dialogs.Host.open_files(lab_dialogs.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: ["step", "stp"], allows_multiple: true })?
+    if found is .Some(list) { [lab_system.plain(p) for p in list] } else { [] }
+}
+
+/// Asks for a project file. None when the user closes the dialog.
+pub fn choose_file(title: str) -> Option<str> needs { lab_dialogs.Host } fails { lab_dialogs.Error } {
+    let found = lab_dialogs.Host.open_files(lab_dialogs.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: ["labsetup"] })?
+    if found is .Some(list) && list.len() > 0 { .Some(list[0].clone()) } else { .None }
+}
+
+fn choose_name(title: str, name: str, kind: str) -> Option<str> needs { lab_dialogs.Host } fails { lab_dialogs.Error } {
+    let .Some(path) = lab_dialogs.Host.save_file(lab_dialogs.SaveFileOptions { title: .Some(title.clone()), default_name: .Some("$name.$kind"), allowed_extensions: [kind.clone()] })? else { return .None }
+    if std.text.lower(path).ends_with(".$kind") { .Some(path.clone()) } else { .Some("$path.$kind") }
+}
+
+/// Opens a project file. When it cannot be read, the old project stays and a sheet says why.
+pub fn open_path(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } { s.start_open(path); s.settle() }
+
+/// Asks where to put a text file and writes it. Tells what happened in the message.
+pub fn save_text(mut s: State, title: str, kind: str, text: str) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let .Some(path) = choose_name(title, file_name(s.project.doc.name), kind)? else { return }
+        lab_file.write_whole(path, std.bytes.of_str(text))?
+        s.say("Written: $path")
+    } catch { lab_file.FileError { text: why } => s.trouble(why), e => s.trouble(lab_dialogs.trouble(e)) }
+}
+
+/// Writes a file that is named after the project, and tells its name.
+priv fn export_as(mut s: State, title: str, tail: str, kind: str, text: str, why: str) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let .Some(path) = choose_name(title, "${file_name(project_name(s))}$tail", kind)? else { return }
+        lab_file.write_whole(path, std.bytes.of_str(text))?
+        s.say("Exported ${std.path.file_name(lab_system.plain(path)) ?? path}")
+    } catch { lab_file.FileError { text: _ } => s.trouble(why), e => s.trouble(lab_dialogs.trouble(e)) }
+}
+
+/// Compares the open project with a saved one, which is only read.
+pub fn compare_file(mut s: State, path: str) needs { std.sys.Fs } {
+    try {
+        let p = lab_file.open(path)?
+        let parts = std.text.split(lab_system.plain(path), "/")
+        let name = parts[parts.len() - 1].replace(".labsetup", "")
+        s.compare_with(p.doc, name)
+    } catch { lab_file.FileError { text } => s.trouble("Couldn't compare: $text") }
+}
+
+/// Asks for a project file, beginning in the folder used last.
+priv fn choose_project(s: State) -> Option<str> needs { lab_dialogs.Host } fails { lab_dialogs.Error } {
+    let found = lab_dialogs.Host.open_files(lab_dialogs.OpenFileOptions { title: .Some("Open an OptoTable project"), directory: s.first_dir(), allowed_extensions: ["labsetup", "json"] })?
+    if found is .Some(list) && list.len() > 0 { .Some(lab_system.plain(list[0])) } else { .None }
+}
+
+/// Asks where to save the project: a file, or the name of a new folder.
+priv fn choose_place(s: State, folder: bool) -> Option<str> needs { lab_dialogs.Host } fails { lab_dialogs.Error } {
+    let name = file_name(project_name(s))
+    let kinds: Vec<str> = if folder { [] } else { ["labsetup"] }
+    let opts = lab_dialogs.SaveFileOptions { title: .Some(if folder { "Save as Folder" } else { "Save the project" }), directory: s.first_dir(), default_name: .Some(if folder { name } else { "$name.labsetup" }), allowed_extensions: move kinds }
+    let .Some(got) = lab_dialogs.Host.save_file(opts)? else { return .None }
+    let path = lab_system.plain(got)
+    let typed = std.text.lower(path).ends_with(".labsetup")
+    if folder { .Some(if typed { path[0..path.len() - 9].clone() } else { path }) } else { .Some(if typed { path } else { "$path.labsetup" }) }
+}
+
+/// A project name without the signs that Windows refuses in file names.
+priv fn file_name(name: str) -> str {
+    let out = name.clone()
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(c, "-") }
+    if out.trim() == "" { "project" } else { move out }
+}
+
+/// Adds the outline of a DXF drawing as a new custom platform, and looks at it.
+pub fn import_dxf(mut s: State, path: str) needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { s.trouble("Couldn't read DXF: ${lab_import.stem_of(path)} is not there or is not a text file."); return }
+    try {
+        let o = lab_draw.outline_from_dxf(text)?
+        let name = lab_import.stem_of(path)
+        let id = s.project.doc.next_id
+        if !s.edit_as(lab_draw.add_dxf_platform(s.project.doc, o, name)?, "Import DXF Platform") { return }
+        show(mut s, .Space)
+        s.picked = lab_core.Selection.of(.Platform(id))
+        run_action(mut s, "view.frame_selection")
+        let note = if o.notes.len() > 0 { " (${o.notes[0]})" } else { "" }
+        let cuts = if o.zones.len() > 0 { ", ${o.zones.len()} cut-out(s)" } else { "" }
+        s.say_undo("Imported DXF platform (${std.text.fmt_f64_fixed(o.size.x, 0)} × ${std.text.fmt_f64_fixed(o.size.y, 0)} mm$cuts)$note")
+    } catch { lab_draw.DxfError { text: why } => s.trouble(why) }
+}
+
+/// Runs the actions that open or write files. False when the action is not one of them.
+priv fn file_action(mut s: State, id: str) -> bool needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match id {
+        "file.new" => { s.put(lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive }); s.clear_kept(); s.say("New project.") }
+        "file.open_demo" => { s.put(lab_file.Project { doc: lab_core.demo_document(), path: "", format: .Archive }); s.clear_kept(); s.say("The demo project.") }
+        "file.open" => {
+            try { if choose_project(s)? is .Some(path) { s.start_open(path) } else { s.wish_ended("cancelled") } } catch { e => { s.wish_ended("failed"); s.trouble(lab_dialogs.trouble(e)) } }
+        }
+        "file.save" | "file.save_as" | "file.save_folder" => {
+            if id == "file.save" && s.project.path != "" {
+                let path = s.project.path.clone()
+                let format = s.project.format
+                s.start_save(path, format, false)
+            } else {
+                let folder = id == "file.save_folder"
+                let to = try { choose_place(s, folder)? } catch { e => { s.trouble(lab_dialogs.trouble(e)); .None } }
+                // A closed file window also ends what the project was saved for.
+                if to is .Some(path) { s.start_save(path, if folder { .Folder } else { .Archive }, true) } else { s.filing.then = ""; s.wish_ended("cancelled") }
+            }
+        }
+        "file.start_page" => s.open_start(true, "")
+        "note.ok" => {}
+        "note.overwrite" => { let path = s.project.path.clone(); let format = s.project.format; s.start_save(path, format, true) }
+        "note.restore" | "note.discard" | "note.later" => s.answer_recovery(id)
+        "app.settings" => s.open_settings()
+        "agents.connect" => s.connect_agents()
+        "help.changelog" => { let p = changelog(s.library); s.layer = .Page(p) }
+        "app.check_updates" => s.check_release(true)
+        "update.page" => { s.layer = .None; if (try lab_dialogs.Host.open_url(RELEASE_PAGE)).ok().is_none() { s.trouble("The page could not be opened: $RELEASE_PAGE") } }
+        "bug.report" => if (try lab_dialogs.Host.open_url(bug_page())).ok().is_none() { s.trouble("The page could not be opened: ${bug_page()}") }
+        "import.step" => { try { let f = choose_steps("Import a STEP file")?; s.take_files(f) } catch { e => s.trouble(lab_dialogs.trouble(e)) } }
+        "import.step_insert" => { try { let f = choose_steps("Insert a STEP file")?; show(mut s, .Space); let m = s.middle(); if f.len() > 0 { insert_steps(mut s, f, m.0, m.1, 120.0) } } catch { e => s.trouble(lab_dialogs.trouble(e)) } }
+        "library.import_folder" => {
+            try { if lab_dialogs.Host.open_files(lab_dialogs.OpenFileOptions { title: .Some("Import a folder of STEP files"), can_choose_files: false, can_choose_directories: true })? is .Some(l) && l.len() > 0 { import_folder(mut s, l[0]) } } catch { e => s.trouble(lab_dialogs.trouble(e)) }
+        }
+        "platform.import_dxf" => {
+            try { if lab_dialogs.Host.open_files(lab_dialogs.OpenFileOptions { title: .Some("Import a platform outline"), allowed_extensions: ["dxf"] })? is .Some(l) && l.len() > 0 { import_dxf(mut s, l[0]) } } catch { e => s.trouble(lab_dialogs.trouble(e)) }
+        }
+        "file.new_diagram" => { s.put(lab_file.Project { doc: lab_core.new_diagram(), path: "", format: .Archive }); s.clear_kept(); show_tab(mut s, "symbols"); s.message = "New 2D diagram." }
+        "set.png.go" => {
+            let .Some(size) = png_size(s.png) else { s.png_why = "Width and height must be 16 to 8192 pixels."; return true }
+            let page = s.shown == .Diagram
+            s.layer = .None
+            try { if choose_name("Export PNG", file_name(project_name(s)), "png")? is .Some(path) { s.png_to = .Some(PngOrder { path, wide: size.0, high: size.1, page }) } } catch { e => s.trouble(lab_dialogs.trouble(e)) }
+        }
+        "set.svg.go" => {
+            // Back to the sheet when the file dialog is closed.
+            try {
+                let .Some(path) = choose_name("Export SVG", file_name(project_name(s)), "svg")? else { return true }
+                s.layer = .None
+                s.page_ready()
+                let svg = s.sheet.render(s.all, s.export.settings(), lab_draw.PageOptions {}).svg.clone()
+                s.keep_export()
+                lab_file.write_whole(path, std.bytes.of_str(svg))?
+                s.say("Exported ${std.path.file_name(lab_system.plain(path)) ?? path}")
+            } catch { lab_file.FileError { text: _ } => s.trouble("The SVG drawing could not be written."), e => s.trouble(lab_dialogs.trouble(e)) }
+        }
+        "file.export_svg" | "2d:export" | "diagram.export" => {
+            if s.shown == .Space && id == "file.export_svg" { return false }
+            s.page_ready()
+            let text = s.page_file()
+            export_as(mut s, "Export SVG", "", "svg", text, "The SVG drawing could not be written.")
+        }
+        "file.export_modes" => {
+            let text = lab_draw.export_modes(s.project.doc, s.parts)
+            export_as(mut s, "Export the quantum modes", " Modes", "json", text, "The quantum modes JSON could not be written.")
+        }
+        "parts.export_order" => {
+            let text = lab_draw.order_csv(lab_draw.bom_rows(s.project.doc, s.parts), s.stock)
+            export_as(mut s, "Export the parts to order", " To-Order", "csv", text, "The to-order CSV could not be written.")
+        }
+        "file.compare" | "compare.choose" => {
+            try { if choose_file("Compare with a saved version")? is .Some(path) { compare_file(mut s, path) } } catch { e => s.trouble(lab_dialogs.trouble(e)) }
+        }
+        "file.export_bom" => {
+            let text = lab_draw.bom_csv(lab_draw.bom_rows(s.project.doc, s.parts))
+            save_text(mut s, "Export the parts list", "csv", text)
+        }
+        _ => {
+            if id.starts_with("file.open_recent.") {
+                // The row that is shown, not the row of a list made anew: a file may have gone meanwhile.
+                let i = (try std.num.parse_u64(id[17..])).ok() ?? 0
+                let path = if s.start is .Some(p) && i < p.rows.len() { lab_system.plain(p.rows[i].path) } else { "" }
+                if path != "" { s.start_open(path) }
+            } else if id.starts_with("set.quality.") || id.starts_with("set.smooth.") || id.starts_with("set.shadows.") || id.starts_with("set.painter.") || id.starts_with("set.agents.") || id == "set.settings.apply" { s.settings_step(id) } else { return false }
+        }
+    }
+    true
+}
+
+/// Does an action, whatever happens to unsaved changes.
+priv fn perform(mut s: State, id: str, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if id == "window.close" { s.quit = true; c.quit(); return }
+    // F11 is a key of the toolkit: it fills the screen, and focus mode comes and goes with that.
+    if id == "view.focus" && s.full { c.fullscreen(); return }
+    if can_run(s, id) && !file_action(mut s, id) { run_action(mut s, id) }
+    if page_action(s, id) == "edit-label" && s.ed.sel.len() == 1 { c.focus(s.page_field()) }
+    if id == "palette.open" { c.focus(palette_field()) }
+    if id == "library.find" || id == "library.open" { c.focus(library_field()) }
+    if id == "import.url" || id == "catalog.open" { c.focus(sheet_field(if id == "import.url" { "link" } else { "filters" }, if id == "import.url" { "field" } else { "search" })) }
+    if id == "library.save_bundle" && s.naming != .None { c.focus(name_field()) }
+}
+
+/// The place of the palette's text field in the window.
+pub fn palette_field() -> ui.Id { ui.key("root").child("palette layer").child("place").child("palette").child("query") }
+
+/// A text field in a row of the open sheet.
+pub fn sheet_field(row: str, field: str) -> ui.Id { ui.key("root").child("sheet layer").child("middle").child("sheet").child(row).child(field) }
+
+/// Does an action, but first asks about changes that would be lost.
+priv fn request(mut s: State, id: str, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // What waits for the answer about a changed file goes on with these two only.
+    if s.filing.saving == 0 && !(s.layer is .Note(_) && (id == "file.save_as" || id == "note.overwrite")) { s.filing.then = "" }
+    // The switches inside a sheet keep it open.
+    if !id.starts_with("set.") { s.layer = .None }
+    // A window that closes while it saves waits for the file.
+    if id == "window.close" && s.filing.saving != 0 { s.filing.then = "window.close"; return }
+    let leaves = id.starts_with("file.open_recent.") || id == "file.new" || id == "file.open" || id == "file.open_demo" || id == "file.new_diagram" || id == "window.close"
+    if leaves && s.is_changed() { s.open_layer(.Ask(id.clone())) } else { perform(mut s, id, mut c) }
+}
+
+/// Steps through the open menu or the palette.
+priv fn go(mut s: State, step: lab_widgets.Step, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.layer == .Palette {
+        let n = least(s.found.len(), PALETTE_ROWS)
+        if n == 0 { return }
+        match step {
+            .Next => s.row = least(s.row + 1, n - 1)
+            .Back => s.row = if s.row > 0 { s.row - 1 } else { 0 }
+            .Take => {
+                let id = s.found[s.row].id.clone()
+                if can_run(s, id) { request(mut s, id, mut c) }
+            }
+            _ => {}
+        }
+        return
+    }
+    let entries = menu_entries(s)
+    match step {
+        .Next => { let _ = s.menu.move_next(entries) }
+        .Back => { let _ = s.menu.move_prev(entries) }
+        .First => { let _ = s.menu.move_first(entries) }
+        .Last => { let _ = s.menu.move_last(entries) }
+        .Left | .Right => {
+            if s.layer is .Menu(m) {
+                let n = MENUS.len()
+                s.open_layer(.Menu(if step == .Right { (m + 1) % n } else { (m + n - 1) % n }))
+                let _ = s.menu.move_first(menu_entries(s))
+            }
+        }
+        .Take => if s.menu.select_highlighted(entries) is .Some(i) {
+            let id = layer_rows(s)[i.to_u64()].clone()
+            request(mut s, id, mut c)
+        }
+    }
+    if s.layer is .Symbols { .. } { s.slide_symbols() }
+}
+
+/// Answers one click, key or movement of the pointer.
+pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // While an edge is dragged there is nothing to keep yet.
+    let held = msg is .Size { .. }
+    answer(mut s, move msg, mut c)
+    s.settle()
+    follow_up(mut s, mut c)
+    s.offer_recovery()
+    s.plot()
+    s.keep_settings()
+    if s.docks_changed && !held { s.write_docks() }
+    // Another window may have changed the stock: the list shows what the file says when it is opened.
+    let listed = s.in_front("parts")
+    if s.stock_changed != "" { s.write_stock() } else if listed && !s.stock_listed { s.read_stock() }
+    s.stock_listed = listed
+}
+
+/// Goes on with what waited for a save.
+pub fn follow_up(mut s: State, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = std.mem.replace(mut s.filing.follow, "")
+    if id != "" { request(mut s, id, mut c); s.settle() }
+}
+
+/// The 3D view moves: quick pictures now, and a fine one when it stands still.
+priv fn stir(mut s: State, mut c: ui.Cmds<Msg>) {
+    if s.shown != .Space { return }
+    s.moving = true
+    s.calm += 1
+    c.after(std.time.millis(160), .Calm(s.calm))
+}
+
+priv fn answer(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match move msg {
+        .Run(id) => { s.commit(); s.spot = if s.tip is .Some(p) { ui.app.Point { x: p.x, y: p.y } } else { ui.app.Point { x: s.areas().left + 8.0, y: s.areas().top } }; s.tip = .None; request(mut s, id, mut c) }
+        .Still => {}
+        .Pick(id) => { s.commit(); select(mut s, id) }
+        .PickRoom => { s.commit(); select_room(mut s) }
+        .PickTable(id) => { s.commit(); select_table(mut s, id) }
+        .Problem(i) => {
+            s.commit()
+            if i >= s.issues.len() { return }
+            let p = s.issues[i].clone()
+            s.picked = lab_core.Selection.of_nodes([x for x in [p.node, p.other] if x != 0]).kept(s.project.doc)
+            run_action(mut s, "view.frame_selection")
+        }
+        .Row(id, m) => {
+            s.commit()
+            let ids: Vec<u64> = [l.node for l in scene_lines(s)]
+            s.picked = s.picked.click_row(ids, id, m.cmd, m.shift)
+            s.in_list = true
+        }
+        .Arrow { x, y, mods } => { s.commit(); arrow(mut s, x, y, mods) }
+        .Back => { s.commit(); step_back(mut s) }
+        .Near(id) => { select(mut s, id); run_action(mut s, "view.frame_selection") }
+        .Down { x, y, button, mods } => { s.commit(); s.tip = .None; let x = s.inside(x); s.grip = .Some((x, y)); s.moved = false; s.by = button; s.held = mods; s.in_list = false; if s.joining.is_none() { s.history.end_gesture() }; if s.tool == .Zone && s.shown == .Space && button == .Left && s.zone_down(x, y, mods.opt) { return }; if button == .Left && !mods.cmd && s.wall_down(x, y) { return }; s.taken = if button == .Left && s.placing == "" { s.grab(x, y) } else { .None } }
+        .Move { x: at, y, mods } => {
+            let .Some(g) = s.grip else { return }
+            let x = s.inside(at)
+            // A hand that shakes a little still clicks.
+            if !s.moved && (x - g.0).abs() + (y - g.1).abs() < 4.0 { return }
+            s.moved = true
+            if s.zoning.drag.is_some() { s.zone_move(x, y, mods.opt); stir(mut s, mut c); return }
+            if s.walling.is_some() { s.wall_move(x, y, mods.opt); stir(mut s, mut c); return }
+            if s.taken.is_some() || s.carried.is_some() { s.pointer = ui.app.Point { x: at.to_f32(), y: y.to_f32() }; s.carry(x, y, mods); stir(mut s, mut c); return }
+            s.drag(x - g.0, y - g.1)
+            s.grip = .Some((x, y))
+            stir(mut s, mut c)
+        }
+        .Up { x: at, y, left, top } => {
+            let x = s.inside(at)
+            // Clicks select nothing while zones are drawn.
+            if s.tool == .Zone && s.by != .Right { s.zone_up(); s.grip = .None; return }
+            if s.walling.is_some() && s.moved { s.wall_up(); s.grip = .None; return }
+            s.walling = .None
+            if s.grip.is_some() && !s.moved && s.by != .Middle {
+                if s.wizard.is_some() { if s.by == .Left { s.click_part(x, y) }; s.grip = .None; return }
+                if s.placing != "" && s.by == .Left { let free = s.held.shift; s.move_ghost(x, y, free); s.place_here(); s.grip = .None; return }
+                if s.shown == .Space && s.tool == .Measure && s.by == .Left { let p = s.point_at(x, y); s.measure.click(p); s.grip = .None; return }
+                if s.shown == .Space && s.tool == .Constrain && s.by == .Left { s.pick_component(x, y); s.grip = .None; return }
+                if s.shown == .Space && s.tool == .Camera && s.by == .Left { s.pin_at(x, y); s.grip = .None; return }
+                if s.shown == .Space && s.tool == .Aim && s.by == .Left { s.aim_at(x, y); s.grip = .None; return }
+                s.click(x, y)
+                if s.by == .Right { s.open_layer(.Context { x: left + at.to_f32(), y: top + y.to_f32(), part: s.selected() != 0 }) }
+            }
+            s.grip = .None
+            s.put_down()
+        }
+        .Wheel { up, x, y } => { let x = s.inside(x); s.wheel(up, x, y); stir(mut s, mut c) }
+        .Paper { step, x, y, mods, left, top } => { if step is .Down(_) { s.commit() }; if s.paper_step(step, x, y, mods, left, top) { c.focus(s.page_field()) } }
+        .Preview { step, x, y } => s.preview_step(step, x, y)
+        .PngSize(i, text) => s.png[i] = move text
+        .LetGo => { s.grip = .None; if s.zoning.drag.is_some() { s.zoning.drag = .None; s.build() }; let _ = s.wall_back(); s.drop_back() }
+        .Aim { x: at, y, mods } => { let x = s.inside(at); if s.placing != "" { s.move_ghost(x, y, mods.shift) } else if s.tool == .Constrain { let t = s.touch(x, y); s.hover = s.under(x, y); s.hover_feature(t) } else if s.tool == .Camera { s.cam.at = s.beam_at(x, y, lab_view.SNAP) } else { s.measure.hover = s.point_at(x, y) } }
+        .Take(id) => { s.commit(); s.part_menu = .None; if s.placing == id { s.end_place() } else { s.begin_place(id) } }
+        .Drag(id) => { s.commit(); s.begin_place(id) }
+        .DropPart { x, y } => { let x = s.inside(x); s.move_ghost(x, y, false); s.place_here() }
+        .Fold(id) => { let left: Vec<str> = [f.clone() for f in s.folded if f != id]; if left.len() == s.folded.len() { left.push(move id) }; s.folded = move left }
+        .Handle(h) => s.handle = h
+        .Hover(id) => s.hover = if s.wizard.is_some() { 0 } else { id }
+        .OnBeam { x, y } => { s.on_beam = if s.beam_at(x, y, lab_view.TOUCHES) is .Some(p) { .Some((p, x.to_f32(), y.to_f32())) } else { .None }; s.handle = s.handle_at(x, y); s.hover = if s.handle.is_some() || s.wizard.is_some() { 0 } else { s.under(x, y) } }
+        .OffBeam => { s.on_beam = .None; s.hover = 0 }
+        .Chart(m) => s.chart_step(move m)
+        .Cam(m) => s.cam_step(m)
+        .Compared(i) => { s.commit(); s.compare_pick(i) }
+        .Line(i) => { s.commit(); s.pick_line(i) }
+        .Half(i) => { if s.grip.is_none() { s.enter(i) } }
+        .Relation { node, x, y } => { s.commit(); select(mut s, node); if can_run(s, "relation.delete") { s.open_layer(.Relation { x, y }) } }
+        .Calm(n) => { if n == s.calm { s.moving = false } }
+        .CubeDown { x, y } => { s.cube_grip = .Some((x, y)); s.cube_moved = false }
+        .CubeMove { x, y } => {
+            s.cube = .Some((x, y))
+            let .Some(g) = s.cube_grip else { return }
+            if !s.cube_moved && (x - g.0).abs() <= 3.0 && (y - g.1).abs() <= 3.0 { return }
+            s.cube_moved = true
+            s.orbit((x - g.0) * CUBE_GAIN, (y - g.1) * CUBE_GAIN)
+            s.cube_grip = .Some((x, y))
+            stir(mut s, mut c)
+        }
+        .CubeUp { x, y } => {
+            if s.cube_grip.is_some() && !s.cube_moved {
+                let faces = lab_widgets.cube_faces(s.camera.turn, if s.camera.flat { lab_render.STEEPEST } else { s.camera.tilt }, lab_widgets.CUBE.to_f64())
+                if lab_widgets.cube_hit(faces, x, y) is .Some(way) { s.look_from(way.0, way.1) }
+            }
+            s.cube_grip = .None
+        }
+        .CubeLeave => { s.cube = .None; if !s.cube_moved { s.cube_grip = .None } }
+        .Menu(i) => { s.commit(); s.tip = .None; if s.layer == .Menu(i) { s.layer = .None } else { s.open_layer(.Menu(i)) } }
+        .Context { node, x, y } => { s.commit(); s.picked = s.picked.right_click(s.project.doc, if node == 0 { .None } else { .Some(.Node(node)) }); s.open_layer(.Context { x, y, part: node != 0 }) }
+        .Go(step) => go(mut s, step, mut c)
+        .Letter(ch) => { let _ = s.menu.typeahead(menu_entries(s), ch) }
+        .Query(text) => s.look_up(text)
+        .Dismiss => {
+            s.tip = .None
+            if s.part_menu.is_some() { s.part_menu = .None; return }
+            // Only Cancel stops an import that runs.
+            if s.layer == .Import { if s.importing.stage != .Working { s.close_import() }; return }
+            if s.layer is .DropBundle(_) { s.layer = .Library; return }
+            s.naming = .None
+            if s.layer is .Ask(_) { s.wish_ended("cancelled") }
+            if s.layer is .Note(n) { let id = n.esc.clone(); request(mut s, id, mut c); return }
+            s.layer = .None
+        }
+        .Lib(m) => { s.commit(); let names = m is .New(_) || m is .Rename(_); library_step(mut s, move m); if names { c.focus(name_field()) } }
+        .Slid(i, y) => s.slid[i] = y
+        .Form(f, text) => match f { .Link => s.importing.link = move text, .Part => s.importing.part = move text, .Name => s.importing.name = move text, .Category => s.importing.category = move text }
+        .Import(m) => {
+            match m {
+                .Close => s.close_import()
+                .Start => s.start_import()
+                .Fetch => if s.importing.link.trim() != "" { s.start_download() }
+                .Another => if s.importing.from_link { s.importing.stage = .Link; c.focus(sheet_field("link", "field")) } else { s.close_import(); let _ = file_action(mut s, "import.step") }
+                .Define => { let id = s.importing.id.clone(); s.close_import(); s.define_connectors(id) }
+                .Place => { let id = s.importing.id.clone(); s.close_import(); s.begin_place(id) }
+            }
+        }
+        .Wizard(m) => wizard_step(mut s, move m)
+        .Box(m) => box_step(mut s, m)
+        .BoxAt(p) => { s.box_last = p; s.box_far = 0.0 }
+        .BoxUp(x, y) => { let clicked = s.box_last.is_some() && s.box_far < 4.0; s.box_last = .None; if clicked { s.pick_in_box(x, y) } }
+        .BoxHover(x, y) => { let t = s.box_touch(x, y); s.hover_feature(t) }
+        .AgentGrip(x, y) => s.agents.grip = .Some((x, y))
+        .AgentPull(x, y) => if s.agents.grip is .Some(g) { s.agents.at = .Some((x - g.0, y - g.1)) }
+        .Digit(key) => s.type_digit(key)
+        .BoxDrag(x, y, dx, dy) => { s.box_far += dx.abs() + dy.abs(); s.box_last = .Some((x, y)); box_step(mut s, .Turn(dx, dy)) }
+        .Book(m) => book_step(mut s, move m)
+        .Answer(save) => {
+            let .Ask(id) = s.layer else { return }
+            let next = id.clone()
+            s.layer = .None
+            if !save { perform(mut s, next, mut c); return }
+            // What was asked for goes on when the file is written. Without it everything stays.
+            s.filing.then = move next
+            let _ = file_action(mut s, "file.save")
+        }
+        .Close => { s.commit(); request(mut s, "window.close", mut c) }
+        .Tab(i) => if s.shown == .Space { s.tab = i } else { s.tab_2d = i }
+        .Turn { place, tab } => {
+            s.commit()
+            let side: u64 = match place { .Left => 0, .Bottom => 1, .Right => 2 }
+            let k = s.dock_ix()
+            if tab < s.docks[k].tabs[side].len() { s.docks[k].front[side] = s.docks[k].tabs[side][tab].clone() }
+        }
+        .TabMenu { id, x, y } => { s.commit(); s.tip = .None; s.open_layer(.Tabs { tab: move id, x, y }) }
+        .TabPull { id, x, y } => { s.tab_over = s.tab_at(x, y); s.tab_drag = .Some(TabDrag { id: move id, x, y }) }
+        .TabDrop { x, y } => {
+            let over = std.mem.replace(mut s.tab_over, "")
+            let .Some(d) = std.mem.replace(mut s.tab_drag, .None) else { return }
+            if x < 0.0 { return }
+            let side = s.drop_side(x, y)
+            if side < 3 { move_tab(mut s, d.id, side, over) }
+        }
+        .Filter(text) => { s.filter = move text; s.slid[3] = 0.0 }
+        .SymbolFilter(text) => s.symbol_filter = move text
+        .LibraryFilter(text) => { s.lib.search = move text; s.slid[0] = 0.0; s.slid[1] = 0.0 }
+        .OverRow(id) => s.over_row = id
+        .Lock(id) => { s.commit(); select(mut s, id); toggle_lock(mut s) }
+        .Veil(id) => hide_row(mut s, id)
+        .Walk(down) => { s.commit(); s.walk(down) }
+        .Size { place, x, y } => {
+            s.size_side(match place { .Left => 0, .Bottom => 1, .Right => 2 }, x, y)
+            s.repage()
+        }
+        .Unsize(place) => {
+            let side: u64 = match place { .Left => 0, .Bottom => 1, .Right => 2 }
+            let k = s.dock_ix()
+            s.docks[k].size[side] = usual_docks()[k].size[side]
+            s.docks_changed = true
+            s.repage()
+        }
+        .Edge(on) => s.on_edge = on
+        .Ratio { at, held } => { s.page_ready(); s.sliding_ratio = held; s.ed.draft.ratio = nice_ratio(std.f64.pow(200.0, at)); s.draft = .None; s.repage(); if !held { s.page_commit() } }
+        .Point { text, x, y } => {
+            if s.tip is .Some(t) && t.text == text && t.x == x && t.y == y { return }
+            s.tips += 1
+            s.tip = .Some(Tip { text: move text, x, y })
+            c.after(std.time.millis(450), .ShowTip(s.tips))
+        }
+        .Unpoint => s.tip = .None
+        .Woken => {}
+        .ShowTip(n) => { if n == s.tips && s.tip is .Some(t) { s.tip = .Some(Tip { text: t.text.clone(), x: t.x, y: t.y, shown: true }) } }
+        .Type(edit, text) => s.draft = .Some(Draft { edit, text: move text })
+        .Commit => s.commit()
+        .Done => { s.commit(); c.focus(ui.Id.none()) }
+        .Drop => { s.draft = .None; c.focus(ui.Id.none()) }
+        .Forget(id) => { let _ = s.toasts.dismiss(id) }
+    }
+}
+
+/// How fast the 3D view turns when the view cube is dragged.
+const CUBE_GAIN: f64 = 5.5
+
+/// The slider stops at numbers that read well: tenths up to 10, halves up to 20, else whole ones.
+priv fn nice_ratio(x: f64) -> f64 { let step: f64 = if x < 10.0 { 0.1 } else if x < 20.0 { 0.5 } else { 1.0 }; (std.f64.round(x / step) * step).clamp(1.0, 200.0) }
+
+/// The folder of the program's own files, for the font.
+priv fn font_file() -> str needs { std.sys.Env, std.sys.Fs } { std.path.join(lab_catalog.builtin_dir(), "fonts/Inter-VariableFont.ttf") }
+
+/// The path of `optotable-cli` beside this program, or nothing.
+priv fn cli_path() -> str needs { std.sys.Fs, std.sys.Env, lab_pipe.Os } { beside(lab_system.program(lab_system.CLI)) }
+
+/// The path of a file beside this program, or nothing.
+priv fn beside(name: str) -> str needs { std.sys.Fs, std.sys.Env, lab_pipe.Os } {
+    let p = "${std.path.parent(lab_system.plain(lab_pipe.program_path())) ?? "."}/$name"
+    if (try std.sys.Fs.exists(p)).ok() ?? false { lab_system.shown(p) } else { "" }
+}
+
+/// Gives the answers to the agents that wait for them.
+priv fn send_back(mut s: State, mut door: lab_pipe.Server) needs { lab_pipe.Os, std.sys.Net } { for a in std.mem.replace(mut s.agents.replies, []) { door.answer(a.0, a.1) } }
+
+/// Lets the menu titles and the search box take clicks; the rest of the menu bar moves the window, where it is the title bar.
+priv fn free_titles(f: lab_frame.Frame, w: f32, titles: (f32, f32), focus: bool, start: bool) needs { lab_frame.Shell } {
+    if start { f.set_bar(MENU_H, []); return }
+    // Without the menu bar the buttons over the picture lie here.
+    if focus { f.set_bar(MENU_H, [lab_frame.Place { x: 0.0, y: 0.0, w: 760.0, h: MENU_H }]); return }
+    let find = search_w(w)
+    let from = w - lab_frame.bar().right - 300.0 - find
+    f.set_bar(MENU_H, [
+        lab_frame.Place { x: titles.0, y: 0.0, w: titles.1 - titles.0, h: MENU_H },
+        lab_frame.Place { x: from, y: 0.0, w: find + 300.0, h: MENU_H },
+    ])
+}
+
+/// The fonts of the page: ours, and two of the system, for Inter has no Thai letters and no pictures.
+pub fn page_fonts() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = [font_file()]
+    for list in lab_system.here().more_fonts(std.sys.Env.var_non_empty("WINDIR") ?? "") {
+        for f in list { if (try std.sys.Fs.exists(f)).ok() ?? false { out.push(f.clone()); break } }
+    }
+    move out
+}
+
+pub fn page_letters(fonts: Vec<str>) -> lab_draw.Letters needs { std.sys.Fs } {
+    let l = lab_draw.Letters {}
+    for f in fonts {
+        if (try std.sys.Fs.read(f)).ok() is .Some(bytes) { let _ = l.add(move bytes) }
+        // Without the first one the texts stay texts.
+        if !l.ready() { break }
+    }
+    move l
+}
+
+/// The window's state with the demo and all parts: the built-in ones, those of the user's LabSetup, and their own.
+pub fn open_library(f: lab_catalog.Folders) -> State needs { std.sys.Env, std.sys.Fs } {
+    let all = lab_catalog.load_all(f)
+    let s = State.new(lab_core.demo_document(), all.catalog.parts.clone())
+    s.base = [(d.clone(), all.catalog.origin(d.id) ?? lab_catalog.Origin.BuiltIn) for d in all.catalog.parts.defs]
+    s.catalog = lab_catalog.Catalog.build(s.base.clone())
+    s.library = lab_catalog.builtin_dir()
+    s.folders = f.clone()
+    try { let own = lab_catalog.load_own(f.library)?; s.own = move own.0; if own.1.len() > 0 { s.library_trouble(own.1[0]) } } catch { lab_catalog.StoreError { text } => s.library_trouble(text) }
+    s.read_stock()
+    s.read_docks()
+    s.read_settings()
+    s.take_over()
+    s.letters = page_letters(page_fonts())
+    if all.warnings.len() > 0 { s.library_trouble("${all.warnings.len()} library files could not be read. ${all.warnings[0].path}: ${all.warnings[0].message}") }
+    move s
+}
+
+/// Opens the window with the project named on the command line, the last one, or the Start page.
+pub fn main() -> u8 {
+    // The driver of the card is called by addresses, which needs `std.Unsafe`; only `lab_cuda.Driver.Live` uses it.
+    provide { std.Unsafe } { provide { std.sys.Host, ui.WindowHost, lab_dialogs.Host.Live, lab_frame.Shell, lab_frame.Drops, lab_frame.Xcb, lab_pipe.Os, std.tasks.PoolTasks, lab_cuda.Dll, lab_cuda.Cuda, lab_cuda.Driver.Live } {
+        let frame = lab_frame.Frame.prepare()
+        let folders = lab_catalog.user_folders()
+        let s = open_library(folders)
+        // Three workers beside the window: one reads and draws, one converts, and one uses the internet.
+        let reading: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let making: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let asking: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let filing: std.sync.Channel<FileJob> = std.sync.Channel.new(0)
+        let done: std.sync.Channel<News> = std.sync.Channel.new(0)
+        // And one that makes the 2D page of a large project.
+        let paging: std.sync.Channel<PageJob> = std.sync.Channel.new(0)
+        let paged_done: std.sync.Channel<PageMade> = std.sync.Channel.new(0)
+        // And one that starts the NVIDIA card.
+        let card_asks: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        let card_news: std.sync.Channel<CardNews> = std.sync.Channel.new(0)
+        s.cli = cli_path()
+        s.upgrade.installed = lab_system.here() == .Windows && beside(INSTALLED) != ""
+        s.agents_known = lab_agent.agents_here()
+        let sessions = if folders.cache == "" { "" } else { "${folders.cache}/sessions" }
+        let pid = lab_pipe.process_number()
+        s.pid = pid
+        let door = lab_pipe.Server {}
+        let stop_reading = std.sync.Shared.new_atomic(0u64)
+        let stop_making = std.sync.Shared.new_atomic(0u64)
+        let stop_asking = std.sync.Shared.new_atomic(0u64)
+        // One more only for the installer of a newer version, which can take hours.
+        let fetching: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let stop_fetching = std.sync.Shared.new_atomic(0u64)
+        scope {
+        let first = fork { work(reading, done, stop_reading) }
+        let second = fork { work(making, done, stop_making) }
+        let third = fork { work(asking, done, stop_asking) }
+        let seventh = fork { work(fetching, done, stop_fetching) }
+        let fourth = fork { keep_files(sessions, pid, filing, done) }
+        let fonts = page_fonts()
+        let fifth = fork { make_pages(fonts, paging, paged_done) }
+        let sixth = fork { start_cards(card_asks, card_news) }
+        // Its first news is what crashed windows left; nothing else can come before it.
+        if (try done.recv()).ok() is .Some(n) && n is .File(f) { s.take_file_news(f.clone()) }
+        let args = std.os.args()
+        let named = ""
+        for a in args { match a { "--time-edit" | "--time-card" | "--room-1000" | "--room-10000" | "--time" | "--time-drag" | "--time-wall" | "--time-page" | "--near" => {}, "--split" => split_view(mut s, true, false), "--2d" => show(mut s, .Diagram), "--light" => set_theme(mut s, .Light), _ => named = lab_system.plain(a) } }
+        // The measurements use the demo.
+        if named != "" || !(args.any { a => a.starts_with("--") }) { let found = s.filing.found.len() > 0; s.begin(named, found); s.first_steps(); s.offer_recovery() }
+        s.filing.beside = true
+        s.page_beside = true
+        // Only prints times; no window opens.
+        if args.contains("--time-edit") { s.time_edits(); s.quit = true }
+        if args.contains("--time-card") { s.time_card(if args.contains("--room-1000") { 1000 } else if args.contains("--room-10000") { 10000 } else { 0 }, args.contains("--near")); s.quit = true }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let font = font_file()
+        for f in [(lab_widgets.REGULAR, 0u8), (lab_widgets.MEDIUM, 1), (lab_widgets.SEMIBOLD, 2), (lab_widgets.BOLD, 3)] { r.font(f.0, font, f.1) }
+        if lab_system.here() == .Linux && fonts.len() > 1 { r.font(lab_widgets.THAI, fonts[1], 0) }
+        // With --time the window turns the 3D view 400 times without a pause and then closes, and with
+        // --time-drag it drags a part of the demo, with --time-wall a wall: docs/PLAN.md has the numbers. With --near the parts fill it.
+        let dragged = args.contains("--time-drag")
+        let walled = args.contains("--time-wall")
+        // With --time-page (and --2d) it drags the first thing that is drawn on the page.
+        let paged = args.contains("--time-page")
+        let timed = args.contains("--time") || dragged || walled || paged
+        let near = args.contains("--near")
+        let n: u64 = 0
+        let set: f32 = 0.0
+        let bare = false
+        let paged_start = false
+        let edge: u64 = 0
+        let painters = Painters {}
+        let paper = Bands {}
+        let box_painter = lab_render.Painter {}
+        let boxed: (u64, u64, u64, lab_widgets.Mode) = (0, 0, 0, .Dark)
+        let shown: u64 = 0
+        let paged_for: u64 = 0
+        let tiles: u64 = 0
+        let charted: u64 = 0
+        let spotted: u64 = 0
+        let shaded: u64 = 0
+        let previewed: (u64, f32) = (0, 0.0)
+        let spent: u64 = 0
+        let begun: u64 = 0
+        let longest: u64 = 0
+        let viewed: u64 = 0
+        let slow: u64 = 0
+        let last: u64 = 0
+        let ticked = std.perf.now_ns()
+        while r.next(mut s, { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "OptoTable", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1440.0, h: 860.0 }, min: .Some(ui.Size { w: 1100.0, h: 700.0 }), toolbar: if lab_frame.bar().own { .Unified {} } else { .None }, close: .Ask }
+                theme: if s.mode == .Light { .Light } else { .Dark }
+                capacity: 4096
+            })
+            sh.on_close(.Close)
+            // Dropped files wake the window.
+            if frame.watched() >= 0 { sh.fd(frame.watched(), .Woken) }
+        }, { _, s, mut v => let q = std.perf.now_ns(); draw(s, mut v); viewed += std.perf.now_ns() - q }, { mut s, move m, mut c => on(mut s, move m, mut c) }) {
+            s.frames += 1
+            while (done.try_recv()).ok() is .Some(f) {
+                if f is .File(n) { let c = ui.Cmds.new<Msg>(); s.take_file_news(n.clone()); follow_up(mut s, mut c); s.offer_recovery(); s.keep_settings() } else { s.take_news(move f) }
+                s.plot(); r.invalidate_all(); r.wake_now()
+            }
+            s.autosave_tick(std.perf.now_ns())
+            // Agents come in while Settings allows them. A demo that measures time lets nobody in.
+            if s.settings.allow_agents != s.agents.on && !timed {
+                if s.settings.allow_agents {
+                    try { door = lab_pipe.open_server(lab_pipe.pipe_name(pid))?; s.let_agents_in(true) } catch { lab_pipe.PipeError { text } => { s.settings.allow_agents = false; s.trouble("AI agent control couldn't start: $text") } }
+                } else { s.let_agents_in(false); send_back(mut s, mut door); door.close() }
+                r.invalidate_all(); r.wake_now()
+            }
+            if s.agents.on {
+                let badge = s.badge(std.perf.now_ns())
+                for q in door.poll() { s.agent_line(q.0, q.1, std.perf.now_ns()) }
+                s.agent_tick(std.perf.now_ns())
+                let c = ui.Cmds.new<Msg>()
+                follow_up(mut s, mut c)
+                if s.agents.replies.len() > 0 { send_back(mut s, mut door); r.invalidate_all(); r.wake_now() } else if s.badge(std.perf.now_ns()) != badge { r.invalidate_all(); r.wake_now() }
+            }
+            for j in std.mem.replace(mut s.filing.jobs, []) { let _ = filing.try_send(j.clone()) }
+            if s.quit { r.request_quit() }
+            // Messages that are not errors go away after their time, whoever brought them.
+            let clock = std.perf.now_ns()
+            if s.toasts.tick(least((clock - ticked) / 1000000, 500).to_u32()) > 0 { r.invalidate_all(); r.wake_now() }
+            ticked = clock
+            s.want_pictures()
+            if s.png_to.is_some() { s.write_png(); r.invalidate_all(); r.wake_now() }
+            if s.wants_clipboard { s.wants_clipboard = false; r.with_window(ui.app.MAIN, { mut w => { s.pasted = w.clipboard_read() ?? "" } }); r.invalidate_all(); r.wake_now() }
+            if s.to_clip != "" { let text = std.mem.replace(mut s.to_clip, ""); r.with_window(ui.app.MAIN, { mut w => { let _ = w.clipboard_write(text) } }) }
+            for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.jobs.push(.Mesh(e.clone())) }
+            let work = std.mem.replace(mut s.jobs, [])
+            while work.len() > 0 { let .Some(j) = (try work.remove(0)).ok() else { break }; s.busy += 1; let to = j.worker(); if to == 0 { let _ = reading.try_send(move j) } else if to == 1 { let _ = making.try_send(move j) } else if to == 3 { let _ = fetching.try_send(move j) } else { let _ = asking.try_send(move j) } }
+            stop_up_to(stop_making, s.dead[1])
+            stop_up_to(stop_asking, s.dead[2])
+            stop_up_to(stop_fetching, s.dead[3])
+            if s.upgrade.start != "" { s.run_installer(INSTALLER); let c = ui.Cmds.new<Msg>(); follow_up(mut s, mut c); r.invalidate_all(); r.wake_now() }
+            if s.pics_new.len() > 0 {
+                for p in std.mem.replace(mut s.pics_new, []) {
+                    let old = s.picture_of(p.0) ?? ui.ImageId.none()
+                    let id = old
+                    r.with_window(ui.app.MAIN, { mut w => { id = w.replace_image(old, p.1.view_of(), THUMB, THUMB) } })
+                    s.pics.retain({ q => q.0 != p.0 })
+                    if !id.is_none() { s.pics.push((p.0.clone(), id)) }
+                }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            r.set_idle_wait_ms(if s.page_is_old() { 5 } else if s.busy > 0 || s.drawing.starting || s.filing_now() || s.agents.queue.len() > 0 { 20 } else if s.agents.on { 50 } else if s.filing.due != 0 { 1000 } else if (s.toasts.items().any { i => !i.is_sticky() }) { 100 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+            // The first picture does not wait for the card.
+            if s.painted && painters.tend(mut s, card_asks, card_news, std.perf.now_ns()) { r.invalidate_all(); r.wake_now() }
+            let scale: f32 = 1.0
+            let host = r.window_handle(ui.app.MAIN)
+            frame.tend(host)
+            if r.window(ui.app.MAIN) is .Some(info) {
+                scale = info.scale
+                s.scale = scale
+                if info.w != s.window_w || info.h != s.window_h {
+                    let screen: Option<(f32, f32)> = .None
+                    r.with_window(ui.app.MAIN, { mut w => { if w.window_display() is .Some(d) { let f = d.frame_rect(); screen = .Some((f.w, f.h)) } } })
+                    let full = frame.is_full((info.w, info.h), screen)
+                    if full != s.full { s.full = full; focus_mode(mut s, full) }
+                    s.resized(info.w, info.h); r.invalidate_all(); r.wake_now() }
+                if info.w != set || bare != s.focus || paged_start != s.start.is_some() { set = info.w; bare = s.focus; paged_start = s.start.is_some(); free_titles(frame, set, (90.0, 420.0), bare, paged_start) }
+            }
+            let fell = frame.dropped()
+            if fell.0.len() > 0 {
+                let x = (fell.1.to_f32() / scale).to_f64()
+                let y = (fell.2.to_f32() / scale).to_f64()
+                if s.layer != .None && s.layer != .Library { s.say("Close the open sheet first.") } else { s.layer = .None; s.end_place(); drop_files(mut s, fell.0, x, y) }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            let now_on = if s.on_edge != 0 { s.on_edge } else if s.shown == .Diagram && s.on_page > 0 && s.layer == .None { if s.ed.tool != "" { 3 } else if s.on_page > 1 { 2 + s.on_page } else { 0 } } else { 0 }
+            let pointer = page_pointer(s)
+            frame.free_pointer(pointer)
+            if now_on != edge {
+                edge = now_on
+                let shape: ui.PointerCursor = match edge { 1 => .ResizeEW, 2 => .ResizeNS, _ => .Default }
+                r.with_window(ui.app.MAIN, { mut w => { let _ = w.set_cursor(shape) } })
+            }
+            frame.show_pointer(pointer)
+            // The picture is drawn after the window, when something in it changed; the window then shows it.
+            let p = s.picture_place()
+            let points = if s.shown == .Space { scale * (fineness(s.settings.quality, s.moving) ?? painters.fine) } else { scale }
+            let wide = std.f32.round(p.2 * points).to_u64()
+            let high = std.f32.round(p.3 * points).to_u64()
+            if s.page_is_old() && s.page_want != paged_for {
+                let job = s.page_job(wide, high)
+                paged_for = s.page_want
+                if paging.try_send(move job).is_err() { s.page_ready() }
+            }
+            while (paged_done.try_recv()).ok() is .Some(m) {
+                if s.take_page(mut m) && m.wide == wide && m.high == high && m.pixels.len() == 4 * wide * high {
+                    painters.pixels = std.mem.replace(mut m.pixels, [])
+                    if !s.page_due { shown = picture_stamp(s, wide, high) }
+                    let .Some(slot) = ui.ExternalSlot.new(PICTURE_SLOT) else { continue }
+                    r.with_window(ui.app.MAIN, { mut w => { let _ = lab_widgets.show_pixels(mut w, host, slot, painters.pixels.view_of(), wide, high) } })
+                }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            let want = picture_stamp(s, wide, high)
+            // The picture of the old page stays until the new one is there.
+            if want != shown && !s.page_is_old() {
+                shown = want
+                let from = std.perf.now_ns()
+                if s.shown == .Space {
+                    s.show_tools()
+                    painters.view(mut s, wide, high)
+                } else if paper.pixels(s.page_picture(), wide, high) is .Some(pic) { painters.pixels = move pic }
+                let took = std.perf.now_ns() - from
+                spent += took
+                if n > 20 && took > slow { slow = took }
+                if s.moving && s.shown == .Space { painters.took(mut s.drawing, took) }
+                let .Some(slot) = ui.ExternalSlot.new(PICTURE_SLOT) else { continue }
+                r.with_window(ui.app.MAIN, { mut w => { if lab_widgets.show_pixels(mut w, host, slot, painters.pixels.view_of(), wide, high) { s.painted = true } } })
+                r.invalidate_all()
+                r.wake_now()
+            }
+            if s.box is .Some(b) && s.shown == .Space {
+                let size = std.f32.round(BOX_PICTURE * scale).to_u64()
+                let now = (b.node, b.rev, size, s.mode)
+                if now != boxed {
+                    boxed = now
+                    box_painter.draw(b.scene.view, b.camera, lab_render.Shot { wide: size, high: size, shadows: with_shadows(s.settings), sky: lab_widgets.sky_of(s.mode) }, b.rev, [], [])
+                    let .Some(slot) = ui.ExternalSlot.new(BOX_SLOT) else { continue }
+                    r.with_window(ui.app.MAIN, { mut w => { let _ = lab_widgets.show_pixels(mut w, host, slot, box_painter.pixels.view_of(), size, size) } })
+                    r.invalidate_all()
+                    r.wake_now()
+                }
+            }
+            s.plot()
+            if s.profile_open() && chart_stamp(s, scale) != charted {
+                charted = chart_stamp(s, scale)
+                let a = s.pane_size("profile")
+                let place = chart_place(s, a.0, a.1)
+                let w = std.f32.round(place.wide * scale).to_u64()
+                let h = std.f32.round((52.0 + place.tall) * scale).to_u64()
+                let .Some(slot) = ui.ExternalSlot.new(CHART_SLOT) else { continue }
+                if (try svg.render(std.bytes.of_str(chart_svg(s, lab_widgets.look(s.mode), place)), w, h)).ok() is .Some(pic) { r.with_window(ui.app.MAIN, { mut q => { let _ = lab_widgets.show_pixels(mut q, host, slot, pic.pixels.view_of(), w, h) } }) }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            if s.layer == .ExportSvg && (s.export_rev, scale) != previewed {
+                previewed = (s.export_rev, scale)
+                let w = std.f32.round(PREVIEW_W * scale).to_u64()
+                let h = std.f32.round(PREVIEW_H * scale).to_u64()
+                let .Some(slot) = ui.ExternalSlot.new(PREVIEW_SLOT) else { continue }
+                if svg_pixels(s.drawable(s.export.page.svg), w, h) is .Some(pic) { r.with_window(ui.app.MAIN, { mut q => { let _ = lab_widgets.show_pixels(mut q, host, slot, pic.view_of(), w, h) } }) }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            if shadow_stamp(s, scale) != shaded {
+                shaded = shadow_stamp(s, scale)
+                if shaded != 0 {
+                    for p in shadow_pictures(s, scale) { if ui.ExternalSlot.new(p.slot) is .Some(slot) { r.with_window(ui.app.MAIN, { mut q => { let _ = lab_widgets.show_pixels(mut q, host, slot, p.pixels.view_of(), p.wide, p.high) } }) } }
+                    r.invalidate_all()
+                    r.wake_now()
+                }
+            }
+            if spots_stamp(s) != spotted {
+                spotted = spots_stamp(s)
+                for p in s.spot_pictures() { if ui.ExternalSlot.new(p.slot) is .Some(slot) { r.with_window(ui.app.MAIN, { mut q => { let _ = lab_widgets.show_pixels(mut q, host, slot, p.pixels.view_of(), p.wide, p.high) } }) } }
+                r.invalidate_all()
+                r.wake_now()
+            }
+            if s.in_front("symbols") {
+                let room = s.pane_size("symbols").0 - 16.0
+                let list = tiles_stamp(s, room, scale)
+                if list != tiles {
+                    tiles = list
+                    let pic = tile_pixels(s, room, scale)
+                    let .Some(slot) = ui.ExternalSlot.new(TILES_SLOT) else { continue }
+                    r.with_window(ui.app.MAIN, { mut w => { let _ = lab_widgets.show_pixels(mut w, host, slot, pic.0.view_of(), pic.1, pic.2) } })
+                    r.invalidate_all()
+                    r.wake_now()
+                }
+            }
+            // CAD parts have to be there first.
+            if !timed || s.waiting > 0 || s.drawing.starting { continue }
+            if near { near = false; s.picked = lab_core.Selection.of_nodes([k.id for k in s.project.doc.nodes]); run_action(mut s, "view.frame_selection"); select(mut s, 0) }
+            // With --time the 3D view turns a little for each of 400 pictures.
+            n += 1
+            let now = std.perf.now_ns()
+            if n == 20 { begun = now; spent = 0; viewed = 0 } else if n > 20 && now - last > longest { longest = now - last }
+            last = now
+            if n > 400 { std.sys.Stdio.eprintln("picture ${spent / 381000} us, slowest ${slow / 1000} us, from one turn to the next ${(now - begun) / 381000} us, longest ${longest / 1000} us; the view ${viewed / 381000} us; drawn by ${if s.drawing.card != "" { s.drawing.card } else { "the processor" }}"); timed = false; r.request_quit() } else {
+                s.moving = true
+                let from = std.perf.now_ns()
+                if dragged { s.drag_round(n) } else if walled { s.wall_round(n) } else if paged { s.page_round(n) } else { s.orbit(4.0, 0.0) }
+                spent += std.perf.now_ns() - from
+                r.invalidate_all()
+                r.wake_now()
+            }
+        }
+        s.quit = true
+        s.let_agents_in(false)
+        send_back(mut s, mut door)
+        door.close()
+        // The workers stop what they do.
+        stop_up_to(stop_reading, 0xFFFFFFFFFFFFFFFF)
+        stop_up_to(stop_making, 0xFFFFFFFFFFFFFFFF)
+        stop_up_to(stop_asking, 0xFFFFFFFFFFFFFFFF)
+        stop_up_to(stop_fetching, 0xFFFFFFFFFFFFFFFF)
+        std.sync.Channel.close(reading)
+        std.sync.Channel.close(making)
+        std.sync.Channel.close(asking)
+        std.sync.Channel.close(fetching)
+        // The last file is written before the program ends.
+        std.sync.Channel.close(filing)
+        std.sync.Channel.close(paging)
+        std.sync.Channel.close(card_asks)
+        let _ = first.join()
+        let _ = second.join()
+        let _ = third.join()
+        let _ = fourth.join()
+        let _ = fifth.join()
+        let _ = sixth.join()
+        let _ = seventh.join()
+        // Also a card that came too late is given back.
+        while (card_news.try_recv()).ok() is .Some(n) { if std.mem.replace(mut n.card, .None) is .Some(c) { c.close() } }
+        painters.let_go()
+        }
+        std.sync.Channel.release(move card_asks)
+        std.sync.Channel.release(move card_news)
+        std.sync.Channel.release(move reading)
+        std.sync.Channel.release(move making)
+        std.sync.Channel.release(move asking)
+        std.sync.Channel.release(move fetching)
+        std.sync.Channel.release(move filing)
+        std.sync.Channel.release(move done)
+        std.sync.Channel.release(move paging)
+        std.sync.Channel.release(move paged_done)
+        std.sync.Shared.release_atomic(move stop_reading)
+        std.sync.Shared.release_atomic(move stop_making)
+        std.sync.Shared.release_atomic(move stop_asking)
+        std.sync.Shared.release_atomic(move stop_fetching)
+        0
+    } }
+}

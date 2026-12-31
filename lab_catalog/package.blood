@@ -1,0 +1,12 @@
+Package {
+    name: "lab_catalog"
+    version: "0.1.0"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "lab_system", caps: [.Env, .Fs] }
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_core" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

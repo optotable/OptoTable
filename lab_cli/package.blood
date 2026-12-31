@@ -1,0 +1,26 @@
+Package {
+    name: "lab_cli"
+    version: "0.1.0"
+    entry: "lab_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lab_system", caps: [.Env, .Fs] }
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_step" }
+        Dep { name: "lab_render", caps: [.Scheduler] }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_draw" }
+        Dep { name: "lab_parts" }
+        Dep { name: "lab_live" }
+        Dep { name: "lab_agent", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "lab_pipe", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }
+        Dep { name: "lab_view", caps: [.Scheduler] }
+        Dep { name: "lab_import", caps: [.Env, .Fs] }
+        Dep { name: "lab_file", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "lab_catalog", caps: [.Env, .Fs] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+}

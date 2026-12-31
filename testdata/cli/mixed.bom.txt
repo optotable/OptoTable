@@ -1,0 +1,14 @@
+﻿Vendor,Part number,Name,Labels,Spec,Quantity
+Generic,aom,Acousto-Optic Modulator (AOM),generic:aom row,,1
+Generic,bs-cube-1in,"Non-Polarizing Beamsplitter Cube, 1""",generic:bs-cube-1in row,bs_reflect=0.3,1
+Generic,dichroic-1in,"Dichroic Mirror, Ø1""",generic:dichroic-1in row,dichroic_cutoff_nm=800,1
+Generic,hwp-1in,"Half-Wave Plate, Ø1""",generic:hwp-1in row,wp_angle_deg=17,1
+Generic,isolator,Optical Isolator (Faraday),generic:isolator row,iso_angle_deg=10,1
+Generic,laser-head,Laser Head (generic),generic:laser-head row,beam_m2=1.3; beam_pol_angle_deg=12; beam_waist_mm=0.35; beam_wavelength_nm=852,1
+Generic,lens-1in,"Plano-Convex Lens, Ø1"", f = 100 mm",generic:lens-1in row,focal_length_mm=-150,1
+Generic,mirror-2in,"Mirror, Ø2""",generic:mirror-2in row,,1
+Generic,pbs-cube-1in,"Polarizing Beamsplitter Cube, 1""",generic:pbs-cube-1in row,,1
+Generic,polarizer-1in,"Linear Polarizer, Ø1""",generic:polarizer-1in row,pol_angle_deg=25,1
+Generic,qwp-1in,"Quarter-Wave Plate, Ø1""",generic:qwp-1in row,wp_angle_deg=30,1
+Generic,table-m-1200x900,Table A 1200×900,,1200×900×210 mm,1
+Thorlabs,PDA36A/M,Switchable Gain Si Detector,thorlabs:PDA36A/M row,,1

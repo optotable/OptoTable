@@ -1,0 +1,109 @@
+namespace step_viewer
+
+priv fn blocks() -> State needs { std.sys.Fs } fails { lab_step.StepError, std.sys.IoError } { State.open(std.sys.Fs.read("testdata/step/assembly.step")?, false)? }
+
+test "a part is opened, lit, turned, moved and zoomed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = blocks()?
+        assert s.words().contains("36 triangles") && s.scene.faces.len() == 36
+        let p = lab_render.Painter {}
+        let shot = s.shot(300, 200)
+        p.draw(s.scene, s.camera, shot, 1, [], [])
+        // The part covers the middle and leaves the corner free, and its sides are lit differently.
+        let sky = [p.pixels[0], p.pixels[1], p.pixels[2]]
+        let seen = std.Map<u32, bool>.new()
+        for i in 0..60000u64 { let _ = seen.insert(p.pixels[4 * i].to_u32() * 65536 + p.pixels[4 * i + 1].to_u32() * 256 + p.pixels[4 * i + 2].to_u32(), true) }
+        let mid = 4 * (100 * 300 + 150)
+        assert [p.pixels[mid], p.pixels[mid + 1], p.pixels[mid + 2]] != sky && seen.len() > 20
+
+        let first = s.camera
+        on(mut s, .Down { x: 100.0, y: 100.0, slides: false })
+        assert s.shot(300, 200).quick
+        on(mut s, .Move { x: 160.0, y: 100.0 })
+        on(mut s, .Up)
+        assert s.camera.turn != first.turn && s.camera.tilt == first.tilt && !s.shot(300, 200).quick
+        let turned = s.camera
+        on(mut s, .Down { x: 100.0, y: 100.0, slides: true })
+        on(mut s, .Move { x: 160.0, y: 100.0 })
+        on(mut s, .Up)
+        assert s.camera.turn == turned.turn && s.camera.target != turned.target
+        on(mut s, .Wheel { up: 120.0, x: 500.0, y: 350.0 })
+        assert s.camera.distance < turned.distance
+        on(mut s, .Home)
+        assert s.camera == first
+    }
+}
+
+test "the view cube turns by dragging and looks from a side that is clicked" {
+    provide { std.sys.Host } {
+        let s = blocks()?
+        let c = lab_widgets.CUBE.to_f64() / 2.0
+        let turn = s.camera.turn
+        on(mut s, .Cube(.Down { x: c, y: c }))
+        on(mut s, .Cube(.Move { x: c + 20.0, y: c }))
+        on(mut s, .Cube(.Up { x: c + 20.0, y: c }))
+        assert s.camera.turn != turn && s.cube_grip.is_none()
+        on(mut s, .Home)
+        on(mut s, .Cube(.Down { x: c, y: 20.0 }))
+        on(mut s, .Cube(.Up { x: c, y: 20.0 }))
+        assert s.camera.tilt == lab_render.STEEPEST
+    }
+}
+
+test "the window is drawn in each theme and shows words under a button" {
+    provide { std.sys.Host } {
+        let s = blocks()?
+        let w = ui.Scene.open<Msg>(4096, 1000.0, 744.0)
+        let sh = ui.FakeShell {}
+        for m in ["light", "contrast", "dark"] {
+            on(mut s, .Theme(m.clone()))
+            w.invalidate()
+            w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert w.a11y_count() > 8
+        }
+        let before = w.a11y_count()
+        on(mut s, .Point { text: "Look at the whole part", x: 10.0, y: 10.0 })
+        w.invalidate()
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.a11y_count() > before
+        on(mut s, .Unpoint)
+        assert s.tip.is_none()
+    }
+}
+
+test "Save GLB writes a file that can be read again, and Cancel writes none" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory } {
+        let s = blocks()?
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/a.glb"
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None)
+        save(mut s)
+        assert s.note == ""
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+        save(mut s)
+        assert s.note == "Saved $path"
+        let n: u64 = 0
+        for p in lab_step.read_glb(std.sys.Fs.read(path)?, 0)? { n += p.mesh.triangle_count() }
+        assert n == 36
+    }
+}
+
+test "a file that is empty, cut off or no STEP file is answered with words" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("testdata/step/assembly.step")?
+        for x in [(whole[0..0], "The file is empty."), (whole[0..whole.len() / 2], "cut off"), (b"hello", "not a STEP file")] {
+            let said = try { let _ = State.open(x.0, true)?; "" } catch { lab_step.StepError { text, .. } => text }
+            assert said.contains(x.1)
+        }
+    }
+}
+
+test "the programs in the READMEs of the libraries are the ones that are built here" {
+    provide { std.sys.Host } {
+        for x in [("lab_step", "step_to_glb"), ("lab_render", "one_picture"), ("lab_widgets", "one_window")] {
+            let words = std.sys.Fs.read("${x.0}/README.md")?.to_str()?.replace("\r\n", "\n")
+            for f in ["package", "main"] { assert words.contains("```blood\n${std.sys.Fs.read("examples/${x.1}/$f.blood")?.to_str()?.replace("\r\n", "\n")}```") }
+        }
+    }
+}

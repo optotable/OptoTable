@@ -1,0 +1,337 @@
+namespace lab_view
+
+/// A project as a picture. The box of the view holds the tables and parts, without legs, room and beams.
+pub struct Scene3 {
+    /// What the picture is made of.
+    view: lab_render.Scene = lab_render.Scene {}
+    /// Parts that have no shape here, such as imported CAD models.
+    missing: u64 = 0
+    /// How many faces and stuffs there are without handles and ghosts; 0 while there are none of those.
+    whole: u64 = 0
+    paints: u64 = 0
+    /// How many faces and stuffs there are before those of the beams, and what is known of the parts.
+    solid_faces: u64 = 0
+    solid_paints: u64 = 0
+    base: Base = Base {}
+    shapes: Vec<Shape3> = []
+    placed: Vec<Placed> = []
+    known: Vec<(lab_core.Finish, u32)> = []
+    /// Parts whose faces were moved by hand.
+    touched: Vec<u64> = []
+}
+
+/// The CAD parts that are ready to be drawn, by the names that the library uses for them.
+pub struct Shelf { models: Vec<(str, lab_render.Model)> = [] }
+
+pub fn Shelf.has(s: Shelf, asset: str) -> bool { s.models.any({ m => m.0 == asset }) }
+
+/// The looks of LabSetup's materials.
+pub fn finish_stuff(f: lab_core.Finish) -> lab_render.Stuff {
+    match f {
+        .AnodizedBlack => lab_render.Stuff { color: lab_render.rgb(29.0, 30.0, 33.0), metal: 0.3, rough: 0.42 }
+        .Stainless => lab_render.Stuff { color: lab_render.rgb(201.0, 204.0, 209.0), metal: 1.0, rough: 0.28 }
+        .Mirror => lab_render.Stuff { color: lab_render.rgb(240.0, 242.0, 245.0), metal: 1.0, rough: 0.089 }
+        .Glass => lab_render.Stuff { color: math.Vec3.new(lab_render.light_of(0.78), lab_render.light_of(0.88), 1.0), rough: 0.089, shine: 0.0576, alpha: 0.3 }
+        .Painted { r, g, b } => lab_render.Stuff { color: lab_render.rgb(r.to_f64(), g.to_f64(), b.to_f64()), metal: 0.1 }
+        .Beam { wavelength_nm } => lab_render.Stuff { color: beam_paint(wavelength_nm), lit: false }
+    }
+}
+
+/// The colour of a beam in 3D: its hue, or pink when the eye cannot see it.
+pub fn beam_paint(nm: f64) -> math.Vec3 {
+    if !(nm >= 400.0 && nm <= 700.0) { return math.Vec3.new(1.0, lab_render.light_of(0.25), lab_render.light_of(0.8)) }
+    let c: (f64, f64, f64) = if nm < 440.0 { ((440.0 - nm) / 40.0, 0.0, 1.0) } else if nm < 490.0 { (0.0, (nm - 440.0) / 50.0, 1.0) } else if nm < 510.0 { (0.0, 1.0, (510.0 - nm) / 20.0) } else if nm < 580.0 { ((nm - 510.0) / 70.0, 1.0, 0.0) } else if nm < 645.0 { (1.0, (645.0 - nm) / 65.0, 0.0) } else { (1.0, 0.0, 0.0) }
+    math.Vec3.new(lab_render.light_of(c.0), lab_render.light_of(c.1), lab_render.light_of(c.2))
+}
+
+/// The plate of a table or breadboard in its own frame, with the top at 0.
+pub fn platform_mesh(p: lab_core.Platform) -> lab_geom.TriMesh {
+    let flat: Vec<math.DVec2> = p.outline.flatten() ?? p.outline.points()
+    lab_geom.extrude(flat, -p.thickness, 0.0)
+}
+
+fn marks_of(p: lab_core.Platform) -> Vec<lab_render.ZoneMark> {
+    let .Some(g) = p.hole_grid else { return [] }
+    [match z.shape { .Rect { center, size } => lab_render.ZoneMark { mid: (center.x.to_f32(), center.y.to_f32()), half: ((size.x / 2.0).to_f32(), (size.y / 2.0).to_f32()) }, .Circle { center, radius } => lab_render.ZoneMark { mid: (center.x.to_f32(), center.y.to_f32()), half: (radius.to_f32(), -1.0) } } for z in g.exclusions]
+}
+
+/// Shows the holes and zones of a changed table without making the scene new: for the drag of a zone.
+pub fn Scene3.regrid(mut s: Scene3, p: lab_core.Platform) {
+    let .Some(h) = (try lab_core.compute_holes(p)).ok() else { return }
+    for i in 0..s.view.grids.len() {
+        if s.view.grids[i].table != p.id || s.view.grids[i].cols != h.cols || s.view.grids[i].rows != h.rows { continue }
+        s.view.grids[i].exists = h.exists.clone()
+        s.view.grids[i].zones = marks_of(p)
+    }
+    // No face is another one.
+    s.view.changed(0, 0)
+}
+
+const PLACE: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// The floor and the walls, mitred at the corners, with their doors and windows cut through.
+fn add_room(mut s: Scene3, room: lab_core.Room, walls: bool) {
+    if !room.walls { return }
+    let .Some(bodies) = (try room.wall_bodies()).ok() else { return }
+    let ring: Vec<math.DVec2> = room.outline.clone()
+    if lab_geom.signed_area(ring) < 0.0 { ring.reverse() }
+    let floor = lab_geom.TriMesh {}
+    let cut = lab_geom.triangulate(ring)
+    for t in 0..cut.len() / 3 { floor.tri(ring[cut[3 * t].to_u64()].extend(0.0), ring[cut[3 * t + 1].to_u64()].extend(0.0), ring[cut[3 * t + 2].to_u64()].extend(0.0)) }
+    let ground = s.view.stuff(lab_render.Stuff { color: lab_render.rgb(22.0, 23.0, 26.0), rough: 0.95, shine: 0.0064 })
+    s.view.add_mesh(floor, PLACE, math.DQuat.IDENTITY, lab_render.Face { dark: false, ..lab_render.like(ground) }, false)
+    if !walls { return }
+    let plaster = s.view.stuff(lab_render.Stuff { color: lab_render.rgb(58.0, 60.0, 66.0), rough: 0.9 })
+    let foot = s.view.stuff(lab_render.Stuff { color: lab_render.rgb(70.0, 73.0, 80.0), rough: 0.9 })
+    let turned = lab_geom.signed_area(room.outline) < 0.0
+    for w in 0..bodies.len() {
+        let b = bodies[w]
+        s.view.walls.push(lab_render.Wall { inner: b.inner, outer: b.outer, outward: b.outward, thickness: room.wall_thickness, height: room.wall_height })
+        s.view.add_mesh(b.body, PLACE, math.DQuat.IDENTITY, lab_render.Face { wall: (w + 1).to_u32(), dark: false, ..lab_render.like(plaster) }, false)
+        let strip = lab_geom.TriMesh {}
+        if turned { strip.quad(b.inner.1.extend(1.0), b.outer.1.extend(1.0), b.outer.0.extend(1.0), b.inner.0.extend(1.0)) } else { strip.quad(b.inner.0.extend(1.0), b.outer.0.extend(1.0), b.outer.1.extend(1.0), b.inner.1.extend(1.0)) }
+        s.view.add_mesh(strip, PLACE, math.DQuat.IDENTITY, lab_render.Face { dark: false, ..lab_render.like(foot) }, false)
+    }
+}
+
+const THIN: f64 = 0.3
+
+/// How much is seen of a beam that is out of date.
+const OLD: f32 = 0.35
+
+/// The beams as thin cones of their real width, split at a focus. Those of the lasers `old` are faint.
+pub fn add_beams(mut s: Scene3, t: lab_optics.Trace, old: [u64]) {
+    for g in t.segments {
+        let paint = s.view.stuff(lab_render.Stuff { color: beam_paint(g.wavelength_nm), lit: false, alpha: if (old.any { o => o == g.source }) { OLD } else { 1.0 } })
+        let spots: Vec<(math.DVec3, f64)> = [(g.start, g.w_start)]
+        if g.waist is .Some(w) { spots.push((w.0, w.1)) }
+        spots.push((g.end, g.w_end))
+        for i in 1..spots.len() {
+            let a = spots[i - 1].0
+            let b = spots[i].0
+            let dir = b.sub(a)
+            if dir.length() < 1e-3 { continue }
+            let d = dir.normalize_or_zero()
+            let x = (if d.z.abs() < 0.9 { math.DVec3.new(0.0, 0.0, 1.0) } else { math.DVec3.new(1.0, 0.0, 0.0) }).cross(d).normalize_or_zero()
+            let y = d.cross(x)
+            let ra = spots[i - 1].1.max(THIN)
+            let rb = spots[i].1.max(THIN)
+            let m = lab_geom.TriMesh {}
+            for k in 0..12u64 {
+                let u = std.f64.sin_cos(k.to_f64() * std.f64.PI / 6.0)
+                let v = std.f64.sin_cos((k + 1).to_f64() * std.f64.PI / 6.0)
+                let e = x.scale(u.1).add(y.scale(u.0))
+                let f = x.scale(v.1).add(y.scale(v.0))
+                m.quad(a.add(e.scale(ra)), a.add(f.scale(ra)), b.add(f.scale(rb)), b.add(e.scale(rb)))
+            }
+            s.view.add_mesh(m, PLACE, math.DQuat.IDENTITY, lab_render.Face { dark: false, ..lab_render.like(paint) }, false)
+        }
+    }
+}
+
+/// The whole project in 3D: room, tables, legs, parts and beams.
+pub fn build_scene(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace) -> Scene3 { build_part_of(d, parts, t, Veil {}, Shelf {}) }
+
+/// The same without what the veil leaves out, and with the CAD parts of the shelf.
+pub fn build_part_of(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, veil: Veil, shelf: Shelf) -> Scene3 { build_with_old(d, parts, t, [], veil, shelf) }
+
+/// The same with some lasers whose beams are out of date.
+pub fn build_with_old(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, old: [u64], veil: Veil, shelf: Shelf) -> Scene3 {
+    let s = Scene3 {}
+    let out = veil.left_out(d)
+    if !out.2 { add_room(mut s, d.room, !veil.no_walls && veil.walls != .Hidden) }
+    s.view.clears = veil.walls != .Always
+    let leg = s.view.stuff(lab_render.Stuff { color: lab_render.rgb(28.0, 29.0, 33.0), rough: 0.7 })
+    for p in d.platforms {
+        if out.1.contains(p.id) { continue }
+        let .Some(pose) = d.platform_pose(p.id) else { continue }
+        s.view.tops.push(pose.0)
+        let q = math.DQuat.from_rotation_z(pose.1)
+        let steel = p.surface == .Stainless
+        let top = s.view.stuff(if steel { lab_render.Stuff { color: lab_render.rgb(118.0, 122.0, 128.0), metal: 0.6, rough: 0.45 } } else { lab_render.Stuff { color: lab_render.rgb(40.0, 42.0, 46.0), metal: 0.3, rough: 0.5 } })
+        let side = s.view.stuff(if steel { lab_render.Stuff { color: lab_render.rgb(34.0, 36.0, 40.0), metal: 0.4, rough: 0.6 } } else { lab_render.Stuff { color: lab_render.rgb(22.0, 23.0, 26.0), metal: 0.3, rough: 0.55 } })
+        let first = s.view.faces.len()
+        s.view.add_mesh(platform_mesh(p), pose.0, q, lab_render.Face { table: p.id.to_u32(), ..lab_render.like(side) }, true)
+        let grid: u32 = 0
+        if (try lab_core.compute_holes(p)).ok() is .Some(h) && h.count > 0 {
+            let sc = std.f64.sin_cos(pose.1)
+            let o = h.position(h.first)
+            s.view.grids.push(lab_render.Grid { table: p.id, zones: marks_of(p), at: lab_render.v3(pose.0), sin: sc.0.to_f32(), cos: sc.1.to_f32(), first: (o.x.to_f32(), o.y.to_f32()), pitch: (h.pitch.x.to_f32(), h.pitch.y.to_f32()), radius: h.thread_radius.to_f32(), cols: h.cols, rows: h.rows, exists: h.exists.clone() })
+            grid = s.view.grids.len().to_u32()
+        }
+        for k in first..s.view.faces.len() { if s.view.faces[k].flat.z > 0.5 { s.view.faces[k].stuff = top; s.view.faces[k].grid = grid } }
+        // Isolators and the standoffs of a raised board stand by the same rule as legs.
+        let floor = pose.0.z - p.thickness
+        let (size, inset, high, round): (f64, f64, f64, bool) = match p.support { .Legs { size, inset } => (size, inset, floor, false), .Isolators { size, inset } => (size, inset, floor, true), .OnPlatform { standoff, .. } => (25.0, 40.0, standoff, true), .Fixed => (0.0, 0.0, 0.0, false) }
+        if size > 0.0 && high > 1.0 {
+            let on = p.clone()
+            on.support = .Legs { size, inset }
+            let post = if round { lab_geom.cylinder_mesh(size / 2.0, high, ROUND) } else { lab_geom.box_mesh(math.DVec3.new(size, size, high)) }
+            for at in on.leg_positions() {
+                let foot = pose.0.add(q.mul_vec3(math.DVec3.new(at.x, at.y, -p.thickness - high / 2.0)))
+                s.view.add_mesh(post, foot, q, lab_render.Face { table: p.id.to_u32(), leg: true, ..lab_render.like(leg) }, false)
+            }
+        }
+    }
+    s.base = Base { room: .Some(d.room.clone()), tables: d.platforms.clone(), veil: veil.clone(), lo: s.view.lo, hi: s.view.hi, big: d.nodes.len() > MANY }
+    for n in d.nodes { if !out.0.contains(n.id) && d.world_pose(n.id) is .Some(pose) { s.place_node(n, pose, parts, shelf) } }
+    s.finish_beams(d, t, old, out.1)
+    move s
+}
+
+/// Rooms with more parts than this draw a small part far away as the boxes of its pieces.
+const MANY: u64 = 500
+
+/// What the scene was made of besides its parts.
+priv struct Base { room: Option<lab_core.Room> = .None, tables: Vec<lab_core.Platform> = [], veil: Veil = Veil {}, lo: math.DVec3 = PLACE, hi: math.DVec3 = PLACE, big: bool = false }
+
+/// The shape of one kind of part, ready to be placed many times. `rough` holds a box for each piece.
+priv struct Shape3 { part: str, params: lab_core.Params, look: Option<lab_parts.Look>, rough: Vec<lab_geom.TriMesh> }
+
+/// Where a part of the project lies among the faces, and what it was made from.
+priv struct Placed { node: u64, part: str, params: lab_core.Params, shape: lab_core.Shape, finish: lab_core.Finish, at: math.DVec3, turn: math.DQuat, from: u64, to: u64, lo: math.DVec3, hi: math.DVec3, missing: bool }
+
+priv fn boxes_of(l: lab_parts.Look) -> Vec<lab_geom.TriMesh> {
+    let out: Vec<lab_geom.TriMesh> = []
+    for p in l.pieces {
+        let lo = math.DVec3.new(1e18, 1e18, 1e18)
+        let hi = lo.scale(-1.0)
+        for q in p.mesh.points { lo = lo.min(q); hi = hi.max(q) }
+        let m = lab_geom.box_mesh(hi.sub(lo).max(math.DVec3.ZERO))
+        let mid = lo.add(hi).scale(0.5)
+        for i in 0..m.points.len() { m.points[i] = m.points[i].add(mid) }
+        out.push(move m)
+    }
+    move out
+}
+
+/// The sides of a round body, as many as in LabSetup.
+priv const ROUND: u64 = 32
+
+priv fn Scene3.shape_at(mut s: Scene3, def: lab_core.PartDef, params: lab_core.Params) -> u64 {
+    for i in 0..s.shapes.len() { if s.shapes[i].part == def.id && s.shapes[i].params == params { return i } }
+    let look = (try lab_parts.build(def, params)).ok()
+    let rough = if look is .Some(l) && s.base.big { boxes_of(l) } else { [] }
+    s.shapes.push(Shape3 { part: def.id.clone(), params: params.clone(), look: move look, rough: move rough })
+    s.shapes.len() - 1
+}
+
+/// Adds one part behind all others.
+priv fn Scene3.place_node(mut s: Scene3, n: lab_core.Node, pose: (math.DVec3, math.DQuat), parts: lab_core.Parts, shelf: Shelf) {
+    let from = s.view.faces.len()
+    let was = (s.view.lo, s.view.hi)
+    s.view.lo = math.DVec3.new(1e18, 1e18, 1e18)
+    s.view.hi = s.view.lo.scale(-1.0)
+    let missing = false
+    match n.shape {
+        .Box { size } => { let m = s.finish(n.finish); s.view.add_mesh(lab_geom.box_mesh(size), pose.0, pose.1, lab_render.Face { node: n.id.to_u32(), ..lab_render.like(m) }, true) }
+        .Cylinder { radius, length } => { let m = s.finish(n.finish); s.view.add_mesh(lab_geom.cylinder_mesh(radius, length, ROUND), pose.0, pose.1, lab_render.Face { node: n.id.to_u32(), ..lab_render.like(m) }, true) }
+        .Part => {
+            let model: Option<u64> = .None
+            if parts.get(n.part) is .Some(def) && def.geometry is .Mesh { asset } { model = shelf.models.find_index({ m => m.0 == asset }) }
+            if model is .Some(i) { s.view.add_model(shelf.models[i].1, pose.0, pose.1, n.id) } else if parts.get(n.part) is .Some(def) {
+                let k = s.shape_at(def, n.params)
+                let shapes = std.mem.replace(mut s.shapes, [])
+                if shapes[k].look is .Some(look) {
+                    let paints: Vec<u32> = [s.finish(p.finish) for p in look.pieces]
+                    for i in 0..paints.len() { s.view.add_mesh(look.pieces[i].mesh, pose.0, pose.1, lab_render.Face { node: n.id.to_u32(), ..lab_render.like(paints[i]) }, true) }
+                    let whole = s.view.faces.len()
+                    for i in 0..shapes[k].rough.len() { s.view.add_mesh(shapes[k].rough[i], pose.0, pose.1, lab_render.Face { node: n.id.to_u32(), ..lab_render.like(paints[i]) }, false) }
+                    if s.view.faces.len() > whole { s.view.casts.push(lab_render.Cast { node: n.id.to_u32(), mid: lab_render.v3(s.view.lo.add(s.view.hi).scale(0.5)), reach: (s.view.hi.sub(s.view.lo).length() / 2.0).to_f32(), runs: [(from, whole), (from, whole), (whole, s.view.faces.len())] }) }
+                } else { missing = true }
+                s.shapes = move shapes
+            } else { missing = true }
+        }
+    }
+    if missing { s.missing += 1 }
+    s.placed.push(Placed { node: n.id, part: n.part.clone(), params: n.params.clone(), shape: n.shape, finish: n.finish, at: pose.0, turn: pose.1, from, to: s.view.faces.len(), lo: s.view.lo, hi: s.view.hi, missing })
+    s.view.lo = s.view.lo.min(was.0)
+    s.view.hi = s.view.hi.max(was.1)
+}
+
+/// The beams come last, so that they can be made new alone. An isolated table keeps only those of its own lasers.
+priv fn Scene3.finish_beams(mut s: Scene3, d: lab_core.Document, t: lab_optics.Trace, old: [u64], out: [u64]) {
+    s.solid_faces = s.view.faces.len()
+    s.solid_paints = s.view.stuffs.len()
+    if s.base.veil.plate == 0 { add_beams(mut s, t, old); return }
+    add_beams(mut s, lab_optics.Trace { segments: [g.clone() for g in t.segments if d.root_platform(g.source) is .Some(p) && !(out.any { o => o == p })] }, old)
+}
+
+/// Takes the faces of a part out.
+priv fn Scene3.take_out(mut s: Scene3, k: u64) {
+    let p = (s.placed[k].node, s.placed[k].from, s.placed[k].to, s.placed[k].missing)
+    let n = p.2 - p.1
+    s.view.faces.copy_within(p.1, p.2, s.view.faces.len() - p.2)
+    s.view.faces.truncate(s.view.faces.len() - n)
+    s.view.changed(p.1, s.view.faces.len())
+    s.view.casts.retain { c => c.node.to_u64() != p.0 }
+    for i in 0..s.view.casts.len() { if s.view.casts[i].runs[0].0 >= p.2 { for l in 0..3u64 { let r = s.view.casts[i].runs[l]; s.view.casts[i].runs[l] = (r.0 - n, r.1 - n) } } }
+    let _ = try s.placed.remove(k)
+    for i in 0..s.placed.len() { if s.placed[i].from >= p.2 { s.placed[i].from -= n; s.placed[i].to -= n } }
+    if p.3 { s.missing -= 1 }
+}
+
+/// Brings the scene up to date after an edit: only the parts that the edit changed are made new, and the beams. False
+/// when the room, a table or the veil changed; then the scene has to be built. The library must be the same.
+pub fn Scene3.follow(mut s: Scene3, d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, old: [u64], veil: Veil, shelf: Shelf) -> bool {
+    if s.solid_paints == 0 || s.base.big != d.nodes.len() > MANY || !(s.base.room is .Some(r) && r == d.room) || s.base.tables != d.platforms || s.base.veil != veil { return false }
+    s.clear_tools()
+    s.view.faces.truncate(s.solid_faces)
+    s.view.stuffs.truncate(s.solid_paints)
+    let out = veil.left_out(d)
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..s.placed.len() { at.insert(s.placed[i].node, i) }
+    let stays: Vec<bool> = Vec.filled(s.placed.len(), false)
+    let news: Vec<u64> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if out.0.contains(n.id) { continue }
+        let .Some(pose) = d.world_pose(n.id) else { continue }
+        let .Some(k) = at.get_cloned(n.id) else { news.push(i); continue }
+        let p = s.placed[k]
+        if p.part != n.part || p.params != n.params || p.shape != n.shape || p.finish != n.finish { news.push(i); continue }
+        stays[k] = true
+        if p.at == pose.0 && p.turn == pose.1 && !s.touched.contains(n.id) { continue }
+        // The same triangles at another place take the room of the old ones.
+        let from = p.from
+        let size = p.to - p.from
+        let casts = s.view.casts.len()
+        s.place_node(n, pose, parts, shelf)
+        let last = s.placed.len() - 1
+        let first = s.placed[last].from
+        if s.placed[last].to - first != size { stays[k] = false; stays.push(true); continue }
+        s.view.faces.copy_within(from, first, size)
+        s.view.changed(from, from + size)
+        s.view.faces.truncate(first)
+        if s.placed[last].missing { s.missing -= 1 }
+        s.placed[k].at = pose.0
+        s.placed[k].turn = pose.1
+        s.placed[k].lo = s.placed[last].lo
+        s.placed[k].hi = s.placed[last].hi
+        let _ = try s.placed.pop()
+        if s.view.casts.len() > casts {
+            let c = s.view.casts[casts]
+            for l in 0..3u64 { c.runs[l] = (c.runs[l].0 - first + from, c.runs[l].1 - first + from) }
+            let _ = try s.view.casts.pop()
+            if s.view.casts.find_index({ q => q.node == c.node }) is .Some(i) { s.view.casts[i] = c }
+        }
+    }
+    // From the back, so that the places before stay.
+    for i in 0..stays.len() { let k = stays.len() - 1 - i; if !stays[k] { s.take_out(k) } }
+    for i in news { if d.world_pose(d.nodes[i].id) is .Some(pose) { s.place_node(d.nodes[i], pose, parts, shelf) } }
+    s.touched.clear()
+    s.view.lo = s.base.lo
+    s.view.hi = s.base.hi
+    for p in s.placed { s.view.lo = s.view.lo.min(p.lo); s.view.hi = s.view.hi.max(p.hi) }
+    s.finish_beams(d, t, old, out.1)
+    true
+}
+
+/// The number of a finish, added when it is new.
+priv fn Scene3.finish(mut s: Scene3, f: lab_core.Finish) -> u32 {
+    for k in s.known { if k.0 == f { return k.1 } }
+    let id = s.view.stuff(finish_stuff(f))
+    s.known.push((f, id))
+    id
+}
+

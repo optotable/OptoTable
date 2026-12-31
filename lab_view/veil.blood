@@ -1,0 +1,84 @@
+/// What the 3D view leaves out: hidden parts, everything outside an isolated part or table, and the walls.
+/// None of this is saved, and none of it is an edit.
+namespace lab_view
+
+/// `Auto` leaves out the walls that stand before the tables.
+@derive(Copy, Eq)
+pub enum WallDisplay { Auto, Always, Hidden }
+
+@derive(Eq)
+pub struct Veil {
+    /// Hidden parts. What stands on them is hidden too.
+    hidden: Vec<u64> = []
+    /// Only these parts, what stands on them, and their tables are shown. Empty for all.
+    only: Vec<u64> = []
+    /// Only this table and what stands on it is shown; 0 for all.
+    plate: u64 = 0
+    no_walls: bool = false
+    /// Whether the walls between the eye and the tables are drawn.
+    walls: WallDisplay = .Auto
+}
+
+/// These parts and everything that stands on them.
+priv fn whole(d: lab_core.Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if out.contains(id) { continue }
+        out.push(id)
+        for x in d.descendants(id) { if !out.contains(x) { out.push(x) } }
+    }
+    move out
+}
+
+/// A table and every table that stands on it.
+pub fn isolate_platform(d: lab_core.Document, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in d.platforms {
+        let at = p.id
+        for _ in 0..d.platforms.len() + 1 {
+            if at == id { out.push(p.id); break }
+            if d.platform(at) is .Some(q) && q.support is .OnPlatform { parent, .. } { at = parent } else { break }
+        }
+    }
+    move out
+}
+
+/// The parts that stay when only `ids` are looked at.
+pub fn isolate_nodes(d: lab_core.Document, ids: Vec<u64>) -> Vec<u64> { whole(d, ids) }
+
+/// Hides these parts, or shows them again when all of them are hidden. Without parts everything is shown.
+pub fn toggle_hidden(hidden: Vec<u64>, ids: Vec<u64>) -> Vec<u64> {
+    if ids.len() == 0 { return [] }
+    let hide = ids.any({ id => !hidden.contains(id) })
+    let out: Vec<u64> = [h for h in hidden if hide || !ids.contains(h)]
+    if hide { for id in ids { if !out.contains(id) { out.push(id) } } }
+    move out
+}
+
+/// Shows every part and table. The walls keep their own switch.
+pub fn show_all(mut v: Veil) { v.hidden.clear(); v.only.clear(); v.plate = 0 }
+
+pub fn hide_walls(mut v: Veil, on: bool) { v.no_walls = on }
+
+/// Forgets what is no longer in the project.
+pub fn Veil.tidy(mut v: Veil, d: lab_core.Document) {
+    v.hidden = [id for id in v.hidden if d.node(id).is_some()]
+    v.only = [id for id in v.only if d.node(id).is_some()]
+    if d.platform(v.plate).is_none() { v.plate = 0 }
+}
+
+/// The parts and tables that are left out, and whether the room is.
+pub fn Veil.left_out(v: Veil, d: lab_core.Document) -> (Vec<u64>, Vec<u64>, bool) {
+    if v.hidden.len() == 0 && v.only.len() == 0 && v.plate == 0 { return ([], [], false) }
+    let hidden = whole(d, v.hidden)
+    let only = whole(d, v.only)
+    let alone = v.only.len() > 0 || v.plate != 0
+    let tables: Vec<u64> = []
+    if v.only.len() > 0 { for id in only { if d.root_platform(id) is .Some(p) && !tables.contains(p) { tables.push(p) } } } else if v.plate != 0 { tables = isolate_platform(d, v.plate) }
+    let nodes: Vec<u64> = []
+    for n in d.nodes {
+        let here = !alone || (if d.root_platform(n.id) is .Some(p) { tables.contains(p) } else { false })
+        if !here && v.only.len() == 0 || hidden.contains(n.id) || v.only.len() > 0 && !only.contains(n.id) { nodes.push(n.id) }
+    }
+    (move nodes, if alone { [p.id for p in d.platforms if !tables.contains(p.id)] } else { [] }, alone)
+}

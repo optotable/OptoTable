@@ -1,0 +1,66 @@
+/// The two painters side by side, with `lab_app --time-card FILE`: how long a picture takes, and how far the pictures differ.
+namespace lab_app
+
+/// How two pictures differ: the largest step in one colour, and how many pixels differ by more than 2 of 255.
+pub fn apart(a: [u8], b: [u8]) -> (u64, u64) {
+    let most: u64 = 0
+    let far: u64 = 0
+    if a.len() != b.len() { return (999, a.len()) }
+    for i in 0..a.len() / 4 {
+        let worst: u64 = 0
+        for k in 0..4u64 { let x = a[4 * i + k].to_i64() - b[4 * i + k].to_i64(); let d = x.abs().to_u64(); if d > worst { worst = d } }
+        if worst > most { most = worst }
+        if worst > 2 { far += 1 }
+    }
+    (most, far)
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 2) }
+
+/// The middle one and the one that 95 of 100 are under.
+priv fn middle(mut all: Vec<u64>) -> str { all.sort_u64(); "${ms(all[all.len() / 2])} / ${ms(all[all.len() * 95 / 100])}" }
+
+/// `room` parts of LabSetup's made-up big room in place of the project, unless it is 0. With `near` the parts fill the view.
+pub fn State.time_card(mut s: State, room: u64, near: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, lab_cuda.Driver } {
+    if room > 0 { let doc = lab_view.big_room(s.parts, room); s.put(lab_file.Project { doc: move doc, path: "", format: .Archive }); run_action(mut s, "view.home") }
+    for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.receive(fetch(e)) }
+    if near { s.picked = lab_core.Selection.of_nodes([k.id for k in s.project.doc.nodes]); run_action(mut s, "view.frame_selection"); select(mut s, 0) }
+    let mine = Painters {}
+    let from = std.perf.now_ns()
+    let cards = Painters {}
+    let name = try { let c = lab_cuda.open()?; let n = c.name.clone(); cards.card = .Some(move c); n } catch { lab_cuda.CardError { text, .. } => { std.sys.Stdio.eprintln("no card: $text"); return } }
+    std.sys.Stdio.eprintln("$name, started in ${ms(std.perf.now_ns() - from)} ms; ${s.project.doc.nodes.len()} parts, ${s.scene.view.faces.len()} triangles")
+    std.sys.Stdio.eprintln("size       looks what   processor       card            median / 95 % under, ms; largest difference, pixels over 2")
+    for size in [(1440u64, 860u64), (1920, 1080), (3840, 2160)] {
+        for looks in [1u64, 4] {
+            s.settings.smooth = if looks == 1 { .Off } else { .X4 }
+            for what in ["turn", "drag", "split"] {
+                split_view(mut s, what == "split", false)
+                let a: Vec<u64> = []
+                let b: Vec<u64> = []
+                let worst: (u64, u64) = (0, 0)
+                let spent: u64 = 0
+                for i in 0..60u64 {
+                    let around = s.camera.target
+                    if what == "drag" { s.rev += 1; s.drag_round(i) } else { s.camera.orbit(0.02, 0.0, around) }
+                    let both = i == 0 || i == 30
+                    // The processor takes much longer; it stops after most of a second.
+                    if both || spent < 800000000 {
+                        let from = std.perf.now_ns()
+                        mine.view(mut s, size.0, size.1)
+                        let took = std.perf.now_ns() - from
+                        spent += took
+                        if i > 0 { a.push(took) }
+                    }
+                    let from = std.perf.now_ns()
+                    cards.view(mut s, size.0, size.1)
+                    if i > 0 { b.push(std.perf.now_ns() - from) }
+                    if cards.card.is_none() { std.sys.Stdio.eprintln(s.message); return }
+                    if both { let d = apart(mine.pixels, cards.pixels); worst = (if d.0 > worst.0 { d.0 } else { worst.0 }, if d.1 > worst.1 { d.1 } else { worst.1 }) }
+                }
+                std.sys.Stdio.eprintln("${size.0}x${size.1}  $looks  $what  ${middle(mut a)}   ${middle(mut b)}   ${worst.0}, ${worst.1}")
+            }
+        }
+    }
+    cards.let_go()
+}

@@ -1,0 +1,614 @@
+[
+  {
+    "id": 2,
+    "name": "Laser (ECDL, 780 nm)",
+    "parent": "platform Table A",
+    "part": "generic:laser-head",
+    "part_number": "",
+    "position_mm": [
+      -437.5,
+      -237.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 3,
+    "name": "M1 · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      -137.5,
+      -237.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      -135.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 4,
+    "name": "M1 · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      -137.5,
+      -237.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 5,
+    "name": "M1 · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-36",
+    "part_number": "generic:post-12.7-36",
+    "position_mm": [
+      -137.5,
+      -237.5,
+      38.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 6,
+    "name": "M1 · mount",
+    "parent": "platform Table A",
+    "part": "generic:kinematic-mount-1in",
+    "part_number": "generic:kinematic-mount-1in",
+    "position_mm": [
+      -130.7824855787278,
+      -244.2175144212722,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      135.0,
+      89.99999999999999,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 7,
+    "name": "M1",
+    "parent": "platform Table A",
+    "part": "generic:mirror-1in",
+    "part_number": "",
+    "position_mm": [
+      -137.5,
+      -237.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      45.00000000000001,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 8,
+    "name": "M2 · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      -137.5,
+      162.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      45.00000000000001,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 9,
+    "name": "M2 · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      -137.5,
+      162.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 10,
+    "name": "M2 · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-36",
+    "part_number": "generic:post-12.7-36",
+    "position_mm": [
+      -137.5,
+      162.5,
+      38.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 11,
+    "name": "M2 · mount",
+    "parent": "platform Table A",
+    "part": "generic:kinematic-mount-1in",
+    "part_number": "generic:kinematic-mount-1in",
+    "position_mm": [
+      -144.2175144212722,
+      169.2175144212722,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -45.00000000000001,
+      90.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 12,
+    "name": "M2",
+    "parent": "platform Table A",
+    "part": "generic:mirror-1in",
+    "part_number": "",
+    "position_mm": [
+      -137.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -135.0,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 13,
+    "name": "L1 (f = 100 mm) · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      62.5,
+      162.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      180.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 14,
+    "name": "L1 (f = 100 mm) · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      62.5,
+      162.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 15,
+    "name": "L1 (f = 100 mm) · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-36",
+    "part_number": "generic:post-12.7-36",
+    "position_mm": [
+      62.5,
+      162.5,
+      38.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 16,
+    "name": "L1 (f = 100 mm) · mount",
+    "parent": "platform Table A",
+    "part": "generic:ring-mount-1in",
+    "part_number": "generic:ring-mount-1in",
+    "position_mm": [
+      62.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -0.0,
+      89.99999999999999,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 17,
+    "name": "L1 (f = 100 mm)",
+    "parent": "platform Table A",
+    "part": "generic:lens-1in",
+    "part_number": "",
+    "position_mm": [
+      62.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 18,
+    "name": "HWP · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      162.5,
+      162.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      180.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 19,
+    "name": "HWP · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      162.5,
+      162.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 20,
+    "name": "HWP · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-33",
+    "part_number": "generic:post-12.7-33",
+    "position_mm": [
+      162.5,
+      162.5,
+      36.5
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 21,
+    "name": "HWP · mount",
+    "parent": "platform Table A",
+    "part": "generic:ring-mount-1in",
+    "part_number": "generic:ring-mount-1in",
+    "position_mm": [
+      162.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -0.0,
+      89.99999999999999,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 22,
+    "name": "HWP",
+    "parent": "platform Table A",
+    "part": "generic:hwp-1in",
+    "part_number": "",
+    "position_mm": [
+      162.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 23,
+    "name": "PBS · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      262.5,
+      162.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      90.00000000000001,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 24,
+    "name": "PBS · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      262.5,
+      162.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 25,
+    "name": "PBS · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-37",
+    "part_number": "generic:post-12.7-37",
+    "position_mm": [
+      262.5,
+      162.5,
+      38.65
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 26,
+    "name": "PBS · platform",
+    "parent": "platform Table A",
+    "part": "generic:prism-platform",
+    "part_number": "generic:prism-platform",
+    "position_mm": [
+      262.5,
+      162.5,
+      59.8
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 27,
+    "name": "PBS",
+    "parent": "platform Table A",
+    "part": "generic:pbs-cube-1in",
+    "part_number": "",
+    "position_mm": [
+      262.5,
+      162.5,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 28,
+    "name": "D1 (transmitted) · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      462.5,
+      162.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 29,
+    "name": "D1 (transmitted) · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      462.5,
+      162.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 30,
+    "name": "D1 (transmitted) · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-30",
+    "part_number": "generic:post-12.7-30",
+    "position_mm": [
+      462.5,
+      162.5,
+      35.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 31,
+    "name": "D1 (transmitted)",
+    "parent": "platform Table A",
+    "part": "thorlabs:PDA36A/M",
+    "part_number": "PDA36A/M",
+    "position_mm": [
+      462.5,
+      162.5,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 32,
+    "name": "D2 (reflected) · base",
+    "parent": "platform Table A",
+    "part": "thorlabs:BA1/M",
+    "part_number": "BA1/M",
+    "position_mm": [
+      262.5,
+      -137.5,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      180.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 33,
+    "name": "D2 (reflected) · post holder",
+    "parent": "platform Table A",
+    "part": "thorlabs:PH40/M",
+    "part_number": "PH40/M",
+    "position_mm": [
+      262.5,
+      -137.5,
+      10.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 34,
+    "name": "D2 (reflected) · post",
+    "parent": "platform Table A",
+    "part": "generic:post-12.7-30",
+    "part_number": "generic:post-12.7-30",
+    "position_mm": [
+      262.5,
+      -137.5,
+      35.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 35,
+    "name": "D2 (reflected)",
+    "parent": "platform Table A",
+    "part": "thorlabs:PDA36A/M",
+    "part_number": "PDA36A/M",
+    "position_mm": [
+      262.5,
+      -137.5,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      -180.0,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  }
+]

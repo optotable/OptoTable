@@ -1,0 +1,247 @@
+/// The picture in the middle: the 3D view or the 2D page, drawn into pixels, with words over it.
+namespace lab_app
+
+/// The place for the picture; `main` fills it.
+pub const PICTURE_SLOT: u32 = 1
+/// The soft shadow round the paper: over, under, left and right of it.
+const SHADOW_SLOTS: [u32; 4] = [40, 41, 42, 43]
+/// How wide the shadow is, and how round the paper's corners, in points.
+const SHADOW_SOFT: f64 = 8.0
+const PAPER_ROUND: f64 = 2.0
+/// Over a page that is not new yet.
+const PAGE_OLD: str = "Updating the page…"
+
+/// Where the shadow of the paper lies: four strips of its free space, a little under the paper.
+priv fn shadow_places(s: State) -> Vec<(f32, f32, f32, f32)> {
+    let p = s.picture_place()
+    let g = PAPER_GAP
+    let r = PAPER_ROUND.to_f32()
+    [(p.0 - g, p.1 - g, p.2 + 2.0 * g, g + r), (p.0 - g, p.1 + p.3 - r, p.2 + 2.0 * g, g + r), (p.0 - g, p.1 + r, g + r, p.3 - 2.0 * r), (p.0 + p.2 - r, p.1 + r, g + r, p.3 - 2.0 * r)]
+}
+
+/// Shows the strips. As a shadow of the toolkit it would be worked out for each point of the paper, in each frame.
+pub fn paper_shadow(s: State, mut v: ui.View<Msg>) {
+    if s.shown != .Diagram { return }
+    let all = shadow_places(s)
+    for i in 0..all.len() { let p = all[i]; v.row("shadow $i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: p.0, top: p.1 } }) { mut v => lab_widgets.slot_image(mut v, "soft", p.2, p.3, SHADOW_SLOTS[i]) } }
+}
+
+/// Changes whenever the shadow must be made again; 0 while no paper is shown.
+pub fn shadow_stamp(s: State, scale: f32) -> u64 {
+    if s.shown != .Diagram { return 0 }
+    let p = s.picture_place()
+    let k = mix(9, if s.mode == .Light { 1 } else { 2 })
+    for x in [p.2, p.3, scale] { k = mix_f(k, x.to_f64()) }
+    k
+}
+
+/// How much of a soft edge is dark, `d` points outside of it.
+priv fn soft(d: f64) -> f64 {
+    let x = d / (std.f64.sqrt(2.0) * SHADOW_SOFT)
+    // The error function, Abramowitz and Stegun 7.1.26.
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs())
+    let e = 1.0 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * std.f64.exp(-x * x)
+    0.5 * (1.0 - (if x < 0.0 { -e } else { e }))
+}
+
+/// The pixels of the strips: black, more or less clear, by the same rule as the shadows of the toolkit.
+pub fn shadow_pictures(s: State, scale: f32) -> Vec<SpotPicture> {
+    let page = s.picture_place()
+    let half = (page.2.to_f64() / 2.0, page.3.to_f64() / 2.0)
+    let dark: f64 = if s.mode == .Light { 0.2 } else { 0.5 }
+    let out: Vec<SpotPicture> = []
+    let all = shadow_places(s)
+    for i in 0..all.len() {
+        let wide = std.f32.round(all[i].2 * scale).to_u64()
+        let high = std.f32.round(all[i].3 * scale).to_u64()
+        let pixels: Vec<u8> = Vec.filled(wide * high * 4, 0u8)
+        for y in 0..high {
+            let qy = ((all[i].1 - page.1).to_f64() + (y.to_f64() + 0.5) / scale.to_f64() - half.1).abs() - half.1 + PAPER_ROUND
+            for x in 0..wide {
+                let qx = ((all[i].0 - page.0).to_f64() + (x.to_f64() + 0.5) / scale.to_f64() - half.0).abs() - half.0 + PAPER_ROUND
+                let a = qx.max(0.0)
+                let b = qy.max(0.0)
+                let d = std.f64.sqrt(a * a + b * b) + qx.max(qy).min(0.0) - PAPER_ROUND
+                let round = if qx > 0.0 && qy > 0.0 { 1.0 } else if qy > 0.0 { (0.5 + qx * 0.5 / SHADOW_SOFT).clamp(0.0, 1.0) } else if qx > 0.0 { (0.5 + qy * 0.5 / SHADOW_SOFT).clamp(0.0, 1.0) } else { 0.0 }
+                let flat = soft(d)
+                let bent = (2.0 * flat + soft(d + 1.5 * SHADOW_SOFT * SHADOW_SOFT / PAPER_ROUND)) / 3.0
+                pixels[4 * (y * wide + x) + 3] = std.f64.round(255.0 * dark * (flat + (bent - flat) * round)).to_u8()
+            }
+        }
+        out.push(SpotPicture { slot: SHADOW_SLOTS[i], pixels: move pixels, wide, high })
+    }
+    move out
+}
+
+/// Adds a number to a stamp.
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(h >> 29) }
+priv fn mix_f(h: u64, x: f64) -> u64 { mix(h, std.f64.to_bits(x)) }
+
+/// Changes whenever the pixels must be drawn again, for a picture of `wide` by `high` pixels.
+pub fn picture_stamp(s: State, wide: u64, high: u64) -> u64 {
+    let k = mix(mix(mix(s.rev, wide), high), if s.shown == .Space { 1 } else { 2 })
+    if s.shown == .Diagram { return k }
+    let c = s.camera
+    for x in s.picked.nodes() { k = mix(k, x) }
+    k = mix(k, match s.tool { .Select => 1u64, .Move => 2, .Rotate => 3, .Measure => 4, .Zone => 5, .Constrain => 6, .Aim => 7, .Camera => 8 })
+    k = mix(k, if s.handle is .Some(h) { match h { .Plane => 1u64, .Slide => 2, .Ring => 3, .Joint => 4 } } else { 0 })
+    if s.placing != "" { k = mix(k, 100 + s.ghosts) }
+    for x in [s.table(), s.hover, if s.beams { 1 } else { 0 }, if s.moving { if s.drawing.quick { 1 } else { 2 } } else { 0 }, if c.flat { 1 } else { 0 }, match s.mode { .Dark => 1u64, .Light => 2, .Contrast => 3 }] { k = mix(k, x) }
+    for x in [c.turn, c.tilt, c.distance, c.target.x, c.target.y, c.target.z] { k = mix_f(k, x) }
+    if s.split {
+        let o = s.other
+        k = mix(k, 7 + s.half)
+        for x in [o.turn, o.tilt, o.distance, o.target.x, o.target.y, o.target.z] { k = mix_f(k, x) }
+    }
+    k
+}
+
+/// Changes whenever the thumbnails must be drawn again.
+pub fn tiles_stamp(s: State, w: f32, scale: f32) -> u64 {
+    let k = mix_f(mix_f(1, w.to_f64()), scale.to_f64())
+    for i in 0..s.symbol_filter.len() { k = mix(k, s.symbol_filter.byte(i).to_u64()) }
+    k
+}
+
+/// What the 3D picture shows.
+pub fn shot(s: State, wide: u64, high: u64) -> lab_render.Shot {
+    lab_render.Shot { zoned: if s.tool == .Zone { s.zoning.table } else { 0 }, wide, high, table: s.table(), hover: s.hover, beams: s.beams, quick: one_look(s.settings, s.moving && s.drawing.quick), shadows: with_shadows(s.settings), sky: lab_widgets.sky_of(s.mode) }
+}
+
+pub fn picture(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, a: Areas) {
+    let flat = s.shown == .Diagram
+    // The 2D page is a sheet of paper with free space around it.
+    let gap = if flat { PAPER_GAP } else { 0.0 }
+    let w = if flat { a.page_w } else { a.view_w }
+    let h = if flat { a.page_h } else { a.view_h }
+    v.col("desk", ui.Box { w: .Fixed(a.wide), h: .Fixed(h + 2.0 * gap), pad: ui.Insets.all(gap) }) { mut v =>
+        v.stack("picture", ui.Box { style: v.style(ui.Style { clip_children: true, radius: if flat { PAPER_ROUND.to_f32() } else { 0.0 } }), w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            v.stack("under", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                if !flat && s.painted {
+                    let n: u64 = if s.split { 2 } else { 1 }
+                    for i in 0..n { if s.words_on(i) { v.row("ground $i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: w * i.to_f32() / n.to_f32() } }) { mut v => v.rect("solid", ui.Box { w: .Fixed(w / n.to_f32()), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.window) }) }) } } }
+                }
+                lab_widgets.slot_image(mut v, "pixels", w, h, PICTURE_SLOT)
+                if flat { pull_frame(s, mut v, t, w, h) }
+            }
+            v.describe_label(if s.page_is_old() { "2D page, being updated" } else if flat { "2D page" } else { "3D view" })
+            v.on_input { move e =>
+                let x = e.x.to_f64()
+                let y = e.y.to_f64()
+                if flat { return paper_event(s, e, w.to_f64(), h.to_f64()) }
+                match e.kind {
+                    .Down { button, clicks: _ } => .Send(.Down { x, y, button, mods: e.mods })
+                    .Move => if s.grip.is_some() { .Send(.Move { x, y, mods: e.mods }) } else {
+                        if s.tool == .Zone { return .Pass }
+                        if (s.tool == .Measure || s.tool == .Constrain || s.tool == .Camera || s.placing != "") { return .Send(.Aim { x, y, mods: e.mods }) }
+                        if s.half_at(x) != s.half { return .Send(.Half(s.half_at(x))) }
+                        let x = x - s.half_x(s.half)
+                        // The height of a beam is told where the pointer meets one.
+                        if s.beams { let b = s.beam_at(x, y, lab_view.TOUCHES); if b.is_some() || s.on_beam.is_some() { return .Send(.OnBeam { x, y }) } }
+                        let h = s.handle_at(x, y)
+                        if h != s.handle { return .Send(.Handle(h)) }
+                        let id = if h.is_some() { 0 } else { s.under(x, y) }
+                        if id != s.hover { .Send(.Hover(id)) } else { .Pass }
+                    }
+                    .Up { button: _ } => .Send(.Up { x, y, left: e.rect.x, top: e.rect.y })
+                    .Wheel { dx: _, dy, precise: _ } => .Send(.Wheel { up: -dy.to_f64(), x, y })
+                    .Cancel => .Send(.LetGo)
+                    .Leave => if s.on_beam.is_some() { .Send(.OffBeam) } else if s.hover != 0 { .Send(.Hover(0)) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+            if !flat {
+                let n: u64 = if s.split { 2 } else { 1 }
+                let part = w / n.to_f32()
+                for i in 0..n {
+                    // What lies over one half stays inside it.
+                    v.row("over $i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: part * i.to_f32() } }) { mut v =>
+                        v.stack("half", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fixed(part), h: .Fixed(h) }) { mut v => top_labels(s, mut v, t, s.camera_of(i), part, h); way_lines(s, mut v, s.camera_of(i), part, h); if s.tool == .Camera { cam_marks(s, mut v, s.camera_of(i), part, h) }; tool_lines(s, mut v, s.camera_of(i), part, h); if s.half == i || !s.split { beam_tip(s, mut v, t, part, h) }; measured_chip(s, mut v, t, s.camera_of(i), part, h) }
+                    }
+                }
+                if s.split { v.row("seam place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: part } }) { mut v => v.rect("seam", ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.thumb) }) }) } }
+                hint_chip(s, mut v, t, w, h)
+            }
+            if s.page_is_old() { chip(mut v, "old page", t, PAGE_OLD, (w - std.f32.ceil(v.measure_text(PAGE_OLD, lab_widgets.caption())) - 24.0) / 2.0, h - 44.0, w, h) }
+            // LabSetup shows no cube from straight above.
+            if !flat { over_view(s, mut v, t, w, h); way_label(s, mut v, t, w) }
+            if s.beams && s.wizard.is_none() || flat { beams_note(s, mut v, t, w, if flat { (64.0 - BAR_H - PAPER_GAP).max(12.0) } else if s.way_named() { 42.0 } else { 12.0 }) }
+            if !flat && s.project.doc.nodes.len() == 0 {
+                v.row("empty", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                    lab_widgets.ink_text(mut v, "text", "No parts yet. Open a project, or open the demo in the File menu.", 13.0, lab_widgets.REGULAR, t.soft)
+                }
+            }
+        }
+    }
+}
+
+/// What the pointer does on the 2D page.
+priv fn paper_event(s: State, e: ui.InputEvent, w: f64, h: f64) -> ui.Reply<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    let step: PaperStep = match e.kind {
+        .Down { button, clicks: _ } => .Down(button)
+        .Move => if s.grip.is_some() { .Move } else { let over = 1 + (if s.ed.tool == "" { s.ed.handle_at(x, y, w, h) } else { 0 }); if over == s.on_page { return .Pass }; .Over(over) }
+        .Up { button: _ } => .Up
+        // One step for a turn of the wheel by one notch, and less for a touchpad.
+        .Wheel { dx: _, dy, precise: _ } => .Wheel((-dy.to_f64() / 24.0).clamp(-1.0, 1.0))
+        .Cancel => .Cancel
+        .Leave => if s.on_page == 0 { return .Pass } else { .Over(0) }
+        _ => return .Pass
+    }
+    .Send(.Paper { step, x, y, mods: e.mods, left: e.rect.x, top: e.rect.y })
+}
+
+/// The frame that is pulled over the page to select what lies in it.
+priv fn pull_frame(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    let .Some(f) = s.ed.frame else { return }
+    if !f.1 { return }
+    let a = s.ed.on_canvas(f.0.min(s.ed.frame_end), w.to_f64(), h.to_f64()).max(math.DVec2.ZERO)
+    let b = s.ed.on_canvas(f.0.max(s.ed.frame_end), w.to_f64(), h.to_f64()).min(math.DVec2.new(w.to_f64(), h.to_f64()))
+    v.row("frame place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: a.x.to_f32(), top: a.y.to_f32() } }) { mut v =>
+        v.rect("frame", ui.Box { w: .Fixed((b.x - a.x).to_f32().max(1.0)), h: .Fixed((b.y - a.y).to_f32().max(1.0)), style: v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.12)), border_w: 1.0, border: .Some(t.accent) }) })
+    }
+}
+
+/// The white thumbnails of the symbols list, `scale` pixels to the point: pixels, width and height.
+pub fn tile_pixels(s: State, w: f32, scale: f32) -> (Vec<u8>, u64, u64) {
+    let groups = symbol_groups(s.all, s.symbol_filter)
+    let placed = tile_places(groups, w)
+    let wide = std.f32.round(w * scale).to_u64()
+    let high = std.f32.round(placed.1 * scale).to_u64() + 1
+    let out: Vec<u8> = Vec.filled(wide * high * 4, 0u8)
+    let box_w = tile_steps(w).1 - 14.0
+    for p in placed.0 {
+        let x0 = std.f32.round((p.1 + 4.0) * scale).to_u64()
+        let y0 = std.f32.round((p.2 + 4.0) * scale).to_u64()
+        let bw = std.f32.round(box_w * scale).to_u64()
+        let bh = std.f32.round(44.0 * scale).to_u64()
+        let iw = std.f32.round((box_w - 12.0) * scale).to_u64()
+        let ih = std.f32.round(38.0 * scale).to_u64()
+        let ix = std.f32.round(6.0 * scale).to_u64()
+        let iy = std.f32.round(3.0 * scale).to_u64()
+        let r = 4.0 * scale
+        let pic = (try svg.render(std.bytes.of_str(s.all[p.0].thumbnail()), iw, ih)).ok()
+        for y in 0..bh {
+            for x in 0..bw {
+                if x0 + x >= wide || y0 + y >= high { continue }
+                // Round corners.
+                let cx = (r - x.to_f32() - 0.5).max(x.to_f32() + 0.5 - (bw.to_f32() - r)).max(0.0)
+                let cy = (r - y.to_f32() - 0.5).max(y.to_f32() + 0.5 - (bh.to_f32() - r)).max(0.0)
+                let cover = (r + 0.5 - std.f32.sqrt(cx * cx + cy * cy)).clamp(0.0, 1.0)
+                let at = 4 * ((y0 + y) * wide + x0 + x)
+                let c = (255.0f32, 255.0f32, 255.0f32)
+                if pic is .Some(q) && x >= ix && y >= iy && x - ix < iw && y - iy < ih {
+                    let i = 4 * ((y - iy) * iw + x - ix)
+                    let a = q.pixels[i + 3].to_f32() / 255.0
+                    c = (255.0 + (q.pixels[i].to_f32() - 255.0) * a, 255.0 + (q.pixels[i + 1].to_f32() - 255.0) * a, 255.0 + (q.pixels[i + 2].to_f32() - 255.0) * a)
+                }
+                out[at] = c.0.to_u8()
+                out[at + 1] = c.1.to_u8()
+                out[at + 2] = c.2.to_u8()
+                out[at + 3] = (cover * 255.0).to_u8()
+            }
+        }
+    }
+    (move out, wide, high)
+}

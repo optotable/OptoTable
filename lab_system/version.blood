@@ -1,0 +1,9 @@
+/// The version of OptoTable and the names of its programs. This is the only place where the number is written; the
+/// packages read it here, and a test compares the manifests of the programs with it.
+namespace lab_system
+
+pub const VERSION: str = "0.1.0"
+
+/// The file names of the programs, without the ending that Windows adds.
+pub const APP: str = "optotable"
+pub const CLI: str = "optotable-cli"

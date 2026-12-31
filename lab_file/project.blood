@@ -1,0 +1,431 @@
+namespace lab_file
+
+/// Why a project file was not opened or saved, as a sentence for the user.
+@derive(Eq, Show)
+pub struct FileError { text: str }
+
+/// One file (`.labsetup`), or a folder with `project.json` in it.
+@derive(Copy, Eq)
+pub enum Format { Archive, Folder }
+
+pub fn Format.label(f: Format) -> str { match f { .Archive => "project file", .Folder => "project folder" } }
+
+/// A file inside a project: an imported part or a picture.
+@derive(Eq)
+pub struct EmbeddedFile { name: str, data: Vec<u8> }
+
+pub struct Project {
+    doc: lab_core.Document
+    path: str
+    format: Format
+    repairs: Vec<str> = []
+    extras: Vec<EmbeddedFile> = []
+    /// False when the file holds something that this trial would lose. Then it is never overwritten.
+    lossless: bool = true
+    /// The older format that the file has; its first save keeps a copy of it.
+    migrated_from: Option<u64> = .None
+    /// The sum of the file as it was read or written last; 0 when nobody has to look whether another program changed it.
+    mark: u64 = 0
+    /// Of a folder: the part files that this program read or wrote there last, each with its sum. Only these may ever be deleted.
+    seen: Vec<(str, u64)> = []
+    /// And those that are there and could not be read. They are left as they are.
+    unread: Vec<str> = []
+    /// The user said that `project.json` is written again into a folder that has lost it.
+    again: bool = false
+}
+
+/// The sums of the files that a save wrote, for `mark` and `seen`.
+@derive(Eq)
+pub struct Marks { own: u64 = 0, parts: Vec<(str, u64)> = [] }
+
+/// The end of the reason when a file is not the one that was opened. The user then decides. Before it stands the path of
+/// the project, or the names of the part files of a folder.
+pub const CHANGED: str = "another program or window changed this file after you opened it, so it was not overwritten"
+
+/// The end of the reason when somebody took `project.json` out of the folder that was opened. The user then decides.
+pub const GONE: str = "project.json is gone from this folder, so nothing was written"
+
+/// The project's small picture. It is made anew at every save, so nobody is asked about it, and one that cannot be replaced stays.
+const PICTURE: str = "thumbnail.png"
+
+pub const PROJECT_JSON: str = "project.json"
+pub const PROJECT_JSON_MAX_BYTES: u64 = 268435456
+pub const ARCHIVE_MAX_BYTES: u64 = 536870912
+
+/// Whether an archive entry is one that LabSetup keeps with a project.
+pub fn is_extra_name(name: str) -> bool {
+    if name == PICTURE { return true }
+    if name.starts_with("parts/meshes/") && name.ends_with(".glb") {
+        let hex = name[13..name.len() - 4]
+        return hex.len() == 64 && std.bytes.of_str(hex).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') })
+    }
+    if !name.starts_with("parts/") || !name.ends_with(".toml") { return false }
+    let file = name[6..name.len() - 5]
+    !file.is_empty() && !file.starts_with(".") && !file.contains("/") && !file.contains("\\") && !file.contains(":")
+}
+
+priv fn read_json(bytes: [u8]) -> lab_core.Loaded fails { FileError } {
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3 } else { 0 }
+    if bytes.len() > PROJECT_JSON_MAX_BYTES { fail FileError { text: "the project is too large (${bytes.len()} bytes; the limit is $PROJECT_JSON_MAX_BYTES)" } }
+    let .Some(text) = (try std.text.from_utf8_slice(bytes[from..])).ok() else { fail FileError { text: "the project file is damaged: the text is not valid UTF-8" } }
+    try { lab_core.Document.from_json(text)? } catch { lab_core.LoadError { text: why } => fail FileError { text: why } }
+}
+
+priv fn is_zip(b: [u8]) -> bool { b.len() >= 4 && b[0] == 80 && b[1] == 75 && b[2] == 3 && b[3] == 4 }
+
+/// A project from the bytes of its file: a zip archive, or plain JSON.
+pub fn decode(bytes: [u8], path: str) -> Project fails { FileError } {
+    if !is_zip(bytes) {
+        let first: u64 = if bytes.len() >= 3 && bytes[0] == 239 { 3 } else { 0 }
+        while first < bytes.len() && bytes[first] <= 32 { first += 1 }
+        if first >= bytes.len() || bytes[first] != '{' { fail FileError { text: "not an OptoTable project (it is neither an OptoTable archive nor project JSON)" } }
+        let plain = read_json(bytes)?
+        return Project { doc: move plain.doc, path: path.clone(), format: .Archive, repairs: move plain.repairs, lossless: plain.lossless, migrated_from: plain.migrated_from }
+    }
+    let .Some(archive) = (try zip.Archive.from_bytes(bytes)).ok() else { fail FileError { text: "the project file is damaged: the archive is cut short or its directory is damaged" } }
+    let copies: u64 = 0
+    let names: Vec<str> = []
+    for e in archive.entries() {
+        names.push(e.path.clone())
+        if e.path == PROJECT_JSON { copies += 1 }
+    }
+    if copies == 0 { fail FileError { text: "not an OptoTable project (the archive has no project.json)" } }
+    if copies > 1 { fail FileError { text: "the project file is damaged: the archive has more than one project.json" } }
+    let .Some(json) = (try archive.bytes(PROJECT_JSON, zip.Options.default())).ok() else { fail FileError { text: "the project file is damaged: the archive data cannot be read" } }
+    let read = read_json(json)?
+    let out = Project { doc: move read.doc, path: path.clone(), format: .Archive, repairs: move read.repairs, lossless: read.lossless, migrated_from: read.migrated_from }
+    for name in names {
+        if name == PROJECT_JSON { continue }
+        if !is_extra_name(name) { out.lossless = false; continue }
+        if (try archive.bytes(name, zip.Options.default())).ok() is .Some(data) {
+            out.extras.push(EmbeddedFile { name: name.clone(), data: data.clone() })
+        } else {
+            out.lossless = false
+            out.repairs.push("embedded parts were not loaded: $name")
+        }
+    }
+    move out
+}
+
+/// The bytes of a `.labsetup` file.
+pub fn encode(d: lab_core.Document, extras: [EmbeddedFile]) -> Vec<u8> fails { FileError } {
+    let archive = zip.Archive.new()
+    try {
+        archive.put(PROJECT_JSON, std.bytes.of_str(d.to_pretty_json()), .Deflated)?
+        for e in extras { archive.put(e.name, e.data, .Deflated)? }
+    } catch { _ => fail FileError { text: "the project could not be packed" } }
+    archive.to_bytes()
+}
+
+priv fn io(path: str, what: str) -> FileError { FileError { text: "$path: $what" } }
+
+/// Why the system refused a file, in the words of LabSetup.
+pub fn reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "the file or folder does not exist"
+        .Denied | .NotPermitted => "access was denied (the file may be read-only or open in another program)"
+        .WouldBlock => LOCKED.clone()
+        .Other { code } => if lab_system.here().is_held(code) { LOCKED.clone() } else { lab_system.here().error_text(code) }
+        .IsDir => "is a folder"
+        .NotDir => "a part of the path is a file, not a folder"
+        _ => "$e"
+    }
+}
+const LOCKED: str = "the file is locked by another program; try again or use Save As"
+
+/// Opens a `.labsetup` file, a project folder, or the `project.json` in a folder.
+pub fn open(path: str) -> Project needs { std.sys.Fs } fails { FileError } {
+    let info = try { std.sys.Fs.stat(path)? } catch { e => fail io(path, reason(e)) }
+    let file = path.clone()
+    let folder = path.clone()
+    let format: Format = .Archive
+    if info.kind == .Dir {
+        format = .Folder
+        file = std.path.join(path, PROJECT_JSON)
+        if !((try std.sys.Fs.exists(file)).ok() ?? false) { fail io(path, "not an OptoTable project (the folder has no project.json)") }
+    } else if std.text.lower(std.path.file_name(path) ?? "") == PROJECT_JSON {
+        format = .Folder
+        folder = std.path.parent(path) ?? "."
+    }
+    if format == .Archive && info.len > ARCHIVE_MAX_BYTES { fail io(path, "the project is too large") }
+    let bytes = try { std.sys.Fs.read(file)? } catch { e => fail io(path, reason(e)) }
+    try {
+        let p = decode(bytes, folder)?
+        p.format = format
+        p.mark = sum_of(bytes)
+        if format == .Folder { read_folder_extras(folder, mut p) }
+        move p
+    } catch { FileError { text } => fail io(path, text) }
+}
+
+priv fn read_folder_extras(folder: str, mut p: Project) needs { std.sys.Fs } {
+    let .Some(found) = (try std.fs_ops.walk_dir(folder)).ok() else { p.repairs.push("embedded parts were not loaded: the folder could not be read"); return }
+    for f in found {
+        if f.is_dir { continue }
+        let start = folder.len() + if lab_system.plain(folder).ends_with("/") { 0 } else { 1 }
+        let whole = lab_system.plain(f.path)
+        let name = whole[start..].clone()
+        if !is_extra_name(name) { continue }
+        let why = ""
+        let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(f.path)?) } catch { e => { why = reason(e); .None } }
+        if got is .Some(data) { p.seen.push((name.clone(), sum_of(data))); p.extras.push(EmbeddedFile { name: move name, data: data.clone() }) } else {
+            p.repairs.push("embedded parts were not loaded: $name ($why). The file stays in the folder; open the project again to use it")
+            p.unread.push(move name)
+        }
+    }
+}
+
+fn sum_of(bytes: [u8]) -> u64 { std.num.max(std.hash.xxh64(bytes, 0), 1u64) }
+
+/// Saves a project. It is read back and compared first, and a file that holds something this program
+/// would lose is never overwritten. Whatever goes wrong, the old file is still whole.
+pub fn save(p: Project) needs { std.sys.Fs, std.sys.Clock } fails { FileError } { let _ = save_marked(p)? }
+
+/// The same, and gives the marks of what was written.
+pub fn save_marked(p: Project) -> Marks needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let folder = p.format == .Folder
+    let file = if folder { std.path.join(p.path, PROJECT_JSON) } else { p.path.clone() }
+    let there = (try std.sys.Fs.exists(file)).ok() ?? false
+    let was: Option<Vec<u8>> = .None
+    if there {
+        // Read-only, or in the hands of another program: say that, and not that its content is unknown.
+        await_file(file, p.path)?
+        let safe = false
+        if (try std.sys.Fs.read(file)).ok() is .Some(b) && (folder || b.len() <= ARCHIVE_MAX_BYTES) && (try decode(b, p.path)).ok() is .Some(old) {
+            safe = old.lossless
+            if p.mark != 0 && sum_of(b) != p.mark { fail io(p.path, CHANGED) }
+            was = .Some(b.clone())
+        }
+        if !safe { fail io(p.path, "this file holds data that this program would lose, so it was not overwritten; save under a new name") }
+    }
+    let bytes: Vec<u8> = if folder { std.bytes.of_str(p.doc.to_pretty_json()) } else { encode(p.doc, p.extras)? }
+    let back = decode(bytes, p.path)?
+    if !back.doc.content_eq(p.doc) || back.doc.next_id != p.doc.next_id { fail io(p.path, "the project did not read back identically; nothing was written") }
+    let marks = Marks { own: sum_of(bytes) }
+    if folder {
+        save_folder(p, file, move was, move bytes)?
+        for e in p.extras { if !p.unread.contains(e.name) { marks.parts.push((e.name.clone(), sum_of(e.data))) } }
+        return marks
+    }
+    if p.migrated_from is .Some(n) && there {
+        let copy = "$file.v$n.bak"
+        if !((try std.sys.Fs.exists(copy)).ok() ?? false) { try { let _ = std.sys.Fs.copy_file(file, copy)? } catch { e => fail io(copy, reason(e)) } }
+    }
+    put_file(file, p.path, bytes)?
+    sweep(file, HALF_FILE_MS)
+    marks
+}
+
+/// One file of a folder that a save changes: what it held and what it gets, `None` for no file. `told` is its name for
+/// the user, and `half` the file beside it that has the new content until it is put in place. The `picture` may stay old.
+priv struct Change { file: str, told: str, was: Option<Vec<u8>>, now: Option<Vec<u8>>, half: str = "", picture: bool = false }
+
+/// Saves the files of a folder all together or not at all. Everything that can go wrong is tried first: the files are
+/// compared, asked for, and written beside their places. Then the parts are put in place, then `project.json`, and at last
+/// the files that the project no longer has go. So whenever the program is killed, the `project.json` that is there finds its parts.
+priv fn save_folder(p: Project, file: str, move was: Option<Vec<u8>>, move json: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    if (try std.sys.Fs.stat(p.path)).ok() is .Some(i) && i.kind != .Dir { fail io(p.path, "is a file, not a folder") }
+    if (try std.sys.Fs.list(p.path)).ok() is .Some(items) && items.len() > 0 && was.is_none() && !p.again {
+        fail io(p.path, if p.mark != 0 { GONE } else { "the folder is not empty and is not an OptoTable project folder" })
+    }
+    let all: Vec<Change> = []
+    if p.migrated_from is .Some(n) && was is .Some(old) {
+        let copy = "$file.v$n.bak"
+        if !((try std.sys.Fs.exists(copy)).ok() ?? false) { all.push(Change { file: copy.clone(), told: copy, was: .None, now: .Some(old.clone()) }) }
+    }
+    let others: Vec<str> = []
+    for e in p.extras {
+        if p.unread.contains(e.name) { continue }
+        let at = std.path.join(p.path, e.name)
+        let picture = e.name == PICTURE
+        if picture && stuck(at) { continue }
+        let old = read_there(at)?
+        if old is .Some(o) && o == e.data { continue }
+        // Gone from the disk is no question: the project still has the part, and it is written again.
+        if p.mark != 0 && !picture && old is .Some(o) && !p.seen.any({ x => x.0 == e.name && x.1 == sum_of(o) }) { others.push(e.name.clone()) }
+        all.push(Change { file: at.clone(), told: at, was: move old, now: .Some(e.data.clone()), picture })
+    }
+    let gone: Vec<Change> = []
+    // Parts and a picture that the project no longer has. Files that it never saw belong to somebody else.
+    for x in p.seen {
+        // Windows takes names that differ in capital letters for the same file.
+        if p.extras.any({ e => std.text.lower(e.name) == std.text.lower(x.0) }) { continue }
+        let at = std.path.join(p.path, x.0)
+        let picture = x.0 == PICTURE
+        if picture && stuck(at) { continue }
+        let old = read_there(at)?
+        let .Some(o) = old else { continue }
+        if p.mark != 0 && !picture && sum_of(o) != x.1 { others.push(x.0.clone()) }
+        gone.push(Change { file: at.clone(), told: at, was: move old, now: .None, picture })
+    }
+    if others.len() > 0 { fail io(std.text.join(others, ", "), CHANGED) }
+    all.push(Change { file: file.clone(), told: p.path.clone(), was: move was, now: .Some(move json) })
+    for c in move gone { all.push(c.clone()) }
+    for c in all { if c.was.is_some() && !c.picture { await_file(c.file, c.told)? } }
+
+    let made: Vec<str> = []
+    try {
+        for i in 0..all.len() {
+            let .Some(bytes) = all[i].now else { continue }
+            let dir = std.path.parent(all[i].file) ?? p.path
+            make_dirs(dir, mut made)?
+            let name = ".${std.path.file_name(all[i].file) ?? "file"}.blood-tmp-"
+            let seed = std.sys.Fs.temp_seed(name)
+            all[i].half = "$dir/$name${seed.0}-${seed.1}"
+            write_half(all[i].half, bytes) catch { e => fail io(all[i].told, reason(e)) }
+        }
+    } catch { FileError { text } => { clean(all, made); fail FileError { text } } }
+    for i in 0..all.len() {
+        let why = try { put_in_place(all[i])?; continue } catch { e => reason(e) }
+        if all[i].picture { if all[i].half != "" { let _ = try std.sys.Fs.remove(all[i].half) }; continue }
+        let lost: Vec<str> = []
+        // From the last to the first; the one that failed may be half done.
+        for k in 0..i + 1 { if !put_back(all[i - k]) { lost.push(all[i - k].file.clone()) } }
+        clean(all, made)
+        let more = if lost.len() > 0 { ". These files could not be put back as they were: ${std.text.join(lost, ", ")}" } else { "" }
+        fail io(all[i].told, "$why$more")
+    }
+    sweep_folder(p.path)
+}
+
+/// What a file holds now; none when there is no file. One that cannot be read is an error.
+priv fn read_there(at: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let n: u64 = 1
+    loop {
+        let e = try { return .Some(std.sys.Fs.read(at)?) } catch { e => e }
+        if e.kind is .NotFound { return .None }
+        if !is_busy(e) || n >= TRIES { fail io(at, reason(e)) }
+        std.sys.Clock.sleep(std.time.millis((25 * n).to_i64()))
+        n += 1
+    }
+}
+
+/// Whether a file is there that this program may not read or not replace, also after a wait.
+priv fn stuck(at: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(there) = (try read_there(at)).ok() else { return true }
+    there.is_some() && (try await_file(at, at)).is_err()
+}
+
+/// Makes a folder and those above it, and notes the new ones, the outer first.
+priv fn make_dirs(dir: str, mut made: Vec<str>) needs { std.sys.Fs } fails { FileError } {
+    let new: Vec<str> = []
+    let at = dir.clone()
+    while at != "" && !((try std.sys.Fs.exists(at)).ok() ?? true) { new.push(at.clone()); at = std.path.parent(at) ?? "" }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(dir, reason(e)) }
+    for i in 0..new.len() { made.push(new[new.len() - 1 - i].clone()) }
+}
+
+/// Writes a new file down to the disk.
+priv fn write_half(at: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(at, .CreateNew)?
+    try { std.sys.Fs.write_all(f, bytes)?; std.sys.Fs.sync(f, .Ordered)? } catch { e => { std.sys.Fs.close_quiet(move f); fail e } }
+    std.sys.Fs.close(move f)?
+}
+
+priv fn put_in_place(c: Change) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let e = try { if c.now.is_some() { std.sys.Fs.rename(c.half, c.file)? } else { std.sys.Fs.remove(c.file)? }; return } catch { e => e }
+        if !is_busy(e) || n >= TRIES { fail e }
+        std.sys.Clock.sleep(std.time.millis((25 * n).to_i64()))
+        n += 1
+    }
+}
+
+/// Gives a file back what it held. False when that fails.
+priv fn put_back(c: Change) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(now) = (try read_there(c.file)).ok() else { return false }
+    if now == c.was { return true }
+    if c.was is .Some(old) { (try put_file(c.file, c.file, old)).is_ok() } else { (try std.sys.Fs.remove(c.file)).is_ok() }
+}
+
+/// Takes away what a save that failed has written beside the files, and the folders it made.
+priv fn clean(all: [Change], made: [str]) needs { std.sys.Fs } {
+    for c in all { if c.half != "" { let _ = try std.sys.Fs.remove(c.half) } }
+    for i in 0..made.len() {
+        let dir = made[made.len() - 1 - i]
+        if (try std.sys.Fs.list(dir)).ok() is .Some(l) && l.len() == 0 { let _ = try std.sys.Fs.remove_tree(dir) }
+    }
+}
+
+/// Deletes the half files that a killed program left in a project folder.
+priv fn sweep_folder(folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    for d in ["", "/parts", "/parts/meshes"] { sweep_dir("$folder$d", { n => n.starts_with(".") && n.contains(".blood-tmp-") }, HALF_FILE_MS) }
+}
+
+/// How long a half file of a program that was killed stays before it is deleted: nobody writes for so long.
+const HALF_FILE_MS: i64 = 600000
+
+/// Deletes the half files that a killed program left beside this file.
+fn sweep(file: str, older_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.parent(file) ?? "."
+    let start = ".${std.path.file_name(lab_system.plain(file)) ?? file}.blood-tmp-"
+    sweep_dir(dir, { n => n.starts_with(start) }, older_ms)
+}
+
+priv fn sweep_dir(dir: str, half: |str| -> bool, older_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(items) = (try std.sys.Fs.list(dir)).ok() else { return }
+    for i in items {
+        if !half(i.name) { continue }
+        let at = std.path.join(dir, i.name)
+        if (try std.sys.Fs.stat(at)).ok() is .Some(f) && (std.sys.Clock.wall().ns - f.modified.ns) / 1000000 > older_ms { let _ = try std.sys.Fs.remove(at) }
+    }
+}
+
+/// Whether this program may write a file that is there. The new file is put in place of the old one, and every system
+/// allows that for a read-only file too, so it has to be asked first.
+fn may_write(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = (try std.sys.Fs.stat(file)).ok()
+    if there is .Some(i) && i.kind != .Dir {
+        try { let f = std.sys.Fs.open(file, .WriteOnly)?; std.sys.Fs.close_quiet(move f) } catch {
+            // A link may lead to a file that is not there yet.
+            e => if i.kind != .Symlink || e.kind != .NotFound { fail e }
+        }
+    }
+}
+
+/// Whether it is worth to try again. Only Windows refuses a file for a moment because another program has it open.
+fn is_busy(e: std.sys.IoError) -> bool { if lab_system.here() != .Windows { return false }; match e.kind { .Denied | .NotPermitted | .WouldBlock => true, .Other { code } => code == 32 || code == 33 || code == 5, _ => false } }
+
+/// Waits a moment for a file that another program has open.
+fn await_file(file: str, told: str) needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let n: u64 = 1
+    loop {
+        let e = try { may_write(file)?; return } catch { e => e }
+        if !is_busy(e) || n >= TRIES { fail io(told, reason(e)) }
+        std.sys.Clock.sleep(std.time.millis((25 * n).to_i64()))
+        n += 1
+    }
+}
+
+const TRIES: u64 = 10
+
+/// Writes a file whole or not at all: beside it, flushed to the disk, and then put in its place. Another program that
+/// has the old file open for a moment, such as a virus scanner, is waited for.
+fn put_file(file: str, told: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let n: u64 = 1
+    loop {
+        let e = try { may_write(file)?; replace_file(file, bytes)?; return } catch { e => e }
+        if !is_busy(e) || n >= TRIES { fail io(told, reason(e)) }
+        std.sys.Clock.sleep(std.time.millis((25 * n).to_i64()))
+        n += 1
+    }
+}
+
+/// Puts a new file in the place of an old one. On Linux and macOS a link stays a link, so the file that it names is
+/// replaced, and who may read the file stays as it was: agents keep keys in their settings.
+priv fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lab_system.here() == .Windows { std.sys.Fs.write_durable(path, bytes, .Ordered)?; return }
+    let there = (try std.sys.Fs.stat(path)).ok()
+    let to = if there is .Some(i) && i.kind == .Symlink { (try std.sys.Fs.resolve(path)).ok() ?? std.path.join(std.path.parent(path) ?? ".", std.sys.Fs.read_link(path)?) } else { path.clone() }
+    let rights: u32 = if (try std.sys.Fs.stat(to)).ok() is .Some(i) && i.mode != 0 { (i.mode & 511).to_u32() } else { 420 }
+    let f = std.sys.AtomicFile.create(to, rights)?
+    let trouble: Option<std.sys.IoError> = try { f.write_all(bytes)?; .None } catch { e => .Some(e) }
+    if trouble is .Some(e) { std.sys.AtomicFile.abort(move f); fail e }
+    std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+}
+
+/// Writes beside the file and then puts it in place, so a power cut never leaves half a file.
+pub fn write_whole(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { FileError } {
+    try { may_write(path)?; replace_file(path, bytes)? } catch { e => fail io(path, reason(e)) }
+}

@@ -1,0 +1,118 @@
+/// The Scene tab, and how the tiles of the symbols lie.
+namespace lab_app
+
+// ---- the scene ----
+
+fn scene_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    v.row("filter row", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+        lab_widgets.search_box(mut v, "filter", "Filter scene", s.filter, t, .Fixed(w - 32.0), 28.0, false) { move x => .Filter(move x) }
+        v.on_key(.Escape, ui.Mods {}, .Filter(""))
+        v.row("add place", ui.Box { w: .Fixed(28.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            lab_widgets.round_button(mut v, "add", "plus", "Open the library", t, 24.0, 12.0, true, .Run("library.open"))
+        }
+    }
+    v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+    let lines = scene_lines(s)
+    let note = s.document_note()
+    let high = h - 28.0 - 7.0 - (if note == "" { 0.0 } else { 18.0 }) - (if s.badge(std.perf.now_ns()) == "" { 0.0 } else { 20.0 })
+    if lines.len() == 0 { v.row("none", ui.Box { w: .Fixed(w), h: .Fixed(high), align: .Start }) { mut v => lab_widgets.ink_text(mut v, "text", "No part has this name.", 11.0, lab_widgets.REGULAR, t.faint) } }
+    else { lab_widgets.long_list(mut v, "rows", t, w, high, Vec.filled(lines.len(), 28.0f32), s.slid[3], { y => .Slid(3, y) }) { mut v, i => scene_row(s, mut v, t, lines[i], w) } }
+    if note != "" { v.row("note", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", note, 11.0, lab_widgets.REGULAR, t.warning) } }
+    agent_badge(s, mut v, t, w)
+}
+
+priv fn scene_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, l: Line, w: f32) {
+    let chosen = if l.node != 0 { s.picked.has(l.node) } else if l.room { s.room_on() } else { l.table != 0 && l.table == s.table() }
+    let over = l.node != 0 && l.node == s.over_row
+    let st = v.style(ui.Style { bg: .Some(if chosen { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if chosen { .None } else { .Some(t.control_hover) }, radius: 4.0 })
+    let left = 8.0 + 16.0 * l.depth.to_f32()
+    let ink = if chosen { t.accent_text } else { t.soft }
+    v.row(if l.node == 0 { if l.room { "the room" } else { "p${l.table}" } } else { "n${l.node}" }, ui.Box { style: st, w: .Fixed(w), h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left, right: 8.0 } }) { mut v =>
+        v.row("glyph", ui.Box { w: .Fixed(14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            // The sign for a lens is wider than the toolkit's room for one letter, so it is drawn.
+            if l.glyph == "◯" { lab_widgets.icon(mut v, "sign", "circle", 18.0, ink.scale_alpha(0.6)) }
+            else if l.glyph == "▫" { v.rect("sign", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(ink.scale_alpha(0.55)), radius: 1.0 }) }) } else { lab_widgets.ink_text(mut v, "sign", l.glyph, 12.0, lab_widgets.REGULAR, ink) }
+        }
+        let room = w - left - 106.0
+        v.row("name", ui.Box { w: .Fixed(room), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, l.name, lab_widgets.body(), room), 13.0, lab_widgets.REGULAR, if l.hidden { t.faint } else { t.text }) }
+        v.row("eye", ui.Box { w: .Fixed(20.0), h: .Fill, align: .Center, justify: .Center }) { mut v => if over || l.hidden { lab_widgets.round_button(mut v, "hide", "eye", if l.hidden { "Show" } else { "Hide" }, t, 20.0, 14.0, true, .Veil(l.node)) } }
+        v.row("key", ui.Box { w: .Fixed(20.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if over || l.locked { lab_widgets.round_button(mut v, "lock", if l.locked { "lock" } else { "unlock" }, if l.locked { "Unlock" } else { "Lock" }, t, 20.0, 14.0, true, .Lock(l.node)) }
+        }
+        v.row("status", ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if l.level != 0 { v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(if l.level == 1 { t.danger } else { t.warning }), radius: 3.5 }) }) }
+            else if l.laser { v.rect("beam", ui.Box { w: .Fixed(10.0), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(beam_ink(t)), radius: 1.0, opacity: if l.on { 1.0 } else { 0.4 } }) }) }
+        }
+    }
+    v.describe_label(l.name)
+    if chosen { v.describe(ui.SELECTED, "") }
+    if l.node == 0 { v.on_click(if l.room { .PickRoom } else { .PickTable(l.table) }); return }
+    // The press of a button selects; a click is what the keys and a screen reader do.
+    v.on_click(.Pick(l.node))
+    let id = l.node
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            // The eye and the lock take their own clicks.
+            .Down { button, clicks } => if button == .Right { .Send(.Context { node: id, x: e.x + e.rect.x, y: e.y + e.rect.y }) } else if e.x > w - 78.0 && e.x < w - 26.0 { .Pass } else if clicks == 2 { .Send(.Near(id)) } else { .Send(.Row(id, e.mods)) }
+            .Move => if over { .Pass } else { .Send(.OverRow(id)) }
+            .Leave => if over { .Send(.OverRow(0)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+// ---- the tiles of the symbols ----
+
+/// The groups and rows of the symbols that the filter leaves: title, and the places in the list.
+pub fn symbol_groups(all: Vec<lab_draw.Symbol>, filter: str) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    let want = std.text.lower(filter.trim())
+    for i in 0..all.len() {
+        if want != "" && !std.text.lower(all[i].name).contains(want) && !std.text.lower(all[i].group).contains(want) { continue }
+        let at = out.find_index({ g => g.0 == all[i].group }) ?? out.len()
+        if at == out.len() { out.push((all[i].group.clone(), [])) }
+        out[at].1.push(i)
+    }
+    move out
+}
+
+/// How many tiles stand side by side, and from one to the next.
+pub fn tile_steps(w: f32) -> (u64, f32) {
+    let n = std.f32.floor(w / 86.0).max(1.0)
+    (n.to_u64(), (w / n).min(98.0))
+}
+
+/// Where the white picture of every symbol lies in the list: index, x and y.
+pub fn tile_places(groups: Vec<(str, Vec<u64>)>, w: f32) -> (Vec<(u64, f32, f32)>, f32) {
+    let step = tile_steps(w)
+    let out: Vec<(u64, f32, f32)> = []
+    let y: f32 = 0.0
+    for g in groups {
+        y += 22.0
+        for k in 0..g.1.len() { out.push((g.1[k], (k % step.0).to_f32() * step.1, y + (k / step.0).to_f32() * 90.0)) }
+        y += ((g.1.len() + step.0 - 1) / step.0).to_f32() * 90.0
+    }
+    (move out, y)
+}
+
+/// The place for the thumbnails; `main` fills it.
+pub const TILES_SLOT: u32 = 2
+
+/// A name on at most two lines.
+fn two_lines(mut v: ui.View<Msg>, text: str, room: f32) -> Vec<str> {
+    let tight = room - 4.0
+    if v.measure_text(text, lab_widgets.caption()) <= room { return [text.clone()] }
+    let first = ""
+    let words = std.text.split(text.replace("-", "- "), " ")
+    for i in 0..words.len() {
+        let next = if first == "" { words[i].clone() } else if first.ends_with("-") { "$first${words[i]}" } else { "$first ${words[i]}" }
+        if v.measure_text(next, lab_widgets.caption()) > room {
+            if first == "" { return [lab_widgets.cut(mut v, text, lab_widgets.caption(), tight)] }
+            let rest: Vec<str> = [words[k].clone() for k in i..words.len()]
+            return [first.clone(), lab_widgets.cut(mut v, std.text.join(rest, " ").replace("- ", "-"), lab_widgets.caption(), tight)]
+        }
+        first = move next
+    }
+    [move first]
+}
+

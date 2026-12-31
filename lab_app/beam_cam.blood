@@ -1,0 +1,246 @@
+/// The Beam Camera: what a camera would see where the pointer meets a beam, up to eight kept places, which are saved
+/// in the project, and two of them side by side. And the height of the beam under the pointer.
+namespace lab_app
+
+/// The places for the live picture and the two that are compared; `main` fills them.
+pub const SPOT_SLOTS: [u32; 3] = [5, 6, 7]
+const CAM_W: f32 = 240.0
+/// The size of the pictures that are compared.
+const PAIR_W: u64 = 104
+const PAIR_H: u64 = 65
+
+priv fn cam_corner() -> (f32, f32) { (12.0, 12.0) }
+
+pub struct Cam {
+    /// The place on a beam that the pointer met last. It stays when the pointer goes to the panel.
+    at: Option<math.DVec3> = .None
+    /// The pins that are compared, at most two, the older one first.
+    ticked: Vec<u64> = []
+    /// Where the panel stands in the picture, and where the pointer holds it.
+    place: (f32, f32) = cam_corner()
+    grip: (f32, f32) = cam_corner()
+}
+
+@derive(Copy)
+pub enum CamStep { Take(f32, f32), Pull(f32, f32) }
+
+fn State.cam_step(mut s: State, m: CamStep) {
+    match m {
+        .Take(x, y) => s.cam.grip = (x, y)
+        .Pull(x, y) => { let p = s.picture_place(); s.cam.place = ((x - s.cam.grip.0).clamp(0.0, (p.2 - CAM_W).max(0.0)), (y - s.cam.grip.1).clamp(0.0, (p.3 - cam_height(s)).max(0.0))) }
+    }
+}
+
+/// The beams that can be seen in the 3D view.
+pub fn State.seen_beams(s: State) -> lab_optics.Trace {
+    if !s.beams || s.shown != .Space || s.wizard.is_some() { return lab_optics.Trace {} }
+    if s.veil.plate == 0 { return s.trace.clone() }
+    let off = s.veil.left_out(s.project.doc).1
+    lab_optics.Trace { segments: [g.clone() for g in s.trace.segments if s.project.doc.root_platform(g.source) is .Some(p) && !off.contains(p)] }
+}
+
+fn State.beam_at(s: State, x: f64, y: f64, reach: f64) -> Option<math.DVec3> { lab_view.beam_camera_probe(s.seen_beams(), s.camera, s.size(), math.DVec2.new(x, y), reach) }
+
+/// A click keeps the place on the beam as a pin.
+fn State.pin_at(mut s: State, x: f64, y: f64) {
+    if s.beam_at(x, y, lab_view.SNAP) is .Some(p) { s.cam.at = .Some(p); s.pin(p) }
+}
+
+fn State.pin(mut s: State, at: math.DVec3) {
+    try { if lab_draw.pin_added(s.project.doc.beam_pins, at, "")? is .Some(pins) { let _ = s.edit_as(.SetBeamPins(pins.clone()), "Pin beam point") } } catch { lab_draw.PinError { text } => s.trouble(text) }
+}
+
+/// The buttons of the panel: `beamcam.pin`, `beamcam.check.<n>` and `beamcam.delete.<n>`.
+fn State.cam_action(mut s: State, id: str) {
+    if id == "beamcam.pin" { if s.cam.at is .Some(p) { s.pin(p) }; return }
+    let words = std.text.split(id, ".")
+    let i = (try std.num.parse_u64(words[words.len() - 1])).ok() ?? 0
+    if id.starts_with("beamcam.check.") {
+        if s.cam.ticked.contains(i) { s.cam.ticked.retain { k => k != i }; return }
+        // A third tick takes the place of the oldest.
+        if s.cam.ticked.len() > 1 { let _ = try s.cam.ticked.remove(0) }
+        s.cam.ticked.push(i)
+    } else if lab_draw.pin_removed(s.project.doc.beam_pins, i) is .Some(pins) {
+        s.cam.ticked = [if k > i { k - 1 } else { k } for k in s.cam.ticked if k != i]
+        let _ = s.edit_as(.SetBeamPins(pins.clone()), "Delete pin")
+    }
+}
+
+fn State.rename_pin(mut s: State, i: u64, text: str) {
+    try { if lab_draw.pin_renamed(s.project.doc.beam_pins, i, text)? is .Some(pins) { let _ = s.edit_as(.SetBeamPins(pins.clone()), "Rename pin") } } catch { lab_draw.PinError { text: _ } => s.trouble("A pin needs a name.") }
+}
+
+/// The lines under the picture.
+pub fn State.spot_words(s: State, q: lab_draw.Spot) -> Vec<str> {
+    let from = if s.project.doc.node(q.source) is .Some(n) { n.name.clone() } else { "the source" }
+    let d = s.long(2.0 * q.w)
+    let out: Vec<str> = ["${s.long(q.distance)} from $from${if q.passes > 1 { " · pass 1 of ${q.passes}" } else { "" }}", "1/e² Ø  x $d  ·  y $d", "Peak ${std.text.fmt_f64_fixed_ties_even(q.peak, 2)}× the source's", "${std.text.fmt_f64_fixed_ties_even(q.wavelength_nm, 0)} nm · ${power_words(q.power)} power"]
+    if s.stale.contains(q.source) { out.push("Out of date: recalculate") }
+    move out
+}
+
+priv fn pin_words(s: State, at: math.DVec3) -> str {
+    let .Some(q) = lab_draw.beam_camera(s.trace, at) else { return "No beam here now" }
+    "${s.long(q.distance)} · Ø ${s.long(2.0 * q.w)}${if s.stale.contains(q.source) { " · out of date" } else { "" }}"
+}
+
+/// The two ticked pins with their beams, when both lie on one.
+fn State.pair(s: State) -> Option<(lab_draw.Spot, lab_draw.Spot)> {
+    if s.cam.ticked.len() != 2 { return .None }
+    let pins = s.project.doc.beam_pins
+    if s.cam.ticked[0] >= pins.len() || s.cam.ticked[1] >= pins.len() { return .None }
+    let .Some(a) = lab_draw.beam_camera(s.trace, pins[s.cam.ticked[0]].at) else { return .None }
+    let .Some(b) = lab_draw.beam_camera(s.trace, pins[s.cam.ticked[1]].at) else { return .None }
+    .Some((a, b))
+}
+
+/// The differences from the first ticked pin to the second, whose pictures are both `width` mm wide.
+pub fn compare_words(s: State, a: lab_draw.Spot, b: lab_draw.Spot, width: f64) -> Vec<str> {
+    let da = 2.0 * a.w
+    let db = 2.0 * b.w
+    let share = if da > 0.0 { let q = (db / da - 1.0) * 100.0; " (${if q >= 0.0 { "+" } else { "" }}${std.text.fmt_f64_fixed_ties_even(q, 0)} %)" } else { "" }
+    let peak = if a.peak > 0.0 { "Peak ×${std.text.fmt_f64_fixed_ties_even(b.peak / a.peak, 2)}" } else { "" }
+    ["Along the path ${s.signed(b.distance - a.distance)}", "Ø ${s.long(da)} → ${s.long(db)}  ${s.signed(db - da)}$share", "$peak · both frames ${s.long(width)} wide"]
+}
+priv fn State.signed(s: State, mm: f64) -> str { "${if mm < 0.0 { "−" } else { "+" }}${s.long(mm.abs())}" }
+
+/// A picture for the window: its slot, its pixels, its width and height.
+pub struct SpotPicture { slot: u32, pixels: Vec<u8>, wide: u64, high: u64 }
+
+/// The pictures that the panel shows now.
+pub fn State.spot_pictures(s: State) -> Vec<SpotPicture> {
+    let out: Vec<SpotPicture> = []
+    if s.tool != .Camera { return move out }
+    if s.live_spot() is .Some(q) { out.push(SpotPicture { slot: SPOT_SLOTS[0], pixels: lab_draw.spot_picture(q.w, lab_draw.frame_width_mm(q.w), lab_draw.FRAME_W, lab_draw.FRAME_H), wide: lab_draw.FRAME_W, high: lab_draw.FRAME_H }) }
+    if s.pair() is .Some(p) {
+        let width = lab_draw.frame_width_mm(p.0.w.max(p.1.w))
+        out.push(SpotPicture { slot: SPOT_SLOTS[1], pixels: lab_draw.spot_picture(p.0.w, width, PAIR_W, PAIR_H), wide: PAIR_W, high: PAIR_H })
+        out.push(SpotPicture { slot: SPOT_SLOTS[2], pixels: lab_draw.spot_picture(p.1.w, width, PAIR_W, PAIR_H), wide: PAIR_W, high: PAIR_H })
+    }
+    move out
+}
+
+fn State.live_spot(s: State) -> Option<lab_draw.Spot> { if s.cam.at is .Some(p) { lab_draw.beam_camera(s.trace, p) } else { .None } }
+
+/// Changes whenever those pictures must be made new.
+pub fn spots_stamp(s: State) -> u64 {
+    if s.tool != .Camera { return 0 }
+    let k: u64 = 1
+    let all: Vec<lab_draw.Spot> = []
+    if s.live_spot() is .Some(q) { all.push(q) } else { k = 2 }
+    if s.pair() is .Some(p) { all.push(p.0); all.push(p.1) }
+    for q in all { k = (k ^ std.f64.to_bits(q.w)).wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(k >> 29) }
+    k
+}
+
+priv fn cam_height(s: State) -> f32 {
+    let n = s.project.doc.beam_pins.len()
+    let lines: f32 = if s.live_spot() is .Some(q) { 6.0 + 14.0 * s.spot_words(q).len().to_f32() } else { 0.0 }
+    4.0 + 26.0 + 6.0 + 140.0 + lines + 8.0 + (if n == 0 { 19.0 } else { 7.0 + 45.0 * n.to_f32() }) + if s.pair().is_some() { 85.0 + 45.0 } else if n >= 2 { 19.0 } else { 0.0 }
+}
+
+/// The panel over the picture.
+pub fn beam_camera_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    if s.tool != .Camera || s.shown != .Space { return }
+    let p = s.picture_place()
+    let at = (s.cam.place.0.min((p.2 - CAM_W).max(0.0)), s.cam.place.1)
+    let live = s.live_spot()
+    let small = ui.Font.sized(10.0, lab_widgets.REGULAR)
+    v.col("beam camera room", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Hug, h: .Hug, pad: ui.Insets { left: p.0, top: p.1 } }) { mut v => v.col("beam camera place", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true }), w: .Fixed(p.2), h: .Fixed(p.3), pad: ui.Insets { left: at.0, top: at.1 } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.sheet), radius: 10.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 12.0, shadow_alpha: 0.25 })
+        v.col("beam camera", ui.Box { style: st, w: .Fixed(CAM_W), h: .Hug, gap: 6.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+                v.row("grip", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "name", "Beam Camera", 11.0, lab_widgets.SEMIBOLD, t.text) }
+                v.describe_label("Move the Beam Camera")
+                let from = s.cam.place
+                v.on_drag { ev => match ev.kind { .Start => .Some(.Cam(.Take(ev.x - from.0, ev.y - from.1))), .Move => .Some(.Cam(.Pull(ev.x, ev.y))), _ => .None } }
+                lab_widgets.pill(mut v, "pin", "Pin", t, live.is_some(), 0, .Run("beamcam.pin"))
+                lab_widgets.round_button(mut v, "close", "x", "Close the Beam Camera", t, 22.0, 11.0, true, .Run("tool.select"))
+            }
+            v.stack("frame", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 4.0, clip_children: true }), w: .Fixed(224.0), h: .Fixed(140.0) }) { mut v =>
+                let white = ui.Color.srgb(255, 255, 255, 1.0)
+                if live.is_some() { lab_widgets.slot_image(mut v, "spot", 224.0, 140.0, SPOT_SLOTS[0]) }
+                let faint = v.style(ui.Style { bg: .Some(white.with_alpha(0.25)) })
+                v.row("up", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 112.0 } }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(140.0), style: faint }) }
+                v.col("across", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 70.0 } }) { mut v => v.rect("line", ui.Box { w: .Fixed(224.0), h: .Fixed(1.0), style: faint }) }
+                if live is .Some(q) {
+                    let width = lab_draw.frame_width_mm(q.w)
+                    let bar = lab_draw.scale_bar_mm(width)
+                    v.col("bar", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 8.0, top: 130.0 } }) { mut v => v.rect("line", ui.Box { w: .Fixed(224.0 * (bar / width).to_f32()), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(white) }) }) }
+                    lab_widgets.text_at(mut v, "scale", s.long(bar), 8.0, 116.0, 10.0, lab_widgets.REGULAR, white)
+                } else { v.row("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "Move onto a beam", 11.0, lab_widgets.REGULAR, white.with_alpha(0.7)) } }
+            }
+            v.describe_label("The beam as a camera sees it")
+            if live is .Some(q) { v.col("reading", ui.Box { h: .Hug }) { mut v => let all = s.spot_words(q); for i in 0..all.len() { lab_widgets.ink_text(mut v, "l$i", lab_widgets.cut(mut v, all[i], lab_widgets.caption(), 224.0), 11.0, lab_widgets.REGULAR, t.text) } } }
+            let pins = s.project.doc.beam_pins.len()
+            if pins > 0 { lab_widgets.line_h(mut v, "line", t) }
+            for i in 0..pins { pin_row(s, mut v, t, i, small) }
+            if pins == 0 { lab_widgets.ink_text(mut v, "how", "Click a beam (or Pin) to keep a point.", 10.0, lab_widgets.REGULAR, t.soft) }
+            if s.pair() is .Some(q) {
+                v.row("pair", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                    for k in 0..2u64 {
+                        let i = s.cam.ticked[k]
+                        v.col("p$k", ui.Box { w: .Fixed(PAIR_W.to_f32()), h: .Hug, gap: 2.0 }) { mut v =>
+                            v.stack("frame", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 3.0, clip_children: true }), w: .Fixed(PAIR_W.to_f32()), h: .Fixed(PAIR_H.to_f32()) }) { mut v => lab_widgets.slot_image(mut v, "spot", PAIR_W.to_f32(), PAIR_H.to_f32(), SPOT_SLOTS[k + 1]) }
+                            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, "${i + 1} · ${s.project.doc.beam_pins[i].name}", small, PAIR_W.to_f32()), 10.0, lab_widgets.REGULAR, t.text)
+                        }
+                    }
+                }
+                v.col("differences", ui.Box { h: .Hug }) { mut v => let all = compare_words(s, q.0, q.1, lab_draw.frame_width_mm(q.0.w.max(q.1.w))); for i in 0..all.len() { lab_widgets.ink_text(mut v, "l$i", lab_widgets.cut(mut v, all[i], small, 224.0), 10.0, lab_widgets.REGULAR, t.text) } }
+            } else if pins >= 2 { lab_widgets.ink_text(mut v, "tick", "Tick two pins to compare them.", 10.0, lab_widgets.REGULAR, t.soft) }
+        }
+    } }
+}
+
+priv fn pin_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: u64, small: ui.Font) {
+    let on = s.cam.ticked.contains(i)
+    v.row("pin $i", ui.Box { h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+        v.col("tick place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            v.row("tick", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent } else { lab_widgets.clear() }), radius: 3.0, border_w: 1.0, border: .Some(if on { t.accent } else { t.field_border }) }), w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => if on { lab_widgets.icon(mut v, "sign", "check", 10.0, t.on_accent) } }
+            v.describe_label("Compare pin ${i + 1}")
+            lab_widgets.act(mut v, true, on, "", .Run("beamcam.check.$i"))
+        }
+        v.col("number place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 5.0 } }) { mut v => number_mark(mut v, i, false) }
+        v.col("words", ui.Box { w: .Fixed(154.0), h: .Hug }) { mut v =>
+            edit_field(s, mut v, "name", "Name of pin ${i + 1}", .Pin(i), t, .Fill, 26.0, lab_widgets.caption(), "", "")
+            v.row("detail", ui.Box { h: .Fixed(13.0) }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, pin_words(s, s.project.doc.beam_pins[i].at), small, 145.0), 10.0, lab_widgets.REGULAR, t.soft) }
+        }
+        lab_widgets.round_button(mut v, "delete", "x", "Delete pin ${i + 1}", t, 22.0, 10.0, true, .Run("beamcam.delete.$i"))
+    }
+}
+
+/// The orange circle with the number of a pin.
+priv fn number_mark(mut v: ui.View<Msg>, i: u64, line: bool) {
+    v.row("number", ui.Box { style: v.style(ui.Style { bg: .Some(pin_ink()), radius: 8.0, border_w: if line { 1.0 } else { 0.0 }, border: .Some(ui.Color.srgb(0, 0, 0, 1.0)) }), w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "${i + 1}", 10.0, lab_widgets.SEMIBOLD, ui.Color.srgb(0, 0, 0, 1.0)) }
+}
+
+/// The place on the beam and the pins, on top of everything in the 3D view.
+fn cam_marks(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32) {
+    let size = s.size()
+    let marks: Vec<(u64, math.DVec2)> = []
+    for i in 0..s.project.doc.beam_pins.len() { if camera.place(s.project.doc.beam_pins[i].at, size) is .Some(p) && p.x >= 0.0 && p.y >= 0.0 && p.x <= size.width && p.y <= size.height { marks.push((i, p)) } }
+    let probe: Option<math.DVec2> = if s.cam.at is .Some(p) { camera.place(p, size) } else { .None }
+    v.canvas_static("camera marks", ui.Size { w, h }) { mut c =>
+        for m in marks { c.arc(point_of(m.1), 0.007 * h, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink: pin_ink() }) }
+        if probe is .Some(p) { for r in [0.005f32, 0.012] { c.arc(point_of(p), r * h, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink: handle_ink() }) } }
+    }
+    for m in marks { v.col("mark ${m.0}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: m.1.x.to_f32() + 6.0, top: (m.1.y.to_f32() - 22.0).max(0.0) } }) { mut v => number_mark(mut v, m.0, true) } }
+}
+
+/// The beam under the pointer: how high it runs over its table.
+pub fn State.beam_tip(s: State) -> str {
+    let .Some(b) = s.on_beam else { return "" }
+    if s.tool == .Camera || !s.beams || s.grip.is_some() { return "" }
+    let .Some(h) = lab_draw.beam_height(s.project.doc, s.trace, b.0) else { return "" }
+    "Beam ${s.long(h.0)} above ${h.1}"
+}
+
+fn beam_tip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    let text = s.beam_tip()
+    if text == "" { return }
+    let .Some(b) = s.on_beam else { return }
+    let wide = std.f32.ceil(v.measure_text(text, lab_widgets.caption())) + 12.0
+    v.col("beam tip place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (b.1 + 12.0).min(w - wide).max(0.0), top: (b.2 + 12.0).min(h - 18.0).max(0.0) } }) { mut v =>
+        v.row("beam tip", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), radius: 9.0 }), w: .Fixed(wide), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 11.0, lab_widgets.REGULAR, t.text) }
+    }
+}

@@ -1,0 +1,125 @@
+/// The definition of an imported part: its seat, its holes and where it came from. LabSetup's rules.
+namespace lab_import
+
+/// The names of the looks for faces without a colour, as they stand in the form and in the file.
+pub const FINISHES: [(str, str); 3] = [("anodized_black", "Anodized black"), ("stainless", "Stainless"), ("painted", "Painted")]
+
+pub fn finish_coat(finish: str) -> lab_step.Coat {
+    match finish {
+        "stainless" => lab_step.Coat { color: [0.75, 0.75, 0.75, 1.0], metal: 1.0, rough: 0.3 }
+        "painted" => lab_step.Coat { color: [0.6444797, 0.6444797, 0.6104956, 1.0], metal: 0.0, rough: 0.5 }
+        _ => lab_step.PLAIN
+    }
+}
+
+/// What the user says about a part before it is imported.
+@derive(Eq)
+pub struct Spec {
+    vendor: str
+    part: str
+    name: str
+    category: str = ""
+    finish: str = "anodized_black"
+    y_up: bool = true
+    /// More words for the definition, such as the page of the part. They win over our own.
+    more: Vec<(str, str)> = []
+}
+
+pub fn Spec.id(s: Spec) -> str { "${std.text.lower(s.vendor)}:${s.part}" }
+
+/// The kind of connector that a hole of this width most likely is: "thread" with its size, "bore" or "optic_bore".
+pub fn suggest(diameter: f64) -> (str, str) {
+    if diameter >= 12.0 { return ("optic_bore", "") }
+    if diameter >= 6.0 { return ("bore", "") }
+    // Tap drills and outer widths, as vendors draw either.
+    let best = ("M4", 3.3f64)
+    for t in [("M4", 3.3f64), ("8-32", 3.5), ("M4", 4.0), ("8-32", 4.17), ("M6", 5.0), ("1/4-20", 5.1)] { if (t.1 - diameter).abs() < (best.1 - diameter).abs() { best = t.clone() } }
+    ("thread", best.0.clone())
+}
+
+/// A connector or port at a place that looks along `z`.
+pub fn frame_at(origin: math.DVec3, z: math.DVec3) -> lab_core.Frame {
+    let side = if z.x.abs() < 0.9 { math.DVec3.X } else { math.DVec3.Y }
+    lab_core.Frame { origin, z, x: z.cross(side).cross(z).normalize_or_zero() }
+}
+
+/// Where the part stands on a table: over the hole in its foot that is nearest to its middle, or else its middle.
+pub fn seat_frame(features: [lab_core.Feature]) -> lab_core.Frame {
+    let feet: Vec<math.DVec3> = []
+    for f in features { if f is .Axis { origin, dir, radius, hole: true } && dir.z < -0.999390827 && origin.z.abs() <= 1.0 && 2.0 * radius >= 3.2 && 2.0 * radius <= 6.2 { feet.push(origin) } }
+    let low: f64 = 1e300
+    for p in feet { low = low.min(p.z) }
+    let best = math.DVec3.ZERO
+    let far: f64 = 1e300
+    for p in feet { let q = math.DVec3.new(p.x, p.y, 0.0); if p.z - low <= 1.0 && q.length() < far { far = q.length(); best = q } }
+    lab_core.Frame { origin: best, z: math.DVec3.new(0.0, 0.0, -1.0), x: math.DVec3.X }
+}
+
+/// The connectors that follow from the shape: the seat, and one for each hole.
+pub fn connectors_of(features: [lab_core.Feature]) -> Vec<lab_core.ConnectorDef> {
+    let out: Vec<lab_core.ConnectorDef> = [lab_core.ConnectorDef { name: "seat", kind: .HoleGridSeat, frame: seat_frame(features) }]
+    for f in features {
+        if f is .Axis { origin, dir, radius, hole: true } {
+            let wide = (radius * 200.0).round() / 100.0
+            let k = suggest(wide)
+            let kind: lab_core.ConnectorKind = if k.0 == "thread" { .Thread { spec: k.1.clone(), gender: .Female } } else if k.0 == "bore" { .Bore { diameter: wide, gender: .Female, lo: 0.0, hi: 0.0, has_range: false } } else { .OpticBore { diameter: wide, gender: .Female } }
+            out.push(lab_core.ConnectorDef { name: "hole_${out.len()}", kind: move kind, frame: frame_at(origin, dir) })
+        }
+    }
+    move out
+}
+
+/// The mark of a STEP file, to know it again.
+pub fn step_hash(bytes: [u8]) -> str { asset_name(bytes)[7..].clone() }
+
+/// The part of the library that was made from the same file.
+pub fn known_part(parts: lab_core.Parts, hash: str) -> str {
+    for d in parts.defs { if d.meta_text("step_hash") == hash { return d.id.clone() } }
+    ""
+}
+
+/// The definition of a part from its mesh and from what the user says about it.
+pub fn define_part(s: Spec, asset: str, file: str, hash: str, move features: Vec<lab_core.Feature>) -> lab_core.PartDef {
+    let meta: Vec<(str, str)> = [("finish", s.finish.clone()), ("source", file.clone()), ("step_hash", hash.clone())]
+    for m in s.more { if meta.find_index({ x => x.0 == m.0 }) is .Some(i) { meta[i].1 = m.1.clone() } else { meta.push(m.clone()) } }
+    meta.sort_by { a, b => a.0.cmp(b.0) }
+    lab_core.PartDef {
+        id: s.id(), vendor: s.vendor.clone(), part_number: s.part.clone(), name: s.name.clone(), category: if s.category == "" { "imported" } else { s.category.clone() }
+        geometry: .Mesh { asset: asset.clone() }, connectors: connectors_of(features), meta: move meta, features: move features
+    }
+}
+
+/// All triangles of one level of a mesh file, as one mesh.
+pub fn whole_mesh(glb: [u8], level: u64) -> lab_geom.Mesh fails { ImportError } {
+    let out = lab_geom.Mesh {}
+    let skins = try { lab_step.read_glb(glb, level)? } catch { lab_step.StepError { text, .. } => fail ImportError { text } }
+    for s in skins {
+        let from = out.points.len().to_u32()
+        out.points.append_copy(s.mesh.points)
+        out.normals.append_copy(s.mesh.normals)
+        for c in s.mesh.corners { out.corners.push(c + from) }
+    }
+    move out
+}
+
+/// Imports a STEP file as a part of the user's library: mesh, holes, faces and definition. `tell` as in `import_step`.
+pub fn import_part(path: str, library: str, s: Spec, tell: |f64| -> bool) -> (lab_core.PartDef, Imported) needs { std.sys.Fs } fails { ImportError } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { fail ImportError { text: "$path cannot be read." } }
+    let hash = step_hash(bytes)
+    let made = import_step(path, library, lab_step.Wish { y_up: s.y_up, coat: .Some(finish_coat(s.finish)) }, { x => tell(0.95 * x) })?
+    let .Some(glb) = (try std.sys.Fs.read(made.path)).ok() else { fail ImportError { text: "${made.path} cannot be read." } }
+    let def = define_part(s, made.asset, std.path.file_name(lab_system.plain(path)) ?? path.clone(), hash, detect_features(whole_mesh(glb, 0)?))
+    if !tell(1.0) { fail ImportError { text: "Cancelled." } }
+    try { lab_catalog.write_part(library, def)? } catch { lab_catalog.StoreError { text } => fail ImportError { text } }
+    (move def, move made)
+}
+
+/// The STEP files directly in a folder, by name.
+pub fn step_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(found) = (try std.sys.Fs.list(folder)).ok() else { return [] }
+    let names: Vec<str> = [e.name.clone() for e in found if is_step_name(e.name)]
+    names.sort()
+    ["$folder/$n" for n in names]
+}
+
+pub fn is_step_name(name: str) -> bool { let n = std.text.lower(name); n.ends_with(".step") || n.ends_with(".stp") }

@@ -1,0 +1,37 @@
+Package {
+    name: "lab_app"
+    version: "0.1.0"
+    entry: "lab_app.main"
+    // `lab_cuda` calls the driver of an NVIDIA card by addresses (`std.Unsafe`). No C code here. On Windows a program with a
+    // window gets no console window beside it.
+    ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lab_system", caps: [.Env, .Fs] }
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_step" }
+        Dep { name: "lab_render", caps: [.Scheduler] }
+        Dep { name: "lab_cuda", caps: [.Scheduler], allow_ffi: true }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_parts" }
+        Dep { name: "lab_draw" }
+        Dep { name: "lab_live" }
+        Dep { name: "lab_agent", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "lab_pipe", caps: [.Clock, .Env, .Fs, .Net], allow_ffi: true }
+        Dep { name: "lab_file", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "lab_catalog", caps: [.Env, .Fs] }
+        Dep { name: "lab_import", caps: [.Env, .Fs] }
+        Dep { name: "lab_view", caps: [.Scheduler] }
+        Dep { name: "lab_widgets" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "lab_dialogs", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "lab_frame", caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

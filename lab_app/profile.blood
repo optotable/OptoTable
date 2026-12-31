@@ -1,0 +1,637 @@
+/// The Beam profile tab: how thick one beam is along its way, the optics on it with their openings, its waists,
+/// power and polarization, the list of all ways, and the way drawn in the 3D view.
+namespace lab_app
+
+/// The place for the drawing of the chart; `main` fills it.
+pub const CHART_SLOT: u32 = 4
+/// Ways that are drawn at once with "Overlay all".
+const MOST_OVERLAID: u64 = 8
+/// Two names stand at least this far apart, in thousandths of the chart.
+const LABEL_GAP: f64 = 75.0
+const AXIS_W: f32 = 44.0
+const LANE_H: f32 = 50.0
+
+pub struct Card { label: str, value: str, level: u64 = 0 }
+
+pub struct Profile {
+    /// The way that was picked in the list or on the chart; empty when it goes by the selection.
+    picked: str = ""
+    seen: Option<lab_core.SelectionTarget> = .None
+    folded: Vec<str> = []
+    overlay: bool = false
+    /// The list of ways is closed.
+    shut: bool = false
+    /// The shown way first, and the others of "Overlay all".
+    views: Vec<lab_draw.PathView> = []
+    rows: Vec<lab_draw.PathRow> = []
+    cards: Vec<Card> = []
+    /// How far the chart reaches: along the way and up.
+    far: f64 = 1.0
+    high: f64 = 1.0
+    /// The place on the way under the pointer, and the row of the list under it.
+    at: Option<f64> = .None
+    over: str = ""
+    slid: f32 = 0.0
+    /// What the chart was made from, and how often it was made.
+    from: Option<(u64, u64, Option<lab_core.SelectionTarget>, lab_core.LengthUnit)> = .None
+    old: bool = true
+    rev: u64 = 0
+}
+
+pub enum ChartStep {
+    /// The pointer over the chart: thousandths of its width, or none when it left.
+    At(Option<f64>)
+    /// The pointer over a row of the list.
+    Over(str)
+    Slid(f32)
+}
+
+/// Whether the tab can be seen.
+pub fn State.profile_open(s: State) -> bool { s.in_front("profile") && s.wizard.is_none() }
+
+fn State.chart_step(mut s: State, move m: ChartStep) {
+    match move m {
+        .At(x) => s.profile.at = if x is .Some(k) { .Some(k / 1000.0 * s.profile.far) } else { .None }
+        .Over(key) => s.profile.over = move key
+        .Slid(y) => s.profile.slid = y
+    }
+}
+
+/// The actions of the tab: `profile.pick.<way>`, `profile.fold.<row>`, `profile.overlay` and `profile.tree`.
+fn State.profile_action(mut s: State, id: str) {
+    if id.starts_with("profile.pick.") { s.profile.picked = id[13..].clone(); s.profile.over = "" }
+    else if id.starts_with("profile.fold.") {
+        let key = id[13..]
+        let left: Vec<str> = [f.clone() for f in s.profile.folded if f != key]
+        if left.len() == s.profile.folded.len() { left.push(key.clone()) }
+        s.profile.folded = move left
+    } else if id == "profile.overlay" { s.profile.overlay = !s.profile.overlay }
+    else if id == "profile.tree" { s.profile.shut = !s.profile.shut }
+    s.profile.old = true
+}
+
+/// The way to show: the picked one while it is there, else the brightest through the selected part, else the first.
+priv fn State.main_way(mut s: State, all: Vec<Vec<u64>>) -> Vec<u64> {
+    let t = s.trace
+    let id = s.selected()
+    let on = t.segments.find_index { g => g.hit is .Some(h) && h.node == id }
+    if s.profile.seen != s.picked.first {
+        s.profile.seen = s.picked.first
+        // A click on another optic of a beam lets go of the picked way.
+        if id != 0 && on is .Some(_) { s.profile.picked = "" }
+    }
+    if s.profile.picked != "" { for p in all { if lab_draw.path_key_of(t, p) == s.profile.picked { return p.clone() } } }
+    if t.segments.len() == 0 { return [] }
+    let own: Option<u64> = if id == 0 { .None } else if on is .Some(_) { on } else { t.segments.find_index { g => g.source == id } }
+    lab_draw.strongest_through(t, own ?? 0)
+}
+
+/// Makes the chart new when something changed that it shows.
+pub fn State.plot(mut s: State) {
+    if !s.profile_open() {
+        if s.profile.views.len() > 0 || !s.profile.old { s.profile.views = []; s.profile.rows = []; s.profile.at = .None; s.profile.over = ""; s.profile.old = true }
+        return
+    }
+    let now: Option<(u64, u64, Option<lab_core.SelectionTarget>, lab_core.LengthUnit)> = .Some((s.store.rev, s.history.state_id(), s.picked.first, s.unit))
+    if !s.profile.old && now == s.profile.from { return }
+    s.profile.from = now
+    s.profile.old = false
+    s.profile.rev += 1
+    let ports = lab_optics.scene(s.project.doc, s.parts).ports
+    let all = lab_draw.beam_paths(s.trace)
+    let way = s.main_way(all)
+    let views: Vec<lab_draw.PathView> = []
+    if lab_draw.beam_profile(s.project.doc, s.trace, ports, way) is .Some(v) { views.push(v.clone()) }
+    if s.profile.overlay && views.len() > 0 {
+        for p in all {
+            if views.len() >= MOST_OVERLAID { break }
+            if lab_draw.path_key_of(s.trace, p) == views[0].key { continue }
+            if lab_draw.beam_profile(s.project.doc, s.trace, ports, p) is .Some(v) { views.push(v.clone()) }
+        }
+    }
+    s.profile.rows = lab_draw.path_rows(s.project.doc, s.trace, ports, s.profile.folded)
+    // The beam, with room for the openings that matter.
+    let far: f64 = 0.0
+    let wide: f64 = 0.0
+    for v in views { far = far.max(v.length); wide = wide.max(v.max_radius()) }
+    let caps: f64 = 0.0
+    if views.len() > 0 { for o in views[0].optics { if o.fill() > 0.5 { caps = caps.max(o.aperture / 2.0) } } }
+    s.profile.far = far.max(1e-6)
+    s.profile.high = (wide.max(1e-6) * 1.3).max(caps * 1.08)
+    s.profile.cards = s.beam_cards(if views.len() > 0 { .Some(views[0].length) } else { .None })
+    s.profile.views = move views
+}
+
+/// "50 %", or "<1 %" for a trace of light.
+fn power_words(power: f64) -> str { let p = std.text.fmt_f64_fixed_ties_even(power * 100.0, 0); if power > 0.0 && p == "0" { "<1 %" } else { "$p %" } }
+
+/// The four numbers beside the chart.
+fn State.beam_cards(s: State, length: Option<f64>) -> Vec<Card> {
+    if s.trace.segments.len() == 0 { return [Card { label: "Power at PD", value: "— (laser off)" }, Card { label: "Mode match", value: "—" }, Card { label: "Path length", value: "—" }, Card { label: "Clipped", value: "—" }] }
+    let best: f64 = -1.0
+    for g in s.trace.segments {
+        if g.hit is .Some(h) && s.project.doc.node(h.node) is .Some(n) && s.parts.get(n.part) is .Some(def) && (def.optical_ports.any { p => p.kind == "detector" }) { best = best.max(g.power) }
+    }
+    let match_ = lab_draw.best_coupling(s.project.doc, s.parts, s.trace)
+    let clipped: u64 = 0
+    for i in s.issues { if i.kind == .Clipped { clipped += 1 } }
+    [
+        Card { label: "Power at PD", value: if best < 0.0 { "— (no detector)" } else { power_words(best) } }
+        Card { label: "Mode match", value: if match_ is .Some(c) { "${std.text.fmt_f64_fixed_ties_even(c * 100.0, 0)} %" } else { "— (no fiber)" }, level: if (match_ ?? 1.0) < 0.9 { 2 } else { 0 } }
+        Card { label: "Path length", value: if length is .Some(l) { s.long(l) } else { "—" } }
+        Card { label: "Clipped", value: "$clipped", level: if clipped > 0 { 2 } else { 0 } }
+    ]
+}
+
+/// 1, 2 or 5 times a power of ten, so that about `n` steps reach `span`.
+pub fn nice_step(span: f64, n: f64) -> f64 {
+    let raw = (span / n).max(1e-9)
+    let p = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    for k in [1.0f64, 2.0, 5.0, 10.0] { if k * p >= raw { return k * p } }
+    10.0 * p
+}
+
+/// At most three digits after the point.
+pub fn short_number(x: f64) -> str { lab_core.format_decimal(x, 3) }
+
+/// Where the things of the tab lie, for a panel of `w` by `high` points.
+@derive(Copy)
+pub struct ChartPlace { list: bool, cards: bool, narrow: bool, wide: f32, plot: f32, tall: f32 }
+
+pub fn chart_place(s: State, w: f32, high: f32) -> ChartPlace {
+    let list = !s.profile.shut && w > 720.0
+    let cards = w > 900.0
+    let narrow = w < 460.0
+    let wide = (w - (if list { 331.0 } else { 0.0 }) - (if cards { 271.0 } else { 0.0 }) - 20.0).max(AXIS_W + 20.0)
+    ChartPlace { list, cards, narrow, wide, plot: wide - AXIS_W, tall: (high - 130.0 - (if narrow { 32.0 } else { 0.0 })).max(10.0) }
+}
+
+/// Changes whenever the drawing of the chart must be made new.
+pub fn chart_stamp(s: State, scale: f32) -> u64 {
+    let a = s.pane_size("profile")
+    let k: u64 = s.profile.rev
+    for x in [a.0.to_f64(), a.1.to_f64(), scale.to_f64()] { k = (k ^ std.f64.to_bits(x)).wrapping_mul(0x9E3779B97F4A7C15) }
+    for x in [s.project.doc.beam_pins.len(), if s.profile.shut { 1 } else { 2 }, match s.mode { .Dark => 1u64, .Light => 2, .Contrast => 3 }] { k = (k ^ x).wrapping_mul(0x9E3779B97F4A7C15) }
+    k
+}
+
+priv fn f2(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+/// From the way in mm and the radius in mm to thousandths of the plot, and from those to points of the drawing.
+@derive(Copy)
+priv struct Scale { left: f64, top: f64, kx: f64, ky: f64, far: f64, high: f64 }
+priv fn Scale.x(k: Scale, z: f64) -> f64 { z / k.far * 1000.0 }
+priv fn Scale.y(k: Scale, w: f64) -> f64 { 500.0 - w / k.high * 460.0 }
+priv fn Scale.p(k: Scale, x: f64, y: f64) -> str { "${f2(k.left + x * k.kx)} ${f2(k.top + y * k.ky)}" }
+
+priv fn State.scale(s: State, p: ChartPlace, left: f64, top: f64) -> Scale { Scale { left, top, kx: p.plot.to_f64() / 1000.0, ky: p.tall.to_f64() / 1000.0, far: s.profile.far, high: s.profile.high } }
+
+/// Adds a dashed line as SVG path words. Everything is in thousandths of the plot.
+priv fn dashes(mut out: str, k: Scale, a: (f64, f64), b: (f64, f64), dash: f64) {
+    let n = std.f64.ceil(std.f64.hypot(b.0 - a.0, b.1 - a.1) / dash / 1.8).max(1.0)
+    for i in 0..n.to_u64() {
+        let p = i.to_f64() / n
+        let q = (i.to_f64() + 0.55) / n
+        out.push("M${k.p(a.0 + (b.0 - a.0) * p, a.1 + (b.1 - a.1) * p)}L${k.p(a.0 + (b.0 - a.0) * q, a.1 + (b.1 - a.1) * q)}")
+    }
+}
+
+priv fn stroke(mut out: str, path: str, ink: ui.Color, width: f64) { if path != "" { out.push("<path d=\"$path\" fill=\"none\" stroke=\"${svg_ink(ink)}\" stroke-width=\"$width\" stroke-opacity=\"${f2(ink.a.to_f64())}\"/>") } }
+
+priv fn State.way_ink(s: State, i: u64) -> ui.Color { if i == 0 { ray_ink(s.profile.views[0].wavelength_nm) } else { overlay_ink(i - 1) } }
+
+/// The marks on the radius axis: the radius in mm, and its words.
+fn radius_marks(high: f64) -> Vec<(f64, str)> {
+    let step = nice_step(high, 2.0)
+    let out: Vec<(f64, str)> = []
+    let k = -std.f64.floor(high / step)
+    while k * step <= high + 1e-9 {
+        let w = k * step
+        out.push((w, if w.abs() < 1e-12 { "0" } else if w > 0.0 { "+${short_number(w)}" } else { "−${short_number(-w)}" }))
+        k += 1.0
+    }
+    move out
+}
+
+/// The chart without its words: the symbols over the plot, the grid, the beams, the openings and the pins.
+pub fn chart_svg(s: State, t: lab_widgets.Look, p: ChartPlace) -> str {
+    let top = (LANE_H + 2.0).to_f64()
+    let k = s.scale(p, AXIS_W.to_f64(), top)
+    let w = p.wide.to_f64()
+    let h = top + p.tall.to_f64()
+    let ground = ui.Color.over_srgb(t.dock, ui.Color.srgb(0, 0, 0, 1.0), 24.0 / 255.0)
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${f2(w)} ${f2(h)}\"><rect x=\"0\" y=\"0\" width=\"${f2(w)}\" height=\"${f2(h)}\" fill=\"${svg_ink(t.dock)}\"/><rect x=\"${f2(k.left)}\" y=\"${f2(top)}\" width=\"${f2(w - k.left)}\" height=\"${f2(h - top)}\" fill=\"${svg_ink(ground)}\"/>"
+    let views = s.profile.views.len()
+    if views == 0 { out.push("</svg>"); return move out }
+    let v = s.profile.views.get_view(0) ?? return move out
+    let grid = ""
+    for m in radius_marks(k.high) { grid.push("M${k.p(0.0, k.y(m.0))}L${k.p(1000.0, k.y(m.0))}") }
+    stroke(mut out, grid, t.hairline, 1.0)
+    // The stretch where the beam stays thin, around each waist.
+    for q in v.waists {
+        if 2.0 * q.zr >= 0.6 * k.far { continue }
+        let a = k.x((q.z - q.zr).max(0.0))
+        let b = k.x((q.z + q.zr).min(v.length))
+        out.push("<path d=\"M${k.p(a, 0.0)}L${k.p(b, 0.0)}L${k.p(b, 1000.0)}L${k.p(a, 1000.0)}Z\" fill=\"#ffffff\" fill-opacity=\"0.063\"/>")
+    }
+    let guides = ""
+    let caps = ["", "", ""]
+    for o in v.optics {
+        let x = k.x(o.z)
+        dashes(mut guides, k, (x, 0.0), (x, 1000.0), 14.0)
+        let fill = o.fill()
+        let r = o.aperture / 2.0
+        if fill <= 0.0 || r > k.high { continue }
+        let kind: u64 = if fill > 0.8 { 2 } else if fill > 0.5 { 1 } else { 0 }
+        for q in [(r, 18.0f64), (-r, -18.0)] { caps[kind].push("M${k.p(x - 6.0, k.y(q.0) + q.1)}L${k.p(x - 6.0, k.y(q.0))}L${k.p(x + 6.0, k.y(q.0))}L${k.p(x + 6.0, k.y(q.0) + q.1)}") }
+    }
+    stroke(mut out, guides, ui.Color.srgb(138, 148, 166, 0.4), 1.0)
+    for i in 0..views {
+        let ink = svg_ink(s.way_ink(i))
+        let points = s.profile.views[i].points.clone()
+        let up = ""
+        for j in 0..points.len() { up.push("${if j == 0 { "M" } else { "L" }}${k.p(k.x(points[j].x), k.y(points[j].y))}") }
+        let back = ""
+        for j in 0..points.len() { let q = points[points.len() - 1 - j]; back.push("L${k.p(k.x(q.x), k.y(-q.y))}") }
+        out.push("<path d=\"$up${back}Z\" fill=\"$ink\" fill-opacity=\"${if s.profile.overlay { "0.18" } else { "0.30" }}\"/><path d=\"${up}M${back[1..]}\" fill=\"none\" stroke=\"$ink\" stroke-width=\"1.5\"/>")
+    }
+    let turns = ""
+    for z in v.passes { dashes(mut turns, k, (k.x(z), 0.0), (k.x(z), 1000.0), 10.0) }
+    stroke(mut out, turns, t.soft, 1.0)
+    let stubs = ""
+    for q in v.stubs { dashes(mut stubs, k, (k.x(q.z), 500.0), (k.x(q.z) + 30.0, 140.0), 10.0) }
+    stroke(mut out, stubs, s.way_ink(0), 1.2)
+    stroke(mut out, caps[0], cap_ink(), 2.0)
+    stroke(mut out, caps[1], t.warning, 2.0)
+    stroke(mut out, caps[2], t.danger, 2.0)
+    let pins = ""
+    for b in s.project.doc.beam_pins { if v.z_of(s.trace, b.at) is .Some(z) { pins.push("M${k.p(k.x(z), 30.0)}L${k.p(k.x(z), 1000.0)}") } }
+    stroke(mut out, pins, pin_ink(), 1.5)
+    // The symbols of the optics, over their places.
+    for o in v.optics {
+        let x = k.left + k.x(o.z) * k.kx
+        let i: Option<u64> = if s.project.doc.node(o.node) is .Some(n) && s.parts.get(n.part) is .Some(def) { lab_draw.symbol_of(s.all, n, def) } else { .None }
+        if i is .Some(j) { out.push(s.all[j].placed(x, 23.0, 90.0, 26.0, "#c9ced8", 0.8)) } else { out.push("<rect x=\"${f2(x - 1.5)}\" y=\"14\" width=\"3\" height=\"18\" fill=\"${svg_ink(t.soft)}\"/>") }
+    }
+    out.push("</svg>")
+    move out
+}
+
+/// Words on a plate over the chart. `up` is where the plate stands: 0 above the point, 1 below it, 2 at the foot.
+priv fn plate(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, text: str, x: f32, y: f32, ink: ui.Color, border: ui.Color, bold: bool, bare: bool, round: bool) {
+    let font = ui.Font.sized(10.0, if bold { lab_widgets.BOLD } else { lab_widgets.REGULAR })
+    let w = std.f32.ceil(v.measure_text(text, font)) + if bare { 0.0 } else { 12.0 }
+    // A plate that would begin left of the chart moves in, for the toolkit has no places below 0.
+    v.col("$key place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (x - w / 2.0).max(0.0), top: y.max(0.0) } }) { mut v =>
+        let st = if bare { v.style(ui.Style {}) } else { v.style(ui.Style { bg: .Some(t.dock), border_w: if border.a > 0.0 { 1.0 } else { 0.0 }, border: .Some(border), radius: if round { 8.0 } else { 4.0 } }) }
+        v.row(key, ui.Box { style: st, w: .Fixed(w), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 10.0, if bold { lab_widgets.BOLD } else { lab_widgets.REGULAR }, ink) }
+    }
+}
+
+/// A thing of the chart at a place.
+priv fn dot_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, st: ui.Style) {
+    v.col("$key place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x.max(0.0), top: y.max(0.0) } }) { mut v => v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(st) }) }
+}
+
+/// The tab.
+pub fn profile_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, high: f32) {
+    let p = chart_place(s, w, high)
+    v.row("profile", ui.Box { w: .Fixed(w), h: .Fixed(high) }) { mut v =>
+        if p.list { way_list(s, mut v, t, high); v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.hairline) }) }) }
+        v.col("chart", ui.Box { w: .Fixed(p.wide + 20.0), h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 6.0, right: 12.0, bottom: 6.0 } }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(28.0), gap: 14.0, align: .Center }) { mut v =>
+                way_chip(s, mut v, t, p)
+                if s.stale.len() > 0 && !p.narrow { lab_widgets.ink_text(mut v, "old", "Beams out of date", 11.0, lab_widgets.REGULAR, t.warning) }
+                if !p.narrow { path_buttons(s, mut v, t); v.spacer("free", .Fill, .Fixed(1.0)) }
+            }
+            if p.narrow { v.row("do", ui.Box { h: .Fixed(30.0), gap: 10.0, align: .Center }) { mut v => path_buttons(s, mut v, t) } }
+            v.stack("drawing", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fixed(p.wide), h: .Fixed(LANE_H + 2.0 + p.tall) }) { mut v => chart(s, mut v, t, p) }
+            path_axis(s, mut v, t, p)
+            power_strip(s, mut v, t, p)
+        }
+        if p.cards { v.rect("line 2", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.hairline) }) }); cards(s, mut v, t) }
+    }
+}
+
+priv fn path_buttons(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    action_pill(s, mut v, "Recalculate path", t, "beam.recalc.path", 0, .Hug)
+    let on = s.profile.overlay
+    v.row("overlay", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("switch", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent } else { ui.Color.srgb(93, 99, 112, 1.0) }), radius: 7.0 }), w: .Fixed(26.0), h: .Fixed(14.0), align: .Center, pad: ui.Insets { left: if on { 14.0 } else { 2.0 } } }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), radius: 5.0 }) })
+        }
+        lab_widgets.ink_text(mut v, "label", "Overlay all", 13.0, lab_widgets.REGULAR, t.text)
+    }
+    v.describe_label("Overlay all")
+    lab_widgets.act(mut v, true, on, "", .Run("profile.overlay"))
+}
+
+/// The name of the shown way. A click opens and closes the list.
+priv fn way_chip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: ChartPlace) {
+    let title = if s.profile.views.len() > 0 { s.profile.views[0].title.clone() } else { "No beam path" }
+    let rest: f32 = if p.narrow { 0.0 } else { 2.0 * 14.0 + std.f32.ceil(v.measure_text("Recalculate path", ui.Font.sized(12.0, lab_widgets.SEMIBOLD))) + 28.0 + 26.0 + 8.0 + std.f32.ceil(v.measure_text("Overlay all", lab_widgets.body())) + 15.0 + (if s.stale.len() > 0 { std.f32.ceil(v.measure_text("Beams out of date", lab_widgets.caption())) + 14.0 } else { 0.0 }) }
+    let w = (p.wide - rest).min(760.0).max(120.0)
+    v.row("way", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), hover_bg: .Some(t.control_hover), radius: 14.0, border_w: 1.0, border: .Some(path_ink()) }), w: .Fixed(w), h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, right: 10.0 } }) { mut v =>
+        if s.profile.views.len() > 0 { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(s.way_ink(0)), radius: 4.0 }) }) }
+        lab_widgets.ink_text(mut v, "title", lab_widgets.cut(mut v, title, ui.Font.sized(11.0, lab_widgets.SEMIBOLD), w - 60.0), 11.0, lab_widgets.SEMIBOLD, t.text)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "sign", if s.profile.shut { "▾" } else { "‹" }, 13.0, lab_widgets.REGULAR, t.soft)
+    }
+    v.describe_label(title)
+    v.on_click(.Run("profile.tree"))
+}
+
+/// Every way of every laser: a click on a way shows it, one on a laser or splitter folds it.
+priv fn way_list(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, high: f32) {
+    let main = if s.profile.views.len() > 0 { s.profile.views[0].key.clone() } else { "" }
+    v.col("paths", ui.Box { w: .Fixed(330.0), h: .Fill, gap: 4.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 4.0, bottom: 8.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+            lab_widgets.ink_text(mut v, "title", "Beam paths", 13.0, lab_widgets.SEMIBOLD, t.text)
+            v.spacer("free", .Fill, .Fixed(1.0))
+            v.row("shut", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v => v.text("text", "‹ collapse", v.style(ui.Style { color: .Some(t.faint), hover_color: .Some(t.text), font: lab_widgets.caption() })) }
+            v.describe_label("Close the list of beam paths")
+            v.on_click(.Run("profile.tree"))
+        }
+        let tall = high - 16.0 - 20.0 - 4.0 - 18.0
+        let n = s.profile.rows.len()
+        let slid = s.profile.slid
+        if n == 0 { v.row("none", ui.Box { h: .Fixed(tall), align: .Start }) { mut v => lab_widgets.ink_text(mut v, "text", if s.stale.len() > 0 { "No beam calculated yet." } else { "No beam: place a laser and turn it on." }, 11.0, lab_widgets.REGULAR, t.faint) } }
+        else {
+            v.stack("rows", ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fixed(318.0), h: .Fixed(tall) }) { mut v =>
+                let far = (24.0 * n.to_f32() - tall).max(0.0)
+                let up = slid.clamp(0.0, far)
+                let first = (up / 24.0).to_u64()
+                let end = least(n, first + (tall / 24.0).to_u64() + 2)
+                v.list("list", ui.Box { w: .Fixed(318.0), h: .Fixed(tall) }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * 24.0 - up, sticky: .None, count: n }) { mut v => for i in first..end { way_row(s, mut v, t, i, main) } }
+                v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => if e.kind is .Wheel { dx: _, dy, precise: _ } { .Send(.Chart(.Slid((up + dy).clamp(0.0, far)))) } else { .Pass } }
+            }
+        }
+        lab_widgets.ink_text(mut v, "foot", lab_widgets.cut(mut v, "PBS: T = p, R = s · BS: T / R by ratio · DM: T / R by wavelength", lab_widgets.caption(), 316.0), 11.0, lab_widgets.REGULAR, t.faint)
+    }
+}
+
+priv fn way_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: u64, main: str) {
+    let r = s.profile.rows.get_view(i) ?? return
+    let leaf = r.kind == .Leaf
+    let here = leaf && r.key == main
+    let ink = t.faint
+    if !r.weak {
+        let nm: f64 = 780.0
+        for g in s.trace.segments { if g.source == r.source { nm = g.wavelength_nm; break } }
+        ink = ray_ink(nm)
+        for j in 0..s.profile.views.len() { if s.profile.views[j].key == r.key { ink = s.way_ink(j) } }
+    }
+    let left = 4.0 + r.level.to_f32() * 14.0
+    let st = v.style(ui.Style { bg: .Some(if here { ui.Color.over_srgb(t.dock, path_ink(), 34.0 / 255.0) } else { lab_widgets.clear() }), hover_bg: if here { .None } else { .Some(t.control_hover) }, radius: 5.0, border_w: if here { 1.0 } else { 0.0 }, border: .Some(path_ink()) })
+    v.row("w$i", ui.Box { style: st, w: .Fixed(318.0), h: .Fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets { left, right: 6.0 } }) { mut v =>
+        v.row("fold", ui.Box { w: .Fixed(10.0), h: .Fill, align: .Center }) { mut v => if !leaf { lab_widgets.ink_text(mut v, "sign", if r.folded { "›" } else { "⌄" }, 13.0, lab_widgets.REGULAR, t.faint) } }
+        let d: f32 = if r.kind == .Branch { 8.0 } else { 7.0 }
+        v.rect("dot", ui.Box { w: .Fixed(d), h: .Fixed(d), style: v.style(ui.Style { bg: .Some(ink), radius: if r.kind == .Branch { 1.0 } else { d / 2.0 } }) })
+        let detail = "${r.detail}${if here { "  ✓" } else { "" }}"
+        let room = 318.0 - left - 6.0 - 10.0 - d - 20.0 - std.f32.ceil(v.measure_text(detail, lab_widgets.caption()))
+        let face = if r.kind == .Source { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }
+        lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, r.text, ui.Font.sized(11.0, face), room), 11.0, face, if r.weak { t.faint } else { t.text })
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "detail", detail, 11.0, lab_widgets.REGULAR, if here { path_ink() } else { t.faint })
+    }
+    v.describe_label("${r.text}, ${r.detail}")
+    if here { v.describe(ui.SELECTED, "") }
+    v.on_click(.Run("${if leaf { "profile.pick." } else { "profile.fold." }}${r.key}"))
+    let key = if leaf { r.key.clone() } else { "" }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind { .Move => if s.profile.over == key { .Pass } else { .Send(.Chart(.Over(key.clone()))) }, .Leave => .Send(.Chart(.Over(""))), _ => .Pass }
+    }
+}
+
+/// The drawing with the words over it.
+priv fn chart(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: ChartPlace) {
+    let top = LANE_H + 2.0
+    lab_widgets.slot_image(mut v, "pixels", p.wide, top + p.tall, CHART_SLOT)
+    v.describe_label("Beam profile chart")
+    let k = s.scale(p, AXIS_W.to_f64(), top.to_f64())
+    let plot = p.plot.to_f64()
+    let left = AXIS_W.to_f64()
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind { .Move => if e.x < AXIS_W || e.y < LANE_H + 2.0 { if s.profile.at.is_some() { .Send(.Chart(.At(.None))) } else { .Pass } } else { .Send(.Chart(.At(.Some((e.x.to_f64() - left) / plot * 1000.0)))) }, .Leave => .Send(.Chart(.At(.None))), _ => .Pass }
+    }
+    if s.profile.views.len() == 0 {
+        v.row("none", ui.Box { w: .Fixed(p.wide), h: .Fixed(top + p.tall), align: .Center, justify: .Center, pad: ui.Insets { left: AXIS_W, top } }) { mut v => lab_widgets.ink_text(mut v, "text", if s.stale.len() > 0 { "No beam calculated yet." } else { "No beam to plot: place a laser and turn it on." }, 13.0, lab_widgets.REGULAR, t.faint) }
+        return
+    }
+    let w = s.profile.views.get_view(0) ?? return
+    // The names of the optics, and words that would lie on each other left out: the pointer shows them all.
+    let named: f64 = -1e9
+    let arrow: f64 = -1e9
+    let n: u64 = 0
+    for o in w.optics {
+        n += 1
+        let x = k.x(o.z)
+        let px = (k.left + x * k.kx).to_f32()
+        if x - named >= LABEL_GAP {
+            named = x
+            if !p.narrow { let name = lab_widgets.cut(mut v, o.label, ui.Font.sized(10.0, lab_widgets.REGULAR), 90.0); let half = v.measure_text(name, ui.Font.sized(10.0, lab_widgets.REGULAR)) / 2.0; lab_widgets.text_at(mut v, "name $n", name, (px - half).min(p.wide - 2.0 * half).max(0.0), 37.0, 10.0, lab_widgets.REGULAR, t.soft) }
+        }
+        let fill = o.fill()
+        let r = o.aperture / 2.0
+        if fill <= 0.0 { continue }
+        if r > k.high {
+            if x - arrow >= LABEL_GAP * 0.6 { arrow = x; plate(mut v, "large $n", t, "↑Ø${short_number(o.aperture)}", px, top + 0.004 * p.tall, t.faint, lab_widgets.clear(), false, true, false) }
+        } else if fill > 0.5 {
+            let ink = if fill > 0.8 { t.danger } else { t.warning }
+            plate(mut v, "cap $n", t, "Ø${short_number(o.aperture)} · ${std.text.fmt_f64_fixed_ties_even(fill * 100.0, 0)} %", px, top + (k.y(r) * k.ky).to_f32() - 19.0, ink, ink, true, false, false)
+        }
+    }
+    // The waists: a dot on each way, and words for the shown one.
+    for i in 0..s.profile.views.len() {
+        for j in 0..s.profile.views[i].waists.len() {
+            let q = s.profile.views[i].waists[j]
+            let px = (k.left + k.x(q.z) * k.kx).to_f32()
+            dot_at(mut v, "waist $i-$j", px - 3.5, top + p.tall / 2.0 - 3.5, 7.0, 7.0, ui.Style { bg: .Some(t.text), radius: 3.5 })
+            if i == 0 { plate(mut v, "thin $j", t, "w0 ${short_number(q.w0)} mm @ ${std.text.fmt_f64_fixed_ties_even(q.z, 0)} mm", px, top + (k.y(-q.w0) * k.ky).to_f32() + 8.0, t.text, t.hairline, false, false, false) }
+        }
+    }
+    for i in 0..w.passes.len() { plate(mut v, "pass $i", t, "← pass ${i + 1} | pass ${i + 2} →", (k.left + k.x(w.passes[i]) * k.kx).to_f32(), top + p.tall - 20.0, t.text, lab_widgets.clear(), false, false, true) }
+    for m in radius_marks(k.high) { let wide = v.measure_text(m.1, ui.Font.sized(10.0, lab_widgets.REGULAR)); lab_widgets.text_at(mut v, "r ${m.1}", m.1, (AXIS_W - wide - 6.0).max(0.0), top + (k.y(m.0) * k.ky).to_f32() - 6.0, 10.0, lab_widgets.REGULAR, t.faint) }
+    lab_widgets.text_at(mut v, "w", "w", 0.0, top + p.tall / 2.0 - 6.0, 10.0, lab_widgets.REGULAR, t.faint)
+    // The Beam Camera's place, while the pointer is not on the chart.
+    let at = s.profile.at
+    let blue = handle_ink()
+    if at.is_none() && s.cam.at is .Some(q) && w.z_of(s.trace, q) is .Some(z) { dot_at(mut v, "probe", std.f32.round((k.left + k.x(z) * k.kx).to_f32()), top, 1.0, p.tall, ui.Style { bg: .Some(blue) }) }
+    // The other ways out of the splitters. A click changes to that way.
+    for i in 0..w.stubs.len() {
+        let q = w.stubs.get_view(i) ?? continue
+        let text = "${q.text}  ▸"
+        let font = ui.Font.sized(10.0, lab_widgets.REGULAR)
+        let wide = std.f32.ceil(v.measure_text(text, font)) + 12.0
+        let px = (k.left + (k.x(q.z) + 30.0) * k.kx).to_f32() - wide / 2.0
+        v.col("stub $i place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px.max(0.0), top: top + (0.14 * p.tall - 19.0).max(0.0) } }) { mut v =>
+            v.row("stub", ui.Box { style: v.style(ui.Style { bg: .Some(t.dock), hover_bg: .Some(t.control_hover), radius: 8.0, border_w: 1.0, border: .Some(s.way_ink(0)) }), w: .Fixed(wide), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 10.0, lab_widgets.REGULAR, t.text) }
+            v.describe_label("Show the way ${q.text}")
+            v.on_click(.Run("profile.pick.${q.key}"))
+        }
+    }
+    // The pins, on top of all of them.
+    for i in 0..s.project.doc.beam_pins.len() {
+        if w.z_of(s.trace, s.project.doc.beam_pins[i].at) is .Some(z) {
+            let px = (k.left + k.x(z) * k.kx).to_f32() - 7.0
+            v.col("pin $i place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px.max(0.0), top } }) { mut v =>
+                v.row("pin", ui.Box { style: v.style(ui.Style { bg: .Some(pin_ink()), radius: 2.0 }), w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "${i + 1}", 10.0, lab_widgets.BOLD, ui.Color.srgb(27, 27, 31, 1.0)) }
+            }
+        }
+    }
+    if at is .Some(z) && w.reading(s.trace, z.clamp(0.0, w.length)) is .Some(r) {
+        let px = (k.left + k.x(z.clamp(0.0, w.length)) * k.kx).to_f32()
+        dot_at(mut v, "line", std.f32.round(px), top, 1.0, p.tall, ui.Style { bg: .Some(blue) })
+        for q in [(1.0f64, "up"), (-1.0, "down")] { dot_at(mut v, q.1, px - 4.0, top + (k.y(q.0 * r.w) * k.ky).to_f32() - 4.0, 8.0, 8.0, ui.Style { bg: .Some(t.dock), radius: 4.0, border_w: 1.5, border: .Some(blue) }) }
+        let words = hover_words(w, z.clamp(0.0, w.length), r)
+        let wide: f32 = 0.0
+        for l in words { wide = wide.max(std.f32.ceil(v.measure_text(l, lab_widgets.caption()))) }
+        wide += 20.0
+        v.col("reading place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (if k.x(z) > 600.0 { px - wide - 10.0 } else { px + 10.0 }).max(0.0), top: top + 6.0 } }) { mut v =>
+            v.col("reading", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), radius: 6.0, border_w: 1.0, border: .Some(t.hairline) }), w: .Fixed(wide), h: .Hug, pad: ui.Insets.xy(10.0, 7.0) }) { mut v => for i in 0..words.len() { lab_widgets.ink_text(mut v, "l$i", words[i], 11.0, lab_widgets.REGULAR, t.text) } }
+        }
+    }
+}
+
+/// What the beam is at a place of the way.
+pub fn hover_words(w: lab_draw.PathView, z: f64, r: lab_draw.PathReading) -> Vec<str> {
+    let signed = if r.r >= 0.0 { "+" } else { "" }
+    let bend = if !r.r.is_finite() || r.r.abs() > 1e7 { "∞ (flat)" } else if r.r.abs() >= 1e4 { "$signed${std.text.fmt_f64_fixed_ties_even(r.r / 1000.0, 1)} m" } else { "$signed${std.text.fmt_f64_fixed_ties_even(r.r, 0)} mm" }
+    let pass = if w.passes.len() > 0 { " · pass ${r.pass}" } else { "" }
+    ["z  ${std.text.fmt_f64_fixed_ties_even(z, 1)} mm$pass", "Ø 1/e²  ${short_number(2.0 * r.w)} mm", "R  $bend", "Power  ${lab_draw.percent(r.share)} of source", "● shown in the view"]
+}
+
+/// Millimetres of the way, under the plot.
+priv fn path_axis(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: ChartPlace) {
+    v.stack("way axis", ui.Box { w: .Fixed(p.wide), h: .Fixed(14.0) }) { mut v =>
+        if s.profile.views.len() == 0 { return }
+        let font = ui.Font.sized(10.0, lab_widgets.REGULAR)
+        let words = "optical path from source, mm"
+        let end = p.wide - v.measure_text(words, font)
+        let far = s.profile.far
+        let step = nice_step(far, 7.0)
+        for i in 0..std.f64.floor(far / step).to_u64() + 1 {
+            let z = i.to_f64() * step
+            if z / far > 0.86 { break }
+            let text = short_number(z)
+            let wide = v.measure_text(text, font)
+            let x = AXIS_W + (z / far).to_f32() * p.plot - wide / 2.0
+            if x + wide + 8.0 < end { lab_widgets.text_at(mut v, "z$i", text, x, 0.0, 10.0, lab_widgets.REGULAR, t.faint) }
+        }
+        lab_widgets.text_at(mut v, "words", words, end.max(0.0), 0.0, 10.0, lab_widgets.REGULAR, t.faint)
+    }
+}
+
+/// The power and polarization of each stretch.
+priv fn power_strip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: ChartPlace) {
+    v.stack("power", ui.Box { w: .Fixed(p.wide), h: .Fixed(18.0) }) { mut v =>
+        if s.profile.views.len() == 0 { return }
+        lab_widgets.text_at(mut v, "name", "Power", 0.0, 3.0, 10.0, lab_widgets.REGULAR, t.faint)
+        let w = s.profile.views.get_view(0) ?? return
+        for i in 0..w.power.len() {
+            let r = w.power.get_view(i) ?? continue
+            let a = r.z0 / s.profile.far * 1000.0
+            let b = r.z1 / s.profile.far * 1000.0
+            let wide = ((b - a) / 1000.0).to_f32() * p.plot - 2.0
+            let words = if b - a >= LABEL_GAP { "${lab_draw.percent(r.share)} · ${r.pol}" } else { "" }
+            v.col("p$i place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: AXIS_W + (a / 1000.0).to_f32() * p.plot + 1.0 } }) { mut v =>
+                v.row("part", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.dock, s.way_ink(0), 0.15 + 0.45 * r.share.to_f32().min(1.0))), radius: 3.0 }), w: .Fixed(wide.max(1.0)), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v => if words != "" { lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, words, ui.Font.sized(10.0, lab_widgets.REGULAR), wide), 10.0, lab_widgets.REGULAR, t.text) } }
+            }
+        }
+    }
+}
+
+/// The numbers beside the chart.
+priv fn cards(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let box = ui.Style { bg: .Some(t.control), radius: 8.0 }
+    v.col("cards", ui.Box { w: .Fixed(270.0), h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        for r in 0..2u64 {
+            v.row("r$r", ui.Box { h: .Fixed(44.0), gap: 6.0 }) { mut v =>
+                for c in 0..2u64 {
+                    let i = 2 * r + c
+                    if i >= s.profile.cards.len() { continue }
+                    let k = s.profile.cards.get_view(i) ?? continue
+                    v.col("c$c", ui.Box { style: v.style(box), w: .Fixed(124.0), h: .Fill, gap: 2.0, justify: .Center, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+                        lab_widgets.ink_text(mut v, "label", k.label, 11.0, lab_widgets.REGULAR, t.soft)
+                        let size: f32 = if k.value.char_count() > 10 { 13.0 } else { 18.0 }
+                        lab_widgets.ink_text(mut v, "value", lab_widgets.cut(mut v, k.value, ui.Font.sized(size, lab_widgets.SEMIBOLD), 108.0), size, lab_widgets.SEMIBOLD, if k.level == 2 { t.warning } else { t.text })
+                    }
+                    v.describe_label("${k.label}: ${k.value}")
+                }
+            }
+        }
+        let tight = tightest_words(s)
+        v.col("tightest", ui.Box { style: v.style(box), h: .Fixed(58.0), gap: 3.0, justify: .Center, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+            lab_widgets.ink_text(mut v, "label", "Tightest aperture", 11.0, lab_widgets.REGULAR, t.soft)
+            v.row("name", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(if tight.2 == 2 { t.danger } else if tight.2 == 1 { t.warning } else { cap_ink() }), radius: 4.0 }) })
+                lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, tight.0, ui.Font.sized(13.0, lab_widgets.SEMIBOLD), 220.0), 13.0, lab_widgets.SEMIBOLD, t.text)
+            }
+            lab_widgets.ink_text(mut v, "detail", lab_widgets.cut(mut v, tight.1, lab_widgets.caption(), 234.0), 11.0, lab_widgets.REGULAR, t.faint)
+        }
+        v.col("caps", ui.Box { style: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(t.hairline) }), h: .Fixed(42.0), gap: 4.0, justify: .Center, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+            lab_widgets.ink_text(mut v, "label", "Aperture caps", 11.0, lab_widgets.REGULAR, t.soft)
+            v.row("kinds", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                for k in [("< 50 %", cap_ink()), ("> 50 %", t.warning), ("> 80 % clips", t.danger)] {
+                    v.row(k.0, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v => v.rect("line", ui.Box { w: .Fixed(12.0), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(k.1) }) }); lab_widgets.ink_text(mut v, "text", k.0, 10.0, lab_widgets.REGULAR, t.soft) }
+                }
+            }
+        }
+    }
+}
+
+/// The optic that the beam fills most: its name, what that means, and 0, 1 or 2 for how bad it is.
+pub fn tightest_words(s: State) -> (str, str, u64) {
+    if s.profile.views.len() == 0 { return ("—", "", 0) }
+    let v = s.profile.views.get_view(0) ?? return ("—", "", 0)
+    let .Some(i) = v.tightest() else { return ("—", "No aperture on this path", 0) }
+    let o = v.optics.get_view(i) ?? return ("—", "", 0)
+    let fill = o.fill()
+    let level: u64 = if fill > 0.8 { 2 } else if fill > 0.5 { 1 } else { 0 }
+    ("${o.label} · beam fills ${std.text.fmt_f64_fixed_ties_even(fill * 100.0, 0)} %", "Ø${short_number(o.aperture)} mm clear aperture${if level == 2 { ", clipping" } else if level == 1 { ", little margin" } else { ", plenty of margin" }}", level)
+}
+
+/// The shown way in the 3D view, yellow and on top of everything, and dashed the way under the pointer in the list.
+fn way_lines(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32) {
+    if !s.profile_open() || s.profile.views.len() == 0 { return }
+    let size = s.size()
+    let yellow = path_ink().with_alpha(0.55)
+    let thick = ui.canvas.StrokeStyle { width: 7.0, ink: yellow, caps: ui.canvas.STROKE_OVERLAY }
+    let thin = ui.canvas.StrokeStyle { width: 5.0, ink: yellow, caps: ui.canvas.STROKE_OVERLAY }
+    let over: Vec<u64> = []
+    if s.profile.over != "" { for p in lab_draw.beam_paths(s.trace) { if lab_draw.path_key_of(s.trace, p) == s.profile.over { over = p.clone(); break } } }
+    let seen: Vec<(math.DVec2, math.DVec2)> = []
+    for i in s.profile.views[0].pieces { if i < s.trace.segments.len() && camera.place_line(s.trace.segments[i].start, s.trace.segments[i].end, size) is .Some(l) { seen.push(l) } }
+    let dashed: Vec<(math.DVec2, math.DVec2)> = []
+    let long: f64 = 0.0
+    for i in over { if camera.place_line(s.trace.segments[i].start, s.trace.segments[i].end, size) is .Some(l) { dashed.push(l); long += l.0.distance(l.1) } }
+    let step = (long / 120.0).max(16.0)
+    let mark: Option<math.DVec2> = .None
+    if s.profile.at is .Some(z) && s.profile.views[0].reading(s.trace, z.clamp(0.0, s.profile.views[0].length)) is .Some(r) { mark = camera.place(r.at, size) }
+    v.canvas_static("way", ui.Size { w, h }) { mut c =>
+        for i in 0..least(seen.len(), 120) { let l = seen[i]; c.line(point_of(l.0), point_of(l.1), thick) }
+        for l in dashed {
+            let n = std.f64.ceil(l.0.distance(l.1) / step).max(1.0)
+            for j in 0..n.to_u64() { c.line(point_of(l.0.lerp(l.1, j.to_f64() / n)), point_of(l.0.lerp(l.1, (j.to_f64() + 0.55) / n)), thin) }
+        }
+        if mark is .Some(m) { for r in [0.005f32, 0.012] { c.arc(point_of(m), r * h, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink: handle_ink() }) } }
+    }
+}
+
+pub fn point_of(p: math.DVec2) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x.to_f32(), p.y.to_f32()) }
+
+/// The name of the shown way, at the top of the 3D view.
+fn way_label(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    if !s.way_named() { return }
+    let font = ui.Font.sized(11.0, lab_widgets.SEMIBOLD)
+    let text = lab_widgets.cut(mut v, "Beam profile: ${s.profile.views[0].title}", font, (w - 260.0).max(120.0) - 46.0)
+    let wide = std.f32.ceil(v.measure_text(text, font)) + 46.0
+    v.col("way label place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ((w - wide) / 2.0).max(0.0), top: 10.0 } }) { mut v =>
+        v.row("way label", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), radius: 12.0, border_w: 1.5, border: .Some(path_ink()) }), w: .Fixed(wide), h: .Fixed(24.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed(12.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(path_ink()), radius: 1.5 }) })
+            lab_widgets.ink_text(mut v, "text", text, 11.0, lab_widgets.SEMIBOLD, t.text)
+        }
+    }
+}
+
+pub fn State.way_named(s: State) -> bool { s.profile_open() && s.profile.views.len() > 0 }

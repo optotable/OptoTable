@@ -1,0 +1,25 @@
+// The icon and the file properties of the two programs. scripts/package_windows.ps1 puts them in, because Blood 0.0.27 cannot; it fills in
+// the words between @ signs.
+// The window takes its own icon from number 1.
+#pragma code_page(65001)
+1 ICON "optotable.ico"
+
+1 VERSIONINFO
+FILEVERSION @NUMBERS@
+PRODUCTVERSION @NUMBERS@
+FILEOS 0x40004
+FILETYPE 1
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904B0"
+        {
+            VALUE "ProductName", "OptoTable"
+            VALUE "FileDescription", "@WHAT@"
+            VALUE "OriginalFilename", "@FILE@"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "ProductVersion", "@VERSION@"
+        }
+    }
+    BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 0x4B0 }
+}

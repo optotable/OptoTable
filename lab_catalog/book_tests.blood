@@ -1,0 +1,197 @@
+namespace lab_catalog
+
+priv fn spot(d: lab_core.Document, id: u64) -> lab_core.Node { if d.node(id) is .Some(n) { return n.to_owned() }; lab_core.Node { id: 0, name: "", part: "" } }
+
+priv fn known(q: str) -> u64 { match q { "Fiber" => 10400, "Alpha" | "Zed" => 1250, _ => 250 } }
+
+priv fn mesh_part(id: str, name: str, hex: str) -> lab_core.PartDef { lab_core.PartDef { id: id.clone(), name: name.clone(), category: "imported", geometry: .Mesh { asset: "blake3:$hex" }, features: [.Plane { origin: math.DVec3.ZERO, normal: math.DVec3.new(0.0, 0.0, 1.0) }, .Axis { origin: math.DVec3.ZERO, dir: math.DVec3.new(0.0, 0.0, -1.0), radius: 3.0, hole: true }] } }
+
+priv fn small_book(items: [(str, str)]) -> str {
+    let list = ["{\"part\":\"${i.0}\",\"name\":\"${i.1}\",\"category\":[\"A\",\"B\"],\"url\":\"https://example.com/${i.0}\"}" for i in items]
+    "{\"vendor\":\"Example Optics\",\"items\":[${std.text.join(list, ",")}]}"
+}
+
+test "catalog files are read, searched and kept ready" {
+    let example = provide { std.sys.Host } { std.sys.Fs.read("testdata/catalog/catalog-example.json")? }
+    provide { std.sys.MemFs } {
+        let f = Folders { catalogs: "/mine", theirs_catalogs: "/theirs", cache: "/cache" }
+        assert load_books(f).0.items.len() == 0
+        std.sys.Fs.make_dir_all("/mine")?
+        std.sys.Fs.make_dir_all("/theirs")?
+        std.sys.Fs.write("/theirs/catalog-example.json", example)?
+        let b = load_books(f)
+        assert b.0.items.len() == 3 && b.1.len() == 0
+        assert b.0.categories == ["Lenses", "Mirror Mounts", "Posts"]
+        let hit = b.0.search("ex-km", "", 500)
+        assert hit.1 == 1 && b.0.items[hit.0[0]].part == "EX-KM1"
+        assert b.0.search("", "Posts", 500).1 == 1 && b.0.search("", "", 2).0.len() == 2 && b.0.search("", "", 2).1 == 3
+        assert b.0.find("EX-L100") is .Some(i) && i.image == "https://example.com/img/EX-L100.png"
+        assert b.0.find("EX-NONE").is_none()
+        // The second time everything comes from the index, and is the same.
+        assert std.sys.Fs.exists("/cache/catalog.index")?
+        let again = load_books(f)
+        for k in 0..3 { assert again.0.items[k].category == b.0.items[k].category; assert again.0.items[k].description == b.0.items[k].description; assert again.0.items[k] == b.0.items[k] }
+
+        // The first file with a part has it, our own folder before LabSetup's. A broken file is told by name.
+        std.sys.Fs.write("/mine/a.json", std.bytes.of_str(small_book([("EX-KM1", "From A"), ("TR50/M", "Rod Ø1\\\""), ("X_1", "50% mirror")])))?
+        std.sys.Fs.write("/mine/b.json", std.bytes.of_str(small_book([("EX-KM1", "From B")])))?
+        std.sys.Fs.write("/mine/c.json", std.bytes.of_str("{\"vendor\":\"V\",\"items\":[{\"part\":\"A\",\"name\":\"B\",\"category\":[]}]}"))?
+        let c = load_books(f)
+        assert c.1.len() == 1
+        assert c.1[0].path == "c.json"
+        assert c.1[0].message.contains("url")
+        assert c.0.items.len() == 5
+        assert c.0.find("EX-KM1") is .Some(i) && i.name == "From A"
+        // Every sign counts as it is written; a comma means or, a plus means and.
+        for q in [("ø1\"", 1u64), ("TR50/M", 1), ("%", 1), ("_", 1), ("rod, mirror", 2), ("rod,x_1", 2), ("od, zzz", 1), (" , ", 3), ("50+mirror", 1), ("rod+mirror", 0)] { assert c.0.search(q.0, "B", 500).1 == q.1 }
+    }
+    let item = BookItem { vendor: "Thorlabs", part: "SM1L05", name: "Lens Tube", url: "", category: ["Optomechanics", "Optomechanical Components", "Lens Tube Systems", "Ø1/2\" Lens Tubes", "x"] }
+    assert item.library_category() == "Lens Tube Systems/Ø1-2\" Lens Tubes"
+    item.category = ["Optomechanics", "Optomechanical Components"]
+    assert item.library_category() == ""
+}
+
+/// Asks every page that a planner wants; `known` tells how many parts a question has.
+priv fn all_pages(mut p: Planner) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    while p.next() is .Some(q) {
+        out.push((q.1.clone(), q.2))
+        let total = known(q.1)
+        let shown = least(total, 10000)
+        let items = [BookItem { vendor: "Thorlabs", part: c.clone(), name: c.clone(), url: "", category: ["x", c.clone()] } for c in ["Zed", "Alpha"]]
+        p.accept(ShopPage { total, raw: least(if shown > q.2 { shown - q.2 } else { 0 }, p.page), items: move items })
+    }
+    move out
+}
+
+test "a page of the shop becomes catalog parts, and an update plans its questions" {
+    let json = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/catalog/thorlabs-search-page.json")? }
+    let page = read_shop_page(std.bytes.of_str(json), "Fiber")?
+    assert page.total == 3 && page.raw == 3 && page.items.len() == 1
+    let i = page.items[0].clone()
+    assert i.category == ["Fiber", "Fiber Components", "EX Couplers"] && i.vendor == "Thorlabs" && i.url == "https://www.thorlabs.com/item/EX-FC1"
+    assert i.step == "https://example.com/ex-fc1.step" && i.cad_pdf == "https://example.com/ex-fc1.pdf" && i.image == "https://example.com/ex-fc1_thumb.jpg"
+    assert i.name == "Example Coupler & Mount, 1 in" && i.description == "Example Fiber Coupler: Example Coupler & Mount, 1 in"
+    let other = read_shop_page(std.bytes.of_str(json), "Nothing Here")?
+    assert other.total == 3 && other.items.len() == 0
+    for bad in ["{\"data\":{}}", "{\"data\":{\"products\":{\"totalCount\":1}}}", "<html>", json.replace("Breadcrumb", "Crumb")] { assert (try read_shop_page(std.bytes.of_str(bad), "Fiber")).ok().is_none() }
+
+    // The files of one part.
+    let link = "{\"data\":{\"products\":{\"items\":[{\"code\":\"PBS122\",\"assets\":[{\"name\":\"a.pdf\",\"url\":\"u1\",\"group\":\"Drawing\"},{\"name\":\"b.STEP\",\"url\":\"u2\",\"group\":\"\"}]},{\"code\":\"PBS1\",\"assets\":[]}]}}}"
+    assert step_link(std.bytes.of_str(link), "pbs122")? == "u2"
+    assert try { step_link(std.bytes.of_str(link), "PBS1")? } catch { StoreError { text } => text } == "Thorlabs has no STEP file for PBS1."
+    assert try { step_link(std.bytes.of_str(link), "KM100")? } catch { StoreError { text } => text } == "Thorlabs has no item KM100."
+
+    let p = Planner.new([])
+    let seen = all_pages(mut p)
+    let fiber: Vec<u64> = [q.1 for q in seen if q.0 == "Fiber"]
+    assert fiber.len() == 10 && fiber[9] == 9000 && p.left() == 0
+    let tail: Vec<(str, u64)> = [seen[k].clone() for k in 11..seen.len()]
+    assert tail == [("Alpha", 0), ("Alpha", 1000), ("Zed", 0), ("Zed", 1000), ("Optical Elements", 0)]
+    // Levels that are known already are asked for at once.
+    let k = Planner.new([("Fiber", "Alpha", 1200), ("Fiber", "Beta", 9000)])
+    k.section = 1
+    k.questions = ["Fiber"]
+    assert k.left() == 1 + 2 + 9 + 1
+    let q: Vec<str> = [x.0.clone() for x in all_pages(mut k)]
+    assert q == ["Fiber", "Alpha", "Alpha", "Beta", "Zed", "Zed", "Optical Elements"]
+    assert page_file("Optical Elements", 400) == "optical-elements-000400.json"
+    let body = shop_question("Fiber", 400, 1000)
+    assert body.contains("\"a\":\"400\"") && body.contains("\"n\":1000")
+}
+
+test "a bundle keeps its stacks and is placed again with new numbers" {
+    let parts = provide { std.sys.Host } { load_builtin().catalog.parts }
+    let d = lab_core.demo_document()
+    let roots: Vec<u64> = [n.id for n in d.nodes if !(n.parent is .Node(_))]
+    let .Some(b) = save_bundle(d, lab_core.Selection.of_nodes([roots[0], roots[1]]), "Pair") else { assert false; return }
+    let whole = 2 + d.descendants(roots[0]).len() + d.descendants(roots[1]).len()
+    assert b.nodes.len() == whole && b.nodes[0].position.length() < 1e-9
+    assert save_bundle(d, lab_core.Selection {}, "x").is_none()
+    let at = math.DVec3.new(100.0, 50.0, 0.0)
+    let .Some(made) = bundle_command(d, parts, b, spot(d, roots[0]).parent, .Free, at, spot(d, roots[0]).rotation) else { assert false; return }
+    assert made.2 == 0
+    let h = lab_core.History {}
+    let was = lab_core.nodes_to_json(d.nodes)
+    let _ = h.execute(mut d, made.0.clone())?
+    assert d.node(made.1) is .Some(n) && n.position.distance(at) < 1e-9
+    // Both keep their distance.
+    let gap = spot(d, roots[1]).position.sub(spot(d, roots[0]).position)
+    let second: Vec<u64> = [n.id for n in d.nodes if n.id >= made.1 && !(n.parent is .Node(_))]
+    assert second.len() == 2 && spot(d, second[1]).position.sub(at).distance(gap) < 1e-9
+    let _ = h.undo(mut d)?
+    assert lab_core.nodes_to_json(d.nodes) == was
+    // A part that the library does not have stays out, with what stands on it.
+    let bare = b.nodes.clone()
+    bare[0].part = "gone:part"
+    let kept = place_bundle(bare, 900, .Room, .Free, at, { n => n.part != "gone:part" })
+    assert kept.1 == 1 + d.descendants(roots[0]).len() && kept.0.len() == whole - kept.1
+    assert free_name(["a", "a 2"], " a ") == "a 3" && free_name([], "  ") == ""
+
+    // The file of the user's own lists.
+    let own = Own { bundles: [Bundle { name: "Pair", nodes: b.nodes.clone(), group: "G" }], hidden: ["x:1"], picks: ["KM100"], rows: true }
+    own.add_to("Mine", ["a", "b"])
+    own.add_to("Mine", ["b", "c"])
+    own.active = "Mine"
+    let back = own_from_json(own.to_json())?
+    assert back.1.len() == 0 && back.0.libraries == own.libraries && back.0.active == "Mine" && back.0.rows && back.0.hidden == ["x:1"] && back.0.picks == ["KM100"]
+    assert back.0.bundles.len() == 1 && back.0.bundles[0].group == "G" && lab_core.nodes_to_json(back.0.bundles[0].nodes) == lab_core.nodes_to_json(b.nodes)
+    assert back.0.shown() == .Some(["a", "b", "c"])
+    assert (try own_from_json("{")).ok().is_none()
+}
+
+test "a project takes the imported parts it uses along" {
+    provide { std.sys.MemFs } {
+        let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        write_part("/lib", mesh_part("user:A/B", "One", hex))?
+        write_part("/lib", mesh_part("user:A_B", "Two", hex))?
+        put_file("/lib/meshes/$hex.glb", [1u8, 2, 3])?
+        let l = load([LibraryDir { path: "/lib", origin: .User }])
+        // The second part would have the same file name, but the first keeps its file.
+        assert l.catalog.len() == 2
+        let d = lab_core.Document.new("test")
+        for id in ["user:A/B", "user:A_B", "user:A/B"] { d.nodes.push(lab_core.Node { id: d.nodes.len() + 1, name: id.clone(), part: id.clone() }) }
+        let got = collect(d, l.catalog, ["", "/lib"], [])
+        assert got.1.len() == 0 && got.0.len() == 3
+        assert got.0[0].name == "parts/meshes/$hex.glb" && got.0[1].name == "parts/user_A_B.toml" && got.0[2].name.starts_with("parts/user_A_B-") && got.0[2].name.ends_with(".toml")
+        assert parse_part(got.0[1].data.to_str()?)?.features.len() == 2
+        // What the project has already is not added a second time, and a mesh that is gone is told by the part's name.
+        assert !(collect(d, l.catalog, ["/lib"], [("parts/meshes/$hex.glb", "")]).0.any({ p => p.name.ends_with(".glb") }))
+        assert collect(d, l.catalog, ["/none"], []).1 == ["One", "Two"]
+        // The same id again replaces the file.
+        write_part("/lib", mesh_part("user:A/B", "New", hex))?
+        assert load([LibraryDir { path: "/lib", origin: .User }]).catalog.len() == 2
+    }
+    assert safe_name("a\"b*c?") == "a_b_c_" && safe_name("con.step") == "_con.step" && safe_name("../x") == "_x" && safe_name("KM100/M") == "KM100_M"
+}
+
+test "a damaged file of the library is kept beside the new one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let o = Own { hidden: ["a", "b"] }
+        save_own("/lib", o)?
+        save_own("/lib", o)?
+        assert !std.sys.Fs.exists("/lib/library.json.corrupt")?
+        let half = o.to_json()[0..40].clone()
+        std.sys.Fs.write("/lib/library.json", std.bytes.of_str(half))?
+        assert try { let _ = load_own("/lib")?; false } catch { StoreError { text } => text.contains("damaged") }
+        save_own("/lib", Own {})?
+        assert std.sys.Fs.read_text("/lib/library.json.corrupt")? == half && load_own("/lib")?.0.hidden.len() == 0
+        // A second damaged file does not replace the first.
+        std.sys.Fs.write("/lib/library.json", std.bytes.of_str("{"))?
+        save_own("/lib", o)?
+        assert std.sys.Fs.read_text("/lib/library.json.corrupt")? == half && std.sys.Fs.read_text("/lib/library.json.corrupt-2")? == "{" && load_own("/lib")?.0.hidden.len() == 2
+    }
+}
+
+test "a catalog index that was cut is not used" {
+    let item = BookItem { vendor: "V", part: "A", name: "n", url: "", category: ["x"] }
+    let two = item.clone()
+    two.part = "B"
+    let whole = index_text("head", [item, two])
+    assert read_index(whole) is .Some(x) && x.1.len() == 2 && x.0 == "head"
+    let lines = std.text.split(whole, "\n")
+    for n in 0..lines.len() - 1 { assert read_index("${std.text.join([lines[k].clone() for k in 0..n], "\n")}\n").is_none() }
+    // A part missing in the middle is noticed too.
+    assert read_index("${lines[0]}\n${lines[1]}\n${lines[3]}\n${lines[4]}\n").is_none()
+}

@@ -1,0 +1,17 @@
+/// Stacks of mated parts, and turns.
+namespace lab_core
+
+/// The bottom of the chain of mated parts.
+pub fn Document.mate_root(d: Document, id: u64) -> u64 {
+    let at = id
+    for _ in 0..d.nodes.len() + 1 {
+        if d.node(at) is .Some(n) && n.parent is .Node(up) && n.attach is .Mate { .. } { at = up } else { break }
+    }
+    at
+}
+
+/// The angle between two rotations, in radians.
+pub fn turn_between(a: math.DQuat, b: math.DQuat) -> f64 {
+    let q = a.conjugate().mul(b)
+    2.0 * std.f64.atan2(math.DVec3.new(q.x, q.y, q.z).length(), q.w.abs())
+}

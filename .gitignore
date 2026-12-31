@@ -1,0 +1,41 @@
+# What the build makes
+build/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+__pycache__/
+*.pyc
+*.msi
+*.zip
+*.tar.gz
+*.log
+*.dmp
+
+# Keys, passwords and settings of one person
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+id_rsa*
+id_ed25519*
+credentials*.json
+.claude/settings.local.json
+.mcp.json
+
+# Editors, systems and tools
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+graphify-out/

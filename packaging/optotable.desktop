@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OptoTable
+Comment=Design optics on a lab table
+Exec="@DIR@/optotable" %f
+Icon=@DIR@/optotable.png
+Terminal=false
+Categories=Science;Engineering;Graphics;
+StartupWMClass=Optotable

@@ -1,0 +1,2 @@
+﻿Vendor,Part number,Name,Labels,Spec,Quantity
+Generic,table-m-1200x900,Table A 1200×900,,1200×900×210 mm,1

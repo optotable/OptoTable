@@ -1,0 +1,287 @@
+/// Faults that the last check by hand found, each with the case that showed it.
+namespace lab_app
+
+test "keys work with Shift, with Caps Lock and on the Thai keyboard" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        select(mut s, named(s, "Laser (ECDL, 780 nm)"))
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        let none = ui.Mods {}
+        let shift = ui.Mods { shift: true }
+        let start = saved_text(s, .Turn)
+        let right = ""
+        // R turns on and Shift+R turns back: small and capital, for Shift and Caps Lock change the sign, and in Thai.
+        for k in [(114u32, 82u32), (82, 114), (0xE1E, 0xE11)] {
+            for back in [false, true] {
+                w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                w.input_with(mut s, ui.Input.Key { key: .Char { ch: if back { k.1 } else { k.0 } }, mods: if back { shift } else { none } }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+                if right == "" { right = saved_text(s, .Turn) }
+                assert right != start && saved_text(s, .Turn) == (if back { start } else { right })
+            }
+        }
+        let p = lab_widgets.same_key(.Char { ch: 'r' })
+        assert p.len() == 4 && p[1] == .Char { ch: 'R' } && p[2] == .Char { ch: 0xE1E } && p[3] == .Char { ch: 0xE11 }
+        // Every letter has its two Thai signs except where the sign is not a letter of its own.
+        for k in ["z", "a", "s", "c", "v", "x", "f", "d", "n", "p"] { assert lab_widgets.same_key(.Char { ch: k.byte(0).to_u32() }).len() >= 3 }
+        assert lab_widgets.same_key(.Enter) == [ui.KeyIn.Enter]
+        assert lab_widgets.same_key(.Char { ch: 'z' })[2] == .Char { ch: 0xE1C } && lab_widgets.same_key(.Char { ch: 's' })[2] == .Char { ch: 0xE2B }
+    }
+}
+
+test "Ctrl+G needs two things, on the English and on the Thai keyboard" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let ways = lab_widgets.same_key(.Char { ch: 'g' })
+        assert ways.len() >= 3
+        for k in [ways[0], ways[2]] {
+            let s = demo()
+            s.resized(1440.0, 860.0)
+            let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+            let sh = ui.FakeShell {}
+            for two in [false, true] {
+                s.picked = lab_core.Selection.of_nodes(if two { let both: Vec<u64> = [named(s, "M1"), named(s, "Laser (ECDL, 780 nm)")]; both } else { let one: Vec<u64> = [named(s, "M1")]; one })
+                w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                w.input_with(mut s, ui.Input.Key { key: k, mods: ui.Mods { cmd: true } }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+                assert s.history.can_undo() == two
+            }
+        }
+    }
+}
+
+test "only a laser can be turned on and off" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Context { node: named(s, "Laser (ECDL, 780 nm)"), x: 10.0, y: 10.0 })
+        assert layer_rows(s).contains("beam.toggle") && label_of(s, "beam.toggle") == "Turn Laser Off"
+        press(mut s, .Run("beam.toggle"))
+        assert label_of(s, "beam.toggle") == "Turn Laser On"
+        press(mut s, .Run("beam.toggle"))
+        // The mount of a mirror has no beam: no row, and nothing changes when the action comes another way.
+        press(mut s, .Context { node: named(s, "M1"), x: 10.0, y: 10.0 })
+        assert !layer_rows(s).contains("beam.toggle")
+        let was = s.project.doc.to_json()
+        press(mut s, .Run("beam.toggle"))
+        assert s.project.doc.to_json() == was
+    }
+}
+
+test "a row of the Start page opens what it shows, also when a file before it is gone" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let s = window_in(dir.path())
+        s.begin("", false)
+        press(mut s, .Run("file.open_demo"))
+        for n in ["one", "two", "three"] { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$at/$n.labsetup")); press(mut s, .Run("file.save_as")) }
+        press(mut s, .Run("file.start_page"))
+        assert s.start is .Some(p) && p.rows.len() == 3 && p.rows[0].name == "three.labsetup"
+        std.sys.Fs.remove("$at/three.labsetup")?
+        // The gone file itself: a clear word, and the list without it.
+        press(mut s, .Run("file.open_recent.0"))
+        assert s.project.path == "$at/three.labsetup" && s.layer is .Note(n) && n.title.contains("three.labsetup")
+        press(mut s, .Run("note.ok"))
+        assert s.start is .Some(p) && p.rows.len() == 2 && p.rows[0].name == "two.labsetup"
+        // A file goes while the list is shown: the second row still opens the second name.
+        std.sys.Fs.remove("$at/two.labsetup")?
+        press(mut s, .Run("file.open_recent.1"))
+        assert s.start.is_none() && s.project.path == "$at/one.labsetup"
+    }
+}
+
+test "two windows keep each other's settings" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let first = window_in(dir.path())
+        first.read_settings()
+        press(mut first, .Run("app.settings"))
+        press(mut first, .Run("set.agents.1"))
+        press(mut first, .Run("set.settings.apply"))
+        assert first.settings.allow_agents
+        let a = window_in(dir.path())
+        let b = window_in(dir.path())
+        a.read_settings()
+        b.read_settings()
+        assert a.settings.allow_agents && b.settings.allow_agents
+        // One window turns the agents off and draws coarser; the other then saves a project and changes the unit.
+        press(mut a, .Run("app.settings"))
+        press(mut a, .Run("set.agents.0"))
+        press(mut a, .Run("set.quality.3"))
+        press(mut a, .Run("set.settings.apply"))
+        a.keep_settings()
+        b.put(lab_file.Project { doc: lab_core.demo_document(), path: "", format: .Archive })
+        a.put(lab_file.Project { doc: lab_core.demo_document(), path: "", format: .Archive })
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$at/b.labsetup"))
+        press(mut b, .Run("file.save_as"))
+        b.unit = .Inch
+        b.keep_settings()
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$at/a.labsetup"))
+        press(mut a, .Run("file.save_as"))
+        a.keep_settings()
+        let c = window_in(dir.path())
+        c.read_settings()
+        assert !c.settings.allow_agents && c.settings.quality == a.settings.quality && c.unit == .Inch
+        assert c.settings.recent.len() == 2 && c.settings.recent[0].ends_with("a.labsetup") && c.settings.recent[1].ends_with("b.labsetup")
+    }
+}
+
+test "a file that another window saved is only overwritten when the user says so" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = "${dir.path().replace("\\", "/")}/both.labsetup"
+        let a = window_in(dir.path())
+        a.put(lab_file.Project { doc: lab_core.demo_document(), path: "", format: .Archive })
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        press(mut a, .Run("file.save_as"))
+        let b = window_in(dir.path())
+        open_path(mut b, file)
+        select(mut b, named(b, "M1"))
+        press(mut b, .Run("tool.ground"))
+        press(mut b, .Run("file.save"))
+        assert b.message == "Saved"
+        let theirs = std.sys.Fs.read(file)?
+        // The first window has older work: its save asks.
+        select(mut a, named(a, "Laser (ECDL, 780 nm)"))
+        press(mut a, .Run("tool.rotate_right"))
+        press(mut a, .Run("file.save"))
+        assert a.is_changed() && a.layer is .Note(n) && n.title.contains("changed on the disk") && [x.1.clone() for x in n.buttons] == ["file.save_as", "note.overwrite", "note.ok"]
+        assert std.sys.Fs.read(file)? == theirs
+        press(mut a, .Run("note.ok"))
+        assert a.layer == .None && a.is_changed() && std.sys.Fs.read(file)? == theirs
+        // Said: it is written, and the next save asks nothing.
+        press(mut a, .Run("file.save"))
+        press(mut a, .Run("note.overwrite"))
+        assert !a.is_changed() && a.message == "Saved" && std.sys.Fs.read(file)? != theirs
+        press(mut a, .Run("tool.rotate_right"))
+        press(mut a, .Run("file.save"))
+        assert !a.is_changed() && a.layer == .None
+        // Now it is the second window that has older work. It saves elsewhere.
+        press(mut b, .Run("tool.ground"))
+        press(mut b, .Run("file.save"))
+        assert b.layer is .Note(_)
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("${file}2.labsetup"))
+        press(mut b, .Run("file.save_as"))
+        assert !b.is_changed() && b.layer == .None
+    }
+}
+
+test "what was asked for goes on after Overwrite and Save As, and ends with Cancel" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        for ask in ["window.close", "file.new"] {
+            for way in ["note.overwrite", "file.save_as", "closed file window", "note.ok"] {
+                let file = "$at/${std.text.join([ask.clone(), way.clone()], "-").replace(".", "-")}.labsetup"
+                lab_file.save(lab_file.Project { doc: lab_core.demo_document(), path: file.clone(), format: .Archive })?
+                let s = window_in(dir.path())
+                open_path(mut s, file)
+                select(mut s, named(s, "M1"))
+                press(mut s, .Run("tool.rotate_right"))
+                lab_file.save(lab_file.Project { doc: lab_core.new_diagram(), path: file.clone(), format: .Archive })?
+                press(mut s, .Run(ask.clone()))
+                press(mut s, .Answer(true))
+                assert s.layer is .Note(_) && !s.quit && s.is_changed()
+                if way == "file.save_as" { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$file.other")) }
+                if way == "closed file window" { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None) }
+                press(mut s, .Run(if way == "closed file window" { "file.save_as" } else { way.clone() }))
+                let on = way == "note.overwrite" || way == "file.save_as"
+                assert if ask == "window.close" { s.quit == on } else { (s.project.path == "") == on }
+                if on { continue }
+                // It is over: a later save only saves.
+                press(mut s, .Run("file.save"))
+                press(mut s, .Run("note.overwrite"))
+                assert !s.quit && s.project.path == file && !s.is_changed()
+            }
+        }
+    }
+}
+
+test "what was asked for goes on with Save As after a save that failed, and ends with OK" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let next = "$at/next.labsetup"
+        lab_file.save(lab_file.Project { doc: lab_core.new_diagram(), path: next.clone(), format: .Archive })?
+        for ask in ["window.close", "file.new", "file.open"] {
+            for way in ["file.save_as", "closed file window", "note.ok"] {
+                let file = "$at/${std.text.join([ask.clone(), way.clone()], "-").replace(".", "-")}.labsetup"
+                lab_file.save(lab_file.Project { doc: lab_core.demo_document(), path: file.clone(), format: .Archive })?
+                let s = window_in(dir.path())
+                open_path(mut s, file)
+                select(mut s, named(s, "M1"))
+                press(mut s, .Run("tool.rotate_right"))
+                // Nothing can be put in the place of a file that this program does not know.
+                std.sys.Fs.write(file, std.bytes.of_str("no project"))?
+                if ask == "file.open" { lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some([next.clone()])) }
+                press(mut s, .Run(ask.clone()))
+                press(mut s, .Answer(true))
+                assert s.layer is .Note(n) && n.title.starts_with("Couldn't save") && !s.quit && s.is_changed()
+                if way == "file.save_as" { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$file.other")) }
+                if way == "closed file window" { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None) }
+                press(mut s, .Run(if way == "closed file window" { "file.save_as" } else { way.clone() }))
+                let on = way == "file.save_as"
+                assert match ask { "window.close" => s.quit == on, "file.new" => (s.project.path == "") == on, _ => (s.project.path == next) == on }
+                if on { assert lab_file.open("$file.other.labsetup")?.doc.nodes.len() > 0; continue }
+                // It is over: a later save only saves.
+                lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$file.later"))
+                press(mut s, .Run("file.save_as"))
+                assert !s.quit && s.project.path.contains(".later") && !s.is_changed()
+            }
+        }
+    }
+}
+
+test "a folder that lost its project.json asks, and Overwrite writes the project again" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        for way in ["note.overwrite", "file.save_as", "note.ok"] {
+            for saved in [false, true] {
+                let at = "${dir.path().replace("\\", "/")}/${way.replace(".", "-")}-$saved"
+                lab_file.save(lab_file.Project { doc: lab_core.demo_document(), path: at.clone(), format: .Folder, extras: [lab_file.EmbeddedFile { name: "thumbnail.png", data: [1] }] })?
+                let s = window_in(dir.path())
+                open_path(mut s, at)
+                select(mut s, named(s, "M1"))
+                press(mut s, .Run("tool.rotate_right"))
+                if saved { press(mut s, .Run("file.save")); press(mut s, .Run("tool.rotate_right")) }
+                std.sys.Fs.remove("$at/project.json")?
+                press(mut s, .Run("window.close"))
+                press(mut s, .Answer(true))
+                assert s.layer is .Note(n) && n.title.starts_with("project.json is gone from") && n.buttons.len() == 3 && !s.quit
+                if way == "file.save_as" { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$at.other.labsetup")) }
+                press(mut s, .Run(way.clone()))
+                assert s.quit == (way != "note.ok") && s.is_changed() == (way == "note.ok")
+                assert (try lab_file.open(at)).is_ok() == (way == "note.overwrite")
+                if way == "note.overwrite" { assert lab_file.open(at)?.doc.content_eq(s.project.doc) }
+            }
+        }
+    }
+}
+
+test "a part at an absurd place does not end the program" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        for far in ["1e7", "1e12", "1e21", "-1e21", "1e30", "1e39", "1e300", "-1e300", "1.7e308"] {
+            for what in ["M1", "Laser (ECDL, 780 nm)"] {
+                let s = demo()
+                let id = named(s, what)
+                select(mut s, id)
+                let .Some(n) = s.project.doc.node(id) else { assert false; return }
+                let x = std.num.parse_f64(far)?
+                let c = lab_core.Command.SetPlacement { id, position: math.DVec3.new(x, n.position.y, n.position.z), rotation: n.rotation }
+                let _ = s.edit_as(move c, "Move")
+                for id in ["view.frame_all", "view.frame_selection", "view.top", "view.frame_all"] { press(mut s, .Run(id.clone())); let _ = s.png_picture(320, 200, false) }
+                press(mut s, .Run("workspace.diagram"))
+                let _ = spoken(s)
+                press(mut s, .Run("2d:zoom:fit"))
+                let pic = s.png_picture(320, 200, false)
+                let _ = spoken(s)
+            }
+        }
+    }
+}

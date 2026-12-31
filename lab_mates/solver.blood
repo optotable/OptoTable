@@ -1,0 +1,69 @@
+namespace lab_mates
+
+/// Base, holder and post that bring an optic to a beam height, and where the post sits in its holder.
+@derive(Eq)
+pub struct StackSolution { base: Option<str>, holder: str, post: str, slide: f64, margin: f64, beam_height: f64 }
+
+/// Why no stack fits. `closest` is the nearest height that can be reached, when there is one.
+@derive(Eq)
+pub struct NoFit { text: str, closest: Option<f64> = .None }
+
+priv fn top_z(p: lab_core.PartDef, name: str) -> Option<f64> { if p.connector(name) is .Some(c) { .Some(c.frame.origin.z) } else { .None } }
+
+priv fn fits(a: lab_core.PartDef, ca: str, b: lab_core.PartDef, cb: str) -> bool {
+    a.connector(ca) is .Some(x) && b.connector(cb) is .Some(y) && compatible(x.kind, y.kind)
+}
+
+/// Whether solution `a` comes before `b`: shorter post, more room to slide, then names in order.
+priv fn comes_first(a: StackSolution, la: f64, b: StackSolution, lb: f64) -> bool {
+    if la != lb { return la < lb }
+    if a.margin != b.margin { return a.margin > b.margin }
+    if a.post != b.post { return a.post.cmp(b.post) == .Less }
+    if a.holder != b.holder { return a.holder.cmp(b.holder) == .Less }
+    let x = if a.base is .Some(s) { s.clone() } else { "" }
+    let y = if b.base is .Some(s) { s.clone() } else { "" }
+    x.cmp(y) == .Less
+}
+
+/// The shortest post stack that puts the optic in `mount` at `beam_height`.
+pub fn solve_stack(mount: lab_core.PartDef, beam_height: f64, parts: lab_core.Parts) -> StackSolution fails { NoFit } {
+    let seat = top_z(mount, "optic_seat")
+    let tap = top_z(mount, "base_tap")
+    if seat.is_none() || tap.is_none() { fail NoFit { text: "This mount has no base tap or optic seat, so it cannot go on a post." } }
+    let above = (seat ?? 0.0) - (tap ?? 0.0)
+    let best: Option<StackSolution> = .None
+    let best_length: f64 = 0.0
+    let closest: Option<f64> = .None
+    for holder in parts.defs {
+        if holder.category != "posts/holders" { continue }
+        let .Some(bore) = holder.connector("bore") else { continue }
+        let range = slide_range(bore.kind)
+        for post in parts.defs {
+            if post.category != "posts/posts" { continue }
+            let .Some(length) = top_z(post, "top") else { continue }
+            if !fits(post, "bottom", holder, "bore") || !fits(post, "top", mount, "base_tap") { continue }
+            // Without a base first, then every base that takes this holder.
+            for k in 0..parts.defs.len() + 1 {
+                let foot: f64 = 0.0
+                let name: Option<str> = .None
+                if k > 0 {
+                    let .Some(base) = parts.defs.get_view(k - 1) else { continue }
+                    if base.category != "posts/bases" || !fits(base, "top", holder, "bottom") { continue }
+                    foot = top_z(base, "top") ?? 0.0
+                    name = .Some(base.id.clone())
+                }
+                let fixed = above + foot + bore.frame.origin.z + length
+                let slide = beam_height - fixed
+                let reach = slide.clamp(range.0, range.1) + fixed
+                if closest is .Some(c) && (reach - beam_height).abs() >= (c - beam_height).abs() {} else { closest = .Some(reach) }
+                if slide < range.0 || slide > range.1 { continue }
+                let s = StackSolution { base: move name, holder: holder.id.clone(), post: post.id.clone(), slide, margin: (slide - range.0).min(range.1 - slide), beam_height }
+                let better = if best is .Some(b) { comes_first(s, length, b, best_length) } else { true }
+                if better { best = .Some(move s); best_length = length }
+            }
+        }
+    }
+    if best is .Some(b) { return b.clone() }
+    if closest is .Some(c) { fail NoFit { text: "No post stack reaches this beam height; the closest is ${std.text.fmt_f64_fixed(c, 1)} mm.", closest } }
+    fail NoFit { text: "No compatible post and holder are in the library." }
+}

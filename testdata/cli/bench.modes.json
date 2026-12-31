@@ -1,0 +1,104 @@
+{
+  "conventions": {
+    "matrix": "output = U * input; rows are output modes, columns are input modes; element [r][c] = real[r][c] + i*imag[r][c]",
+    "phase": "time dependence exp(-i w t); a beam of optical path L gains exp(+i 2 pi L / wavelength)",
+    "polarization": "H is the lab horizontal for the beam direction, V = direction x H"
+  },
+  "elements": [
+    {
+      "inputs": [],
+      "kind": "source",
+      "name": "Laser (ECDL, 780 nm)",
+      "node": 2,
+      "outputs": [
+        "p0:H",
+        "p0:V"
+      ],
+      "params": {},
+      "part": "generic:laser-head"
+    }
+  ],
+  "format": "labsetup-modes",
+  "inputs": [
+    "p0:H",
+    "p0:V"
+  ],
+  "linear": true,
+  "lossless": true,
+  "lossless_note": null,
+  "modes": [
+    {
+      "id": "p0:H",
+      "path": "p0",
+      "polarization": "H"
+    },
+    {
+      "id": "p0:V",
+      "path": "p0",
+      "polarization": "V"
+    }
+  ],
+  "outputs": [
+    "p0:H",
+    "p0:V"
+  ],
+  "paths": [
+    {
+      "direction": [
+        1.0,
+        2.2168933355715127e-16,
+        0.0
+      ],
+      "from": "Laser (ECDL, 780 nm)",
+      "id": "p0",
+      "length_mm": 5000.0,
+      "modes": [
+        "p0:H",
+        "p0:V"
+      ],
+      "path_length_before_mm": 0.0,
+      "phase_rad": 2.5777170510078804,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        -337.5,
+        -237.49999999999997,
+        875.0
+      ],
+      "to": null,
+      "wavelength_nm": 780.0
+    }
+  ],
+  "title": "Demo — Rb-87 beam path",
+  "unitary": {
+    "columns": [
+      "p0:H",
+      "p0:V"
+    ],
+    "imag": [
+      [
+        0.5344658258417018,
+        3.2726593143534343e-17
+      ],
+      [
+        0.0,
+        0.5344658258417018
+      ]
+    ],
+    "real": [
+      [
+        -0.845190085724713,
+        -5.1752966657692343e-17
+      ],
+      [
+        0.0,
+        -0.845190085724713
+      ]
+    ],
+    "rows": [
+      "p0:H",
+      "p0:V"
+    ],
+    "square": true
+  },
+  "version": 1
+}

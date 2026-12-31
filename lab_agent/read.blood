@@ -1,0 +1,328 @@
+/// The answers to the reading commands of an AI agent, in millimetres and degrees. Nothing in the project changes.
+namespace lab_agent
+
+/// What the window says about itself.
+pub struct Status {
+    version: str = ""
+    title: str = ""
+    /// The file, or empty.
+    path: str = ""
+    dirty: bool = false
+    undo_label: str = ""
+    /// "3d", "top", "split" or "2d".
+    view: str = "3d"
+    /// The selection as JSON.
+    selection: str = "null"
+}
+
+/// What a command can look at: the project, the library, and the beams as they are shown.
+pub struct Desk {
+    doc: view lab_core.Document
+    catalog: view lab_catalog.Catalog
+    trace: view lab_optics.Trace
+    /// Lasers whose beams are out of date.
+    stale: Vec<u64> = []
+    bundles: Vec<lab_catalog.Bundle> = []
+    /// Faces and axes that were found on the shapes of these parts.
+    found: Vec<(u64, Vec<lab_core.Feature>)> = []
+    status: Status = Status {}
+}
+
+/// The parts of the project whose shapes this command must look at first.
+pub fn Request.shapes(r: Request) -> Vec<u64> {
+    if r.cmd == "features" { return [r.need("node")] }
+    if r.cmd != "constrain" { return [] }
+    let out: Vec<u64> = [r.need("node")]
+    if r.parent("to") is .Some(p) && p is .Node(n) { out.push(n) }
+    move out
+}
+
+fn parent_json(p: lab_core.Parent) -> str { match p { .Room => "\"room\"", .Platform(id) => "{\"platform\":$id}", .Node(id) => "{\"node\":$id}" } }
+
+priv fn attach_name(a: lab_core.Attach) -> str { match a { .Free => "free", .Hole { .. } => "hole", .Mate { .. } => "mate", .Constrained { .. } => "constrained", .Joint { .. } => "joint" } }
+
+/// The name of the symbol that was chosen for the 2D diagram; "Auto" when there is none.
+pub fn choice_name(all: Vec<lab_draw.Symbol>, id: Option<str>) -> str {
+    let .Some(s) = id else { return "Auto" }
+    if s == "none" { return "None" }
+    if lab_draw.symbol_at(all, s) is .Some(i) { all[i].name.clone() } else { "Auto" }
+}
+
+pub fn list_nodes(x: Desk, platform: Option<u64>) -> str {
+    let all = lab_draw.symbols()
+    let out: Vec<str> = []
+    for n in x.doc.nodes {
+        if platform is .Some(p) && x.doc.root_platform(n.id) != .Some(p) { continue }
+        let def = x.catalog.get(n.part)
+        let r = lab_draw.turns_of(n.rotation)
+        out.push(obj([
+            ("id", "${n.id}"), ("name", jt(n.name)), ("part", jt(n.part)), ("vendor", jt(if def is .Some(d) { d.vendor.clone() } else { "" }))
+            ("part_number", jt(if def is .Some(d) { d.part_number.clone() } else { n.part.clone() })), ("parent", parent_json(n.parent)), ("attach", jt(attach_name(n.attach)))
+            ("position", jv(n.position)), ("rotation", "[${jf(r.0)},${jf(r.1)},${jf(r.2)}]"), ("locked", "${n.locked}"), ("symbol_2d", jt(choice_name(all, n.symbol_2d)))
+        ]))
+    }
+    list_of(out)
+}
+
+priv fn zone_json(i: u64, z: lab_core.ExclusionZone) -> str {
+    match z.shape {
+        .Rect { center, size } => obj([("zone", "${i + 1}"), ("name", jt(z.name)), ("shape", "\"rect\""), ("center", "[${jf(center.x)},${jf(center.y)}]"), ("size", "[${jf(size.x)},${jf(size.y)}]")])
+        .Circle { center, radius } => obj([("zone", "${i + 1}"), ("name", jt(z.name)), ("shape", "\"circle\""), ("center", "[${jf(center.x)},${jf(center.y)}]"), ("radius", jf(radius))])
+    }
+}
+
+priv fn kind_name(k: lab_core.PlatformKind) -> str { match k { .OpticalTable => "OpticalTable", .Breadboard => "Breadboard", .Custom => "Custom" } }
+
+pub fn list_platforms(x: Desk) -> str {
+    let out: Vec<str> = []
+    for p in x.doc.platforms {
+        let b = p.outline.bounds()
+        let zones: Vec<str> = []
+        if p.hole_grid is .Some(g) { for i in 0..g.exclusions.len() { zones.push(zone_json(i, g.exclusions[i])) } }
+        out.push(obj([
+            ("id", "${p.id}"), ("name", jt(p.name)), ("kind", jt(kind_name(p.kind))), ("top_height", jf(p.top_height))
+            ("bounds", "[[${jf(b.0.x)},${jf(b.0.y)}],[${jf(b.1.x)},${jf(b.1.y)}]]"), ("hole_grid", "${p.hole_grid.is_some()}")
+            ("position", "[${jf(p.position.x)},${jf(p.position.y)}]"), ("rotation", jf(lab_core.to_degrees(p.rotation_z))), ("zones", list_of(zones))
+        ]))
+    }
+    list_of(out)
+}
+
+fn holes_of(x: Desk, platform: u64) -> Option<lab_core.HoleSet> {
+    let .Some(p) = x.doc.platform(platform) else { return .None }
+    if p.hole_grid.is_none() { return .None }
+    (try lab_core.compute_holes(p)).ok()
+}
+
+pub fn list_holes(x: Desk, platform: u64) -> str fails { LiveError } {
+    if x.doc.platform(platform).is_none() { fail missing("no platform $platform") }
+    let .Some(h) = holes_of(x, platform) else { fail missing("platform $platform has no hole grid") }
+    let last = lab_core.HoleRef { col: if h.cols == 0 { 0 } else { h.cols - 1 }, row: if h.rows == 0 { 0 } else { h.rows - 1 } }
+    let used: Vec<str> = []
+    for n in x.doc.nodes { if n.parent == .Platform(platform) && n.attach is .Hole { hole } && h.label(hole) is .Some(l) { used.push(obj([("hole", jt(l.text())), ("node", "${n.id}")])) } }
+    obj([("pitch", "[${jf(h.pitch.x)},${jf(h.pitch.y)}]"), ("first", "\"A1\""), ("last", jt(last.text())), ("thread_radius", jf(h.thread_radius)), ("occupied", list_of(used))])
+}
+
+priv fn frame_json(f: lab_core.Frame) -> str { obj([("origin", jv(f.origin)), ("z", jv(f.z)), ("x", jv(f.x))]) }
+
+priv fn sex(g: lab_core.Gender) -> str { if g == .Male { "\"male\"" } else { "\"female\"" } }
+
+priv fn connector_kind(k: lab_core.ConnectorKind) -> str {
+    match k {
+        .Thread { spec, gender } => obj([("kind", "\"thread\""), ("spec", jt(spec)), ("gender", sex(gender))])
+        .Bore { diameter, gender, lo, hi, has_range } => obj([("kind", "\"bore\""), ("diameter", jf(diameter)), ("gender", sex(gender)), ("range", if has_range { "[${jf(lo)},${jf(hi)}]" } else { "null" })])
+        .OpticBore { diameter, gender } => obj([("kind", "\"optic_bore\""), ("diameter", jf(diameter)), ("gender", sex(gender))])
+        .HoleGridSeat => "{\"kind\":\"hole_grid_seat\"}"
+        .CageRod { spacing, gender } => obj([("kind", "\"cage_rod\""), ("spacing", jf(spacing)), ("gender", sex(gender))])
+        .LensTube { thread, gender } => obj([("kind", "\"lens_tube\""), ("thread", jt(thread)), ("gender", sex(gender))])
+    }
+}
+
+pub fn describe_part(x: Desk, id: str) -> str fails { LiveError } {
+    let .Some(d) = x.catalog.get(id) else { fail missing("no part $id in the catalog") }
+    let hold = [obj([("name", jt(c.name)), ("kind", connector_kind(c.kind)), ("frame", frame_json(c.frame))]) for c in d.connectors]
+    obj([("id", jt(d.id)), ("name", jt(d.name)), ("vendor", jt(d.vendor)), ("part_number", jt(d.part_number)), ("category", jt(d.category)), ("connectors", list_of(hold))])
+}
+
+pub fn search_parts(x: Desk, search: str, limit: u64) -> str {
+    let out: Vec<str> = []
+    for id in x.catalog.search(search, limit) { if x.catalog.get(id) is .Some(d) { out.push(obj([("id", jt(d.id)), ("vendor", jt(d.vendor)), ("part_number", jt(d.part_number)), ("name", jt(d.name))])) } }
+    list_of(out)
+}
+
+pub fn list_beams(x: Desk) -> str {
+    let out: Vec<str> = []
+    for s in x.trace.segments {
+        let p = s.polarization()
+        out.push(obj([
+            ("start", jv(s.start)), ("end", jv(s.end)), ("hits", if s.hit is .Some(h) { "${h.node}" } else { "null" }), ("radius", "[${jf(s.w_start)},${jf(s.w_end)}]")
+            ("source", "${s.source}"), ("out_of_date", "${x.stale.contains(s.source)}"), ("power", jf(s.power)), ("polarization", jt(p.label()))
+            ("azimuth_deg", jf(p.azimuth_deg)), ("ellipticity_deg", jf(p.ellipticity_deg))
+        ]))
+    }
+    list_of(out)
+}
+
+pub fn list_bundles(x: Desk) -> str {
+    list_of([obj([
+        ("name", jt(b.name)), ("group", if b.group == "" { "null" } else { jt(b.group) }), ("anchor", if b.nodes.len() > 0 { jt(b.nodes[0].part) } else { "null" })
+        ("parts", list_of([jt(n.part) for n in b.nodes]))
+    ]) for b in x.bundles])
+}
+
+pub fn list_presets() -> str {
+    let out: Vec<str> = [obj([("preset", jt(p.id)), ("label", jt(p.label)), ("kind", jt(kind_name(p.kind))), ("size", "[${jf(p.size.x)},${jf(p.size.y)}]")]) for p in lab_core.presets()]
+    out.push(obj([("preset", "\"raised-bb\""), ("label", "\"Raised breadboard (needs on: a platform)\"")]))
+    list_of(out)
+}
+
+/// The names that `set-symbol` takes.
+pub fn symbol_choices() -> Vec<str> {
+    let out: Vec<str> = ["Auto", "None"]
+    for s in lab_draw.symbols() { out.push(s.name.clone()) }
+    move out
+}
+pub fn list_symbols() -> str { list_of([jt(s) for s in symbol_choices()]) }
+
+/// The end of a measured line: the origin of a part, or a point.
+priv fn end_of(x: Desk, r: Request, key: str) -> math.DVec3 fails { LiveError } {
+    if r.v3(key) is .Some(p) { return p }
+    if x.doc.world_pose(r.need(key)) is .Some(q) { return q.0 }
+    fail missing("no node ${r.need(key)}")
+}
+
+pub fn measure_between(a: math.DVec3, b: math.DVec3) -> str {
+    let d = b.sub(a)
+    obj([("distance", jf(d.length())), ("dx", jf(d.x)), ("dy", jf(d.y)), ("dz", jf(d.z)), ("a", jv(a)), ("b", jv(b))])
+}
+
+priv fn ports_of(x: Desk) -> Vec<lab_optics.Port> { lab_optics.scene(x.doc, x.catalog.parts).ports }
+
+/// Every way of the beams, as a tree that branches at each splitter.
+pub fn list_beam_paths(x: Desk) -> str {
+    let out: Vec<str> = []
+    for r in lab_draw.path_rows(x.doc, x.trace, ports_of(x), []) {
+        let f: Vec<(str, str)> = [("level", "${r.level}"), ("kind", match r.kind { .Source => "\"source\"", .Branch => "\"branch\"", .Leaf => "\"end\"" }), ("text", jt(r.text)), ("detail", jt(r.detail)), ("source", "${r.source}")]
+        if r.kind == .Leaf { f.push(("path", jt(r.key))); f.push(("weak", "${r.weak}")) }
+        out.push(obj(move f))
+    }
+    obj([("rows", list_of(out)), ("truncated", "${lab_draw.beam_paths(x.trace).len() >= lab_draw.MAX_PATHS}"), ("out_of_date", ids_of(x.stale))])
+}
+
+/// The way with this key, else the strongest one through a part, else the first.
+pub fn find_path(x: Desk, key: Option<str>, node: Option<u64>) -> Vec<u64> fails { LiveError } {
+    if key is .Some(k) {
+        for p in lab_draw.beam_paths(x.trace) { if lab_draw.path_key_of(x.trace, p) == k { return p.clone() } }
+        fail missing("no beam path '$k'; read beam_paths for the keys")
+    }
+    if node is .Some(n) {
+        let at = x.trace.segments.find_index { s => if s.hit is .Some(h) { h.node == n } else { false } }
+        let .Some(i) = at else { fail missing("no beam reaches node $n") }
+        return lab_draw.strongest_through(x.trace, i)
+    }
+    let all = lab_draw.beam_paths(x.trace)
+    if all.len() == 0 { fail missing("there are no beams") }
+    all[0].clone()
+}
+
+pub fn view_path(x: Desk, way: Vec<u64>) -> lab_draw.PathView fails { LiveError } {
+    let .Some(v) = lab_draw.beam_profile(x.doc, x.trace, ports_of(x), way) else { fail missing("the path is empty") }
+    move v
+}
+
+priv fn port_name(k: lab_optics.PortKind) -> str {
+    match k { .Source => "Source", .Mirror => "Mirror", .Lens => "Lens", .Bs => "Bs", .Pbs => "Pbs", .Hwp => "Hwp", .Qwp => "Qwp", .Isolator => "Isolator", .Polarizer => "Polarizer", .Dichroic => "Dichroic", .Aom => "Aom", .Pass => "Pass", .Stop => "Stop" }
+}
+
+priv fn optic_json(o: lab_draw.PathOptic) -> str {
+    obj([("z", jf(o.z)), ("node", "${o.node}"), ("label", jt(o.label)), ("kind", if o.kind is .Some(k) { jt(port_name(k)) } else { "null" }), ("aperture", jf(o.aperture)), ("diameter", jf(o.diameter)), ("fill", jf(o.fill()))])
+}
+
+pub fn read_beam_profile(x: Desk, path: Option<str>, node: Option<u64>, samples: u64) -> str fails { LiveError } {
+    let v = view_path(x, find_path(x, path, node)?)?
+    let n = std.num.max(2u64, std.num.min(500u64, samples))
+    let step = (v.points.len().to_f64() / n.to_f64()).max(1.0)
+    let points: Vec<str> = []
+    let last = ""
+    for k in 0..n { if k < v.points.len() { let p = v.points[(k.to_f64() * step).to_u64()]; last = "[${jf(p.x)},${jf(p.y)}]"; points.push(last.clone()) } }
+    if v.points.len() > 0 { let p = v.points[v.points.len() - 1]; let e = "[${jf(p.x)},${jf(p.y)}]"; if e != last { points.push(move e) } }
+    obj([
+        ("path", jt(v.key)), ("title", jt(v.title)), ("source", "${v.source}"), ("out_of_date", "${x.stale.contains(v.source)}"), ("length", jf(v.length)), ("wavelength_nm", jf(v.wavelength_nm))
+        ("waists", list_of([obj([("z", jf(w.z)), ("w0", jf(w.w0)), ("zr", jf(w.zr))]) for w in v.waists])), ("optics", list_of([optic_json(o) for o in v.optics]))
+        ("tightest", if v.tightest() is .Some(i) { optic_json(v.optics[i]) } else { "null" })
+        ("power", list_of([obj([("from", jf(p.z0)), ("to", jf(p.z1)), ("share", jf(p.share)), ("polarization", jt(p.pol))]) for p in v.power]))
+        ("other_outputs", list_of([obj([("z", jf(s.z)), ("text", jt(s.text)), ("path", jt(s.key))]) for s in v.stubs])), ("passes", list_of([jf(p) for p in v.passes])), ("samples", list_of(points))
+    ])
+}
+
+/// What the Beam Camera shows at a point, or that no beam is there.
+priv fn spot_fields(x: Desk, at: math.DVec3) -> Option<Vec<(str, str)>> {
+    let .Some(s) = lab_draw.beam_camera(x.trace, at) else { return .None }
+    let high = lab_draw.beam_height(x.doc, x.trace, at)
+    .Some([
+        ("at", jv(at)), ("on_beam", "true"), ("source", "${s.source}"), ("out_of_date", "${x.stale.contains(s.source)}"), ("distance", jf(s.distance)), ("diameter", jf(2.0 * s.w)), ("peak", jf(s.peak)), ("power", jf(s.power))
+        ("wavelength_nm", jf(s.wavelength_nm)), ("passes", "${s.passes}"), ("height", if high is .Some(h) { jf(h.0) } else { "null" }), ("table", if high is .Some(h) { jt(h.1) } else { "null" })
+    ])
+}
+
+priv fn put_field(mut f: Vec<(str, str)>, key: str, move value: str) {
+    if f.find_index({ x => x.0 == key }) is .Some(i) { f[i].1 = move value } else { f.push((key.clone(), move value)) }
+}
+
+pub fn read_beam_at(x: Desk, point: Option<math.DVec3>, path: Option<str>, z: Option<f64>) -> str fails { LiveError } {
+    if point is .Some(p) && path.is_none() && z.is_none() {
+        let .Some(f) = spot_fields(x, p) else { fail missing("no beam within ${lab_draw.plain(lab_optics.PROBE_TOL_MM)} mm of that point") }
+        return obj(move f)
+    }
+    if point.is_none() && path is .Some(_) && z is .Some(far) {
+        let v = view_path(x, find_path(x, path, .None)?)?
+        let .Some(r) = v.reading(x.trace, far) else { fail missing(off_path(far, v.length)) }
+        let f = spot_fields(x, r.at) ?? [("at", jv(r.at)), ("on_beam", "false")]
+        put_field(mut f, "z", jf(far))
+        put_field(mut f, "distance", jf(far))
+        put_field(mut f, "diameter", jf(2.0 * r.w))
+        put_field(mut f, "power", jf(r.share))
+        put_field(mut f, "pass", "${r.pass}")
+        put_field(mut f, "curvature", jf(r.r))
+        return obj(move f)
+    }
+    fail bad("beam_at needs point [x,y,z], or path and z")
+}
+
+fn off_path(z: f64, length: f64) -> str { "z ${lab_draw.plain(z)} mm is off the path (0 to ${std.text.fmt_f64_fixed_ties_even(length, 1)} mm)" }
+
+pub fn list_beam_pins(x: Desk) -> str {
+    let out: Vec<str> = []
+    for i in 0..x.doc.beam_pins.len() {
+        let p = x.doc.beam_pins[i]
+        let f = spot_fields(x, p.at) ?? [("at", jv(p.at)), ("on_beam", "false")]
+        f.push(("pin", "${i + 1}"))
+        f.push(("name", jt(p.name)))
+        out.push(obj(move f))
+    }
+    list_of(out)
+}
+
+/// The rows of the Problems panel; `kind` and `node` keep only some of them, `note` is the line below the panel.
+pub fn list_problems(d: lab_core.Document, rows: [lab_draw.Issue], note: str, kind: Option<str>, node: Option<u64>) -> str fails { LiveError } {
+    if node is .Some(n) && d.node(n).is_none() { fail missing("no node $n") }
+    let keys = [k.key() for k in lab_draw.issue_kinds()]
+    if kind is .Some(k) && !keys.contains(k) { fail bad("unknown kind '$k', expected one of ${std.text.join(keys, ", ")}") }
+    let out: Vec<str> = []
+    for i in rows {
+        if kind is .Some(k) && i.kind.key() != k { continue }
+        if node is .Some(n) && !i.is_about(n) { continue }
+        let f: Vec<(str, str)> = [("kind", jt(i.kind.key())), ("label", jt(i.kind.label())), ("severity", if i.kind == .Unattached { "\"note\"" } else { "\"problem\"" }), ("message", jt(i.message)), ("nodes", if i.other == 0 { "[${i.node}]" } else { "[${i.node},${i.other}]" })]
+        if i.point is .Some(p) { f.push(("point", jv(p))) }
+        out.push(obj(move f))
+    }
+    obj([("rows", list_of(out)), ("note", jt(note))])
+}
+
+pub fn status_json(x: Desk) -> str {
+    let s = x.status
+    obj([("version", jt(s.version)), ("title", jt(s.title)), ("path", if s.path == "" { "null" } else { jt(s.path) }), ("dirty", "${s.dirty}"), ("undo", if s.undo_label == "" { "null" } else { jt(s.undo_label) }), ("view", jt(s.view)), ("selection", s.selection.clone()), ("beams_out_of_date", ids_of(x.stale))])
+}
+
+/// The answer to a reading command as JSON. `snapshot` and `problems` belong to the window.
+pub fn read(x: Desk, r: Request) -> str fails { LiveError } {
+    match r.cmd {
+        "status" => status_json(x)
+        "list" => list_nodes(x, r.id("platform"))
+        "platforms" => list_platforms(x)
+        "holes" => list_holes(x, r.need("platform"))?
+        "part" => describe_part(x, r.words("id"))?
+        "catalog" => search_parts(x, r.words("search"), r.id("limit") ?? 50)
+        "features" => list_features(x, r.need("node"))?
+        "beams" => list_beams(x)
+        "bundles" => list_bundles(x)
+        "measure" => measure_between(end_of(x, r, "a")?, end_of(x, r, "b")?)
+        "presets" => list_presets()
+        "symbols" => list_symbols()
+        "beam_paths" => list_beam_paths(x)
+        "beam_profile" => read_beam_profile(x, r.text("path"), r.id("node"), r.id("samples") ?? 50)?
+        "beam_at" => read_beam_at(x, r.v3("point"), r.text("path"), r.num("z"))?
+        "beam_pins" => list_beam_pins(x)
+        _ => fail bad("${r.cmd} is handled by the app")
+    }
+}

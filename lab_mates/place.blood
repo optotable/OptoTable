@@ -1,0 +1,77 @@
+/// Where a new part goes: on the hole under the pointer, on another part that it fits, or free.
+namespace lab_mates
+
+/// What is under the pointer, and the point there, in the room.
+@derive(Copy, Eq)
+pub enum Spot { Node(u64, math.DVec3), Table(u64, math.DVec3), Floor(math.DVec3) }
+
+@derive(Eq)
+pub struct Placement {
+    parent: lab_core.Parent, attach: lab_core.Attach
+    /// On its parent.
+    position: math.DVec3, rotation: math.DQuat
+    /// In the room.
+    at: math.DVec3, turn: math.DQuat
+}
+
+/// Where a part lands. On a table it goes to the nearest hole, or with `free` just where the pointer is.
+pub fn place_part(d: lab_core.Document, parts: lab_core.Parts, def: lab_core.PartDef, spot: Spot, free: bool) -> Option<Placement> {
+    match spot {
+        .Node(id, p) => {
+            if place_on_part(d, parts, def, id, p) is .Some(x) { return .Some(move x) }
+            place_part(d, parts, def, if d.root_platform(id) is .Some(t) { .Table(t, p) } else { .Floor(p) }, free)
+        }
+        .Table(id, p) => {
+            let .Some(pose) = d.platform_pose(id) else { return .None }
+            let .Some(plate) = d.platform(id) else { return .None }
+            let turn = math.DQuat.from_rotation_z(pose.1)
+            let local = turn.inverse().mul_vec3(p.sub(pose.0)).truncate()
+            let attach: lab_core.Attach = .Free
+            if !free && (try lab_core.compute_holes(plate)).ok() is .Some(h) && snap(h, local, h.pitch.x.max(h.pitch.y)) is .Some(hit) { local = hit.position; attach = .Hole { hole: hit.hole } }
+            let seat = seat_pose(def, local, 0.0)
+            .Some(Placement { parent: .Platform(id), attach: move attach, position: seat.0, rotation: seat.1, at: pose.0.add(turn.mul_vec3(seat.0)), turn: turn.mul(seat.1) })
+        }
+        .Floor(p) => {
+            let seat = seat_pose(def, p.truncate(), 0.0)
+            .Some(Placement { parent: .Room, attach: .Free, position: seat.0, rotation: seat.1, at: seat.0, turn: seat.1 })
+        }
+    }
+}
+
+/// On the nearest connector of a part that the new one fits. It slides to the pointer, and turns by whole
+/// degrees so that its front points as on the table.
+priv fn place_on_part(d: lab_core.Document, parts: lab_core.Parts, def: lab_core.PartDef, id: u64, p: math.DVec3) -> Option<Placement> {
+    let .Some(n) = d.node(id) else { return .None }
+    if !(n.shape is .Part) { return .None }
+    let .Some(below) = parts.get(n.part) else { return .None }
+    let .Some(pose) = d.node_pose(id) else { return .None }
+    let root = root_frame(d, id)
+    let turn = math.DQuat.from_rotation_z(root.1)
+    let at = root.0.add(turn.mul_vec3(pose.0))
+    let way = turn.mul(pose.1)
+    let local = way.inverse().mul_vec3(p.sub(at))
+    let pairs = compatible_pairs(def, below)
+    if pairs.len() == 0 { return .None }
+    let best = pairs[0]
+    for q in pairs { if below.connectors[q.1].frame.origin.distance(local) < below.connectors[best.1].frame.origin.distance(local) { best = q } }
+    let own = def.connectors[best.0].frame
+    let hold = below.connectors[best.1].clone()
+    let .Some(frame) = connector_frame(below, hold.name, n.params) else { return .None }
+    let span = slide_range(hold.kind)
+    let from = mate_pose(frame, own, 0.0, 0.0).0
+    let axis = mate_pose(frame, own, 1.0, 0.0).0.sub(from)
+    let slide = (if axis.length_sq() > 1e-12 { local.sub(from).dot(axis) / axis.length_sq() } else { 0.0 }).clamp(span.0, span.1)
+    let front = turn.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0))
+    let twist: f64 = 0.0
+    let fit: f64 = -2.0
+    for i in 0..360u64 {
+        let t = lab_core.to_radians(i.to_f64())
+        let k = way.mul(mate_pose(frame, own, slide, t).1).mul_vec3(math.DVec3.new(1.0, 0.0, 0.0)).dot(front)
+        if k > fit + 1e-12 { fit = k; twist = t }
+    }
+    let there = mate_pose(frame, own, slide, twist)
+    .Some(Placement {
+        parent: .Node(id), attach: .Mate { self_conn: def.connectors[best.0].name.clone(), parent_conn: hold.name.clone(), slide, twist }
+        position: there.0, rotation: there.1, at: at.add(way.mul_vec3(there.0)), turn: way.mul(there.1)
+    })
+}

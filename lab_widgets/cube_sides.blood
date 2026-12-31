@@ -1,0 +1,77 @@
+/// The view cube: a cube with cut edges and corners, seen from the camera. A click on a side, an edge or
+/// a corner gives the direction to look from.
+namespace lab_widgets
+
+/// A side, an edge or a corner. Only sides have a `name`; their points go from the bottom left of the
+/// name to the right and up. A corner has its last point twice. `light` is 0 in the shade and 1 in the light.
+pub struct CubeFace { name: str, points: [(f64, f64); 4], facing: f64, light: f64, turn: f64, tilt: f64 }
+
+/// Half of a flat side, as a part of half the cube.
+priv const FLAT: f64 = 0.74
+/// Half the cube, as a part of the square it is drawn in.
+priv const HALF: f64 = 0.33
+/// Straight up or down for a camera that keeps a hair away from it: a quarter turn less 0.01.
+priv const STRAIGHT: f64 = 1.5607963267948966
+
+/// The visible places of the cube in a square of `size`.
+pub fn cube_faces(turn: f64, tilt: f64, size: f64) -> Vec<CubeFace> {
+    let y = std.f64.sin_cos(turn)
+    let p = std.f64.sin_cos(tilt)
+    // Here +y is up, +x is the room's +x and +z looks at the room's front.
+    let back = math.DVec3.new(p.1 * y.0, p.0, p.1 * y.1)
+    let right = math.DVec3.new(y.1, 0.0, -y.0)
+    let up = back.cross(right)
+    let sun = math.DVec3.new(0.25, 0.85, 0.5).normalize_or_zero()
+    let out: Vec<CubeFace> = []
+    for code in 0..27u64 {
+        let x = (code % 3).to_f64() - 1.0
+        let h = (code / 3 % 3).to_f64() - 1.0
+        let z = (code / 9).to_f64() - 1.0
+        let n = math.DVec3.new(x, h, z).normalize_or_zero()
+        let facing = n.dot(back)
+        if facing <= 1e-3 { continue }
+        let kinds = x.abs() + h.abs() + z.abs()
+        // The corners of the place: one coordinate lies on the cube, the others at the end of a flat side.
+        let at: [math.DVec3; 4] = if kinds == 1.0 {
+            // To the right and up as one reads the name.
+            let a = if h != 0.0 { math.DVec3.new(1.0, 0.0, 0.0) } else { math.DVec3.new(z, 0.0, -x) }.scale(FLAT)
+            let b = n.cross(a)
+            [n.sub(a).sub(b), n.add(a).sub(b), n.add(a).add(b), n.sub(a).add(b)]
+        } else if kinds == 2.0 {
+            let along = math.DVec3.new(1.0 - x.abs(), 1.0 - h.abs(), 1.0 - z.abs()).scale(FLAT)
+            let one = if x != 0.0 { math.DVec3.new(x, h * FLAT, z * FLAT) } else { math.DVec3.new(0.0, h, z * FLAT) }
+            let two = if x != 0.0 { math.DVec3.new(x * FLAT, h, z) } else { math.DVec3.new(0.0, h * FLAT, z) }
+            [one.sub(along), one.add(along), two.add(along), two.sub(along)]
+        } else {
+            let last = math.DVec3.new(x * FLAT, h * FLAT, z)
+            [math.DVec3.new(x, h * FLAT, z * FLAT), math.DVec3.new(x * FLAT, h, z * FLAT), last, last]
+        }
+        let points: [(f64, f64); 4] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        for k in 0..4u64 { points[k] = (size * (0.5 + at[k].dot(right) * HALF), size * (0.5 - at[k].dot(up) * HALF)) }
+        let name = if kinds > 1.0 { "" } else if h > 0.0 { "Top" } else if h < 0.0 { "Bottom" } else if z > 0.0 { "Front" } else if z < 0.0 { "Back" } else if x > 0.0 { "Right" } else { "Left" }
+        out.push(CubeFace {
+            name, points, facing, light: n.dot(sun).max(0.0)
+            turn: if x == 0.0 && z == 0.0 { 0.0 } else { std.f64.atan2(x, z) }
+            tilt: if x == 0.0 && z == 0.0 { h * STRAIGHT } else { std.f64.asin(n.y) }
+        })
+    }
+    move out
+}
+
+/// The direction (turn, tilt) that a click at a point of the cube looks from; none beside the cube.
+pub fn cube_hit(faces: Vec<CubeFace>, x: f64, y: f64) -> Option<(f64, f64)> {
+    let found: Option<(f64, f64)> = .None
+    for f in faces {
+        let left = true
+        let right = true
+        for i in 0..4u64 {
+            let a = f.points[i]
+            let b = f.points[(i + 1) % 4]
+            let s = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0)
+            if s < 0.0 { left = false }
+            if s > 0.0 { right = false }
+        }
+        if left || right { found = .Some((f.turn, f.tilt)) }
+    }
+    found
+}

@@ -1,0 +1,216 @@
+/// The whole window: menu bar, ribbon, the three columns with their panels, the status bar, and what
+/// lies over them.
+namespace lab_app
+
+pub enum Msg {
+    Run(str)
+    /// A click on what is already so.
+    Still
+    Pick(u64)
+    /// A row of the Problems list.
+    Problem(u64)
+    PickTable(u64)
+    PickRoom
+    /// A click on a row of the scene list, and the keys held then.
+    Row(u64, ui.Mods)
+    /// Shows a part large.
+    Near(u64)
+    /// An arrow key: right, up and the held keys.
+    Arrow { x: i64, y: i64, mods: ui.Mods }
+    /// The Escape key: one step back from what is going on.
+    Back
+    // The picture.
+    Down { x: f64, y: f64, button: ui.Button, mods: ui.Mods }
+    Move { x: f64, y: f64, mods: ui.Mods }
+    Up { x: f64, y: f64, left: f32, top: f32 }
+    Wheel { up: f64, x: f64, y: f64 }
+    LetGo
+    /// The pointer on the 2D page, and where the page lies in the window.
+    Paper { step: PaperStep, x: f64, y: f64, mods: ui.Mods, left: f32, top: f32 }
+    Hover(u64)
+    /// The pointer went to the other half of the split view.
+    Half(u64)
+    /// A right click on a joint or a constraint in the properties.
+    Relation { node: u64, x: f32, y: f32 }
+    /// The pointer moves while a tool waits for a click.
+    Aim { x: f64, y: f64, mods: ui.Mods }
+    /// The pointer is on a beam, or left it.
+    OnBeam { x: f64, y: f64 }
+    OffBeam
+    Chart(ChartStep)
+    Cam(CamStep)
+    /// A line of the comparison, and one of the parts list.
+    Compared(u64)
+    Line(u64)
+    /// The handle under the pointer.
+    Handle(Option<lab_mates.Handle>)
+    /// Nothing moved since the move with this number.
+    Calm(u64)
+    // The view cube.
+    CubeDown { x: f64, y: f64 }
+    CubeMove { x: f64, y: f64 }
+    CubeUp { x: f64, y: f64 }
+    CubeLeave
+    // Menus, palette and dialogs.
+    Menu(u64)
+    Context { node: u64, x: f32, y: f32 }
+    Go(lab_widgets.Step)
+    Letter(str)
+    Query(str)
+    Dismiss
+    /// The answer about unsaved changes: save them, or drop them.
+    Answer(bool)
+    /// The window is asked to close.
+    Close
+    // Panels.
+    Tab(u64)
+    Turn { place: lab_widgets.Place, tab: u64 }
+    /// The right button on a tab, a tab that is dragged, and let go.
+    TabMenu { id: str, x: f32, y: f32 }
+    TabPull { id: str, x: f32, y: f32 }
+    TabDrop { x: f32, y: f32 }
+    // The export sheets.
+    Preview { step: PaperStep, x: f64, y: f64 }
+    PngSize(u64, str)
+    Filter(str)
+    SymbolFilter(str)
+    LibraryFilter(str)
+    /// Opens or closes a group of the library.
+    Fold(str)
+    /// A part of the library was clicked, dragged out of it, or let go over the picture.
+    Take(str)
+    Drag(str)
+    DropPart { x: f64, y: f64 }
+    OverRow(u64)
+    Lock(u64)
+    /// The eye of a row of the scene list.
+    Veil(u64)
+    Walk(bool)
+    Size { place: lab_widgets.Place, x: f32, y: f32 }
+    Unsize(lab_widgets.Place)
+    Edge(u64)
+    /// The slider for the width of the beams, from 0 to 1.
+    Ratio { at: f64, held: bool }
+    // Words that explain what is under the pointer.
+    Point { text: str, x: f32, y: f32 }
+    Unpoint
+    /// Something outside the window has news; the loop looks at it.
+    Woken
+    ShowTip(u64)
+    // The fields of the properties.
+    Type(Edit, str)
+    Commit
+    /// The Enter key in a field: the edit is made and the field is left, so that Ctrl+Z undoes the edit.
+    Done
+    Drop
+    // Messages over the picture.
+    Forget(u64)
+    // The library, CAD files, the connector wizard, the part box and the catalog.
+    Lib(LibraryStep)
+    /// A long list moved to this place.
+    Slid(u64, f32)
+    Form(FormField, str)
+    Import(ImportStep)
+    Wizard(WizardStep)
+    Box(BoxStep)
+    BoxAt(Option<(f32, f32)>)
+    BoxDrag(f32, f32, f64, f64)
+    /// The pointer lets go of the picture in the part box, or moves over it.
+    BoxUp(f32, f32)
+    BoxHover(f32, f32)
+    /// A key while a part is dragged: a sign of the number, "back" or "enter".
+    Digit(str)
+    /// The title of the activity panel is taken, and pulled to a place.
+    AgentGrip(f32, f32)
+    AgentPull(f32, f32)
+    Book(BookStep)
+}
+
+impl lab_widgets.Tips for Msg {
+    fn point(text: str, x: f32, y: f32) -> Msg { .Point { text: text.clone(), x, y } }
+    fn unpoint() -> Msg { .Unpoint }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = lab_widgets.look(s.mode)
+    // Asking for the size makes the window draw again when it changes.
+    let _ = v.width() + v.height()
+    let a = s.areas()
+    v.stack("root", ui.Box { style: v.style(ui.Style { color: .Some(t.text) }), w: .Fill, h: .Fill }) { mut v =>
+        let ground = v.style(ui.Style { bg: .Some(t.window) })
+        let backs = s.backs()
+        for i in 0..backs.len() {
+            let b = backs[i]
+            v.row("back $i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: b.0.max(0.0), top: b.1.max(0.0) } }) { mut v => v.rect("ground", ui.Box { w: .Fixed(b.2), h: .Fixed(b.3), style: ground }) }
+        }
+        paper_shadow(s, mut v)
+        v.col("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !s.focus { menu_bar(s, mut v, t); ribbon_bar(s, mut v, t) }
+            v.row("middle", ui.Box { h: .Fixed(a.bottom - a.top) }) { mut v =>
+                if a.left > 0.0 { dock_panel(s, mut v, t, .Left, a.left, a.bottom - a.top) }
+                v.col("centre", ui.Box { w: .Fixed(a.wide), h: .Fill }) { mut v =>
+                    if s.shown == .Space { view_bar(s, mut v, t) } else { page_bar(s, mut v, t, a.wide) }
+                    picture(s, mut v, t, a)
+                    if a.dock > 0.0 { dock_panel(s, mut v, t, .Bottom, a.wide, a.dock) }
+                }
+                if a.right > 0.0 { dock_panel(s, mut v, t, .Right, a.right, a.bottom - a.top) }
+            }
+            if !s.focus { status_bar(s, mut v, t) }
+        }
+        part_box(s, mut v, t)
+        constrain_panel(s, mut v, t)
+        beam_camera_panel(s, mut v, t)
+        agent_panel(s, mut v, t)
+        start_layer(s, mut v, t)
+        if s.layer != .Import && s.layer != .Catalog { toasts(s, mut v, t) }
+        match s.layer {
+            .None => {}
+            .Menu(_) | .Context { .. } | .Relation { .. } | .Walls { .. } | .Kinds { .. } | .Lasers { .. } | .Paper { .. } | .Tabs { .. } | .Symbols { .. } => menu_layer(s, mut v, t)
+            .Presets { .. } => preset_menu(s, mut v, t)
+            .Paste { .. } => paste_sheet(s, mut v, t)
+            .Palette => palette(s, mut v, t)
+            .Ask(_) => ask_sheet(s, mut v, t)
+            .Shortcuts => shortcuts_sheet(s, mut v, t)
+            .About => about_sheet(s, mut v, t)
+            .Settings => settings_sheet(s, mut v, t)
+            .Note(n) => note_sheet(mut v, t, n)
+            .Page(p) => page_sheet(mut v, t, p)
+            .Update => update_sheet(s, mut v, t)
+            .Library => library_menu(s, mut v, t)
+            .DropBundle(_) => drop_bundle_sheet(s, mut v, t)
+            .Import => import_sheet(s, mut v, t)
+            .Catalog => catalog_sheet(s, mut v, t)
+            .ExportSvg => svg_sheet(s, mut v, t)
+            .ExportPng => png_sheet(s, mut v, t)
+        }
+        if s.layer == .Import || s.layer == .Catalog { toasts(s, mut v, t) }
+        part_menu(s, mut v, t)
+        if s.tip is .Some(tip) && tip.shown { lab_widgets.tip_bubble(mut v, t, tip.text, tip.x, tip.y, s.window_w, s.window_h) }
+    }
+    keys(s, mut v)
+}
+
+/// The shortcuts of the action table, and the keys of the scene list.
+priv fn keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    // The Start page lets no key through to the project behind it.
+    if s.start is .Some(p) { if p.closable { v.key(.Escape, none, .Run("start.close")) }; return }
+    v.key(.Escape, none, .Back)
+    if s.carried.is_some() { typing_keys(mut v); return }
+    if s.joining.is_some() { v.key(.Enter, none, .Run("cpanel.ok")) }
+    let paper = s.shown == .Diagram
+    for a in s.actions {
+        if !has_button(a.id) { continue }
+        let .Some(k) = key_of(a.keys) else { continue }
+        // On the page the plain letters belong to it.
+        if paper && !k.1.cmd && (k.0 is .Char { .. } && a.keys != "?" || k.0 == .Delete) { continue }
+        bind(mut v, k.0, k.1, a.id)
+        if k.0 == .Delete && !lab_system.here().has_del() { bind(mut v, .Backspace, k.1, a.id) }
+    }
+    v.key(.Char { ch: '/' }, ui.Mods { shift: true }, .Run("help.shortcuts"))
+    if paper { page_keys(s, mut v) } else { for mods in [none, ui.Mods { shift: true }, ui.Mods { opt: true }] {
+        for k in [(ui.KeyIn.Left, -1i64, 0i64), (.Right, 1, 0), (.Up, 0, 1), (.Down, 0, -1)] { v.key(k.0, mods, .Arrow { x: k.1, y: k.2, mods }) }
+    } }
+    v.key(.F { n: 10 }, none, .Menu(0))
+    for i in 0..MENUS.len() { for k in lab_widgets.same_key(.Char { ch: std.text.ascii_lower(MENUS[i].byte(0)).to_u32() }) { v.key(k, ui.Mods { opt: true }, .Menu(i)) } }
+}

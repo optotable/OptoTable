@@ -1,0 +1,47 @@
+namespace lab_optics
+
+priv const ALONG: math.DVec3 = math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }
+priv fn stand(node: u64, kind: PortKind, y: f64) -> Port { Port { node, port: "p", kind, origin: math.DVec3.new(0.0, y, 0.0), normal: ALONG } }
+
+test "a beam as wide as the fiber mode couples fully, others less" {
+    let zr = std.f64.PI * 0.5 * 0.5 / 780e-6
+    assert (fiber_overlap(0.0, zr, 780.0, 1.0) - 1.0).abs() < 1e-12
+    // Twice as wide, and two Rayleigh lengths past the waist.
+    assert (fiber_overlap(0.0, 4.0 * zr, 780.0, 1.0) - 0.64).abs() < 1e-9
+    assert (fiber_overlap(2.0 * zr, zr, 780.0, 1.0) - 0.5).abs() < 1e-12
+    assert fiber_overlap(0.0, zr, 780.0, 0.0) == 0.0
+    assert fiber_overlap(0.0, 0.0, 780.0, 1.0) == 0.0
+    assert fiber_overlap(std.f64.sqrt(-1.0), zr, 780.0, 1.0) == 0.0
+}
+
+test "the best lens beats the lens in place, and chains follow the beam" {
+    let ports = [stand(2, .Lens, 100.0), stand(3, .Stop, 400.0)]
+    let t = trace([Source { node: 1, origin: ZERO3, dir: ALONG }], ports)
+    assert t.segments.len() == 2
+    assert t.chain_to(1) == [0, 1] && t.chain_from(0) == [0, 1]
+    let now = t.coupling(1, 780.0, 1.0)
+    let .Some(m) = t.best_lens(1, ports, 780.0, 1.0) else { assert false; return }
+    assert m.node == 2 && m.coupling >= now && m.coupling > 0.5
+    assert m.focal_mm > 5.0 && m.focal_mm < 20000.0
+    assert t.best_lens(0, ports, 780.0, 1.0).is_none()
+}
+
+test "a chain takes the stronger beam at a splitter" {
+    let bs = Port { node: 2, port: "p", kind: .Bs, origin: math.DVec3.new(0.0, 100.0, 0.0), normal: math.DVec3.new(1.0, -1.0, 0.0).normalize_or_zero(), ratio: 0.2 }
+    let t = trace([Source { node: 1, origin: ZERO3, dir: ALONG }], [bs])
+    let c = t.chain_from(0)
+    assert c.len() == 2 && (t.segments[c[1]].power - 0.8).abs() < 1e-12
+    assert t.chain_to(2) == [0, 2]
+}
+
+test "of two equal halves a chain takes the later one, whatever rounding made of them" {
+    let bs = Port { node: 2, port: "p", kind: .Bs, origin: math.DVec3.new(0.0, 100.0, 0.0), normal: math.DVec3.new(1.0, -1.0, 0.0).normalize_or_zero(), ratio: 0.5 }
+    let t = trace([Source { node: 1, origin: ZERO3, dir: ALONG }], [bs])
+    assert t.segments.len() == 3 && t.chain_from(0) == [0, 2]
+    for off in [1e-15f64, -1e-15, 2e-12, -2e-12] {
+        t.segments[2].power = t.segments[1].power * (1.0 + off)
+        assert t.chain_from(0) == [0, 2]
+    }
+    t.segments[2].power = t.segments[1].power * 0.99
+    assert t.chain_from(0) == [0, 1]
+}

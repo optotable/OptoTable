@@ -1,0 +1,67 @@
+/// The parts that joints and constraints hold together, as a tree.
+namespace lab_mates
+
+/// One part of the tree. `detail` names what holds it on the part above; it is empty at the top.
+@derive(Eq)
+pub struct Relation {
+    node: u64, name: str, detail: str, depth: u64
+    joint: bool = false
+    /// The joint is switched off for now.
+    off: bool = false
+}
+
+priv fn is_related(n: lab_core.Node) -> bool { n.attach is .Joint { .. } || n.attach is .Constrained { .. } }
+
+/// What holds a part, in LabSetup's words, and whether the joint is switched off.
+priv fn holding(n: lab_core.Node) -> (str, bool) {
+    if n.attach is .Joint { joint } { return (joint.kind.name(), joint.suppressed) }
+    if n.attach is .Constrained { constraints } { return (std.text.join([c.kind.name() for c in constraints], ", "), false) }
+    ("", false)
+}
+
+/// The tree that a part belongs to, from the top down. Empty for a part that nothing holds this way.
+pub fn relations(d: lab_core.Document, id: u64) -> Vec<Relation> {
+    let top = id
+    let steps: u64 = 0
+    while steps < d.nodes.len() {
+        steps += 1
+        let .Some(n) = d.node(top) else { return [] }
+        if !is_related(n) { break }
+        let .Node(up) = n.parent else { break }
+        top = up
+    }
+    let out: Vec<Relation> = []
+    let open: Vec<(u64, u64)> = [(top, 0u64)]
+    while open.len() > 0 {
+        let next = open.pop() ?? (0u64, 0u64)
+        let .Some(n) = d.node(next.0) else { continue }
+        if out.len() > d.nodes.len() { break }
+        let held = holding(n)
+        let detail = held.0.clone()
+        if next.1 == 0 && detail != "" {
+            let on = match n.parent { .Room => "Room", .Platform(p) => if d.platform(p) is .Some(q) { q.name.clone() } else { "Platform" }, .Node(_) => "Part" }
+            detail = "$detail → $on"
+        }
+        out.push(Relation { node: n.id, name: n.name.clone(), detail: move detail, depth: next.1, joint: n.attach is .Joint { .. }, off: held.1 })
+        let below: Vec<u64> = [c.id for c in d.nodes if c.parent == .Node(next.0) && is_related(c)]
+        for i in 0..below.len() { open.push((below[below.len() - 1 - i], next.1 + 1)) }
+    }
+    if out.len() == 1 && out[0].detail == "" { return [] }
+    move out
+}
+
+/// Takes the joint or the constraints of a part away; it stays where it is.
+pub fn free_relation(d: lab_core.Document, id: u64) -> Option<lab_core.Command> {
+    let .Some(n) = d.node(id) else { return .None }
+    if !is_related(n) { return .None }
+    .Some(.SetAttach { id, parent: n.parent, attach: .Free, position: n.position, rotation: n.rotation })
+}
+
+/// Switches the joint of a part off or on again.
+pub fn suppress_joint(d: lab_core.Document, id: u64) -> Option<lab_core.Command> {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Joint { joint } = n.attach else { return .None }
+    let j = joint.clone()
+    j.suppressed = !j.suppressed
+    .Some(.SetAttach { id, parent: n.parent, attach: .Joint { joint: move j }, position: n.position, rotation: n.rotation })
+}

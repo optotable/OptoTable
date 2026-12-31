@@ -1,0 +1,155 @@
+namespace lab_step
+
+/// A small file with these entities, in millimetres.
+priv fn file(data: str) -> str {
+    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));\n$data\nENDSEC;\nEND-ISO-10303-21;\n"
+}
+
+/// A flat square of 10 mm in a shell. The words in the last place can break it.
+priv fn square(surface: str) -> str {
+    file("#10=CARTESIAN_POINT('',(0.,0.,0.));#11=CARTESIAN_POINT('',(10.,0.,0.));#12=CARTESIAN_POINT('',(10.,10.,0.));#13=CARTESIAN_POINT('',(0.,10.,0.));
+#20=POLY_LOOP('',(#10,#11,#12,#13));#21=FACE_BOUND('',#20,.T.);#22=ADVANCED_FACE('',(#21),#30,.T.);
+#23=OPEN_SHELL('',(#22));#24=SHELL_BASED_SURFACE_MODEL('',(#23));#25=SHAPE_REPRESENTATION('',(#24),#2);
+#31=AXIS2_PLACEMENT_3D('',#10,$,$);
+$surface")
+}
+
+/// The shapes as the file has them, before they are coloured and turned upright.
+priv fn read_all(bytes: [u8], fine: Fine) -> Model fails { StepError } {
+    let w = open(bytes)?
+    while w.next(fine)? {}
+    w.finish()?
+}
+
+priv fn trouble(text: str) -> str { try { let _ = read_all(std.bytes.of_str(text), Fine {})?; "" } catch { StepError { text: t, whole: _ } => t } }
+
+test "a STEP text becomes a table" {
+    let t = read_table(std.bytes.of_str(file("/* a note; with 'signs' */ #5 = POINT ( 'it''s \\X2\\00E9\\X0\\ \\X\\E4 \\S\\d' , ( 1. , -2.5E-01, +3 ) , $ , * , .T. , LENGTH_MEASURE(0.5) , #1 ) ;\n#6=(A(1)B()C((#5,#5)));")))?
+    assert t.schema == "AUTOMOTIVE_DESIGN"
+    let a = t.args(5)
+    assert t.kind(5) == "POINT" && a.len() == 7
+    assert t.text(a[0]) == "it's é ä ä"
+    let v = t.list(a[1])
+    assert v.len() == 3 && v[0] == Val.Num { x: 1.0 } && v[1] == Val.Num { x: -0.25 } && v[2] == Val.Num { x: 3.0 }
+    assert a[2] == Val.None_ && a[3] == Val.Star && t.word(a[4]) == "T" && t.word(a[5]) == "LENGTH_MEASURE" && a[6] == Val.Ref { id: 1 }
+    assert t.is_a(6, "A") && t.is_a(6, "C") && !t.is_a(6, "D") && t.part(6, "B").len() == 0 && t.list(t.part(6, "C")[0]).len() == 2
+}
+
+test "a face from a small text" {
+    let m = read_all(std.bytes.of_str(square("#30=PLANE('',#31);")), Fine {})?
+    assert m.skipped.len() == 0 && m.faces == 1 && m.groups.len() == 1
+    assert m.groups[0].mesh.corners.len() == 6 && m.groups[0].mesh.normals[0] == math.DVec3.Z
+}
+
+test "broken files give a reason, never a crash" {
+    assert trouble("") == "The file is empty."
+    assert trouble("solid part\nfacet normal 0 0 1") == "This is not a STEP file."
+    let whole = square("#30=PLANE('',#31);")
+    // Cut off anywhere: always an answer, and never a mesh.
+    let n: u64 = 20
+    while n < whole.len() - 20 {
+        assert trouble(whole[0..n]) != ""
+        n += 7
+    }
+    assert trouble(whole[0..whole.len() - 60]) == "The STEP file is cut off: it ends in the middle of its data."
+    assert trouble(square("")) == "Entity #22 (ADVANCED_FACE) points to #30, which is not in the file."
+    assert trouble(square("#30=PLANE('',#30);")) == "Entity #30 (PLANE) needs a placement, but #30 is PLANE."
+    // References that lead in a circle.
+    assert trouble(square("#30=RECTANGULAR_TRIMMED_SURFACE('',#33,0.,1.,0.,1.,.T.,.T.);#33=RECTANGULAR_TRIMMED_SURFACE('',#30,0.,1.,0.,1.,.T.,.T.);")).starts_with("The entities around #3")
+    assert trouble(file("#25=SHAPE_REPRESENTATION('',(#26),#2);#26=MANIFOLD_SOLID_BREP('',#27);#27=ORIENTED_CLOSED_SHELL('',*,#27,.T.);")).starts_with("The entities around #27")
+    assert trouble(square("#30=PLANE('',(#31);")).starts_with("The STEP file has an error in line 12")
+    assert trouble(file("#25=SHAPE_REPRESENTATION('',(),#2);")) == "The STEP file has no surfaces."
+}
+
+test "hidden shapes stay out, unless everything is hidden" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read_text("testdata/step/box.step")?
+        let red = whole.replace("ENDSEC;\nEND-ISO", "#900=INVISIBILITY((#174));\nENDSEC;\nEND-ISO")
+        assert red != whole
+        assert read_all(std.bytes.of_str(whole), Fine {})?.faces == 6 && read_all(std.bytes.of_str(red), Fine {})?.faces == 5
+        let layer = whole.replace("ENDSEC;\nEND-ISO", "#900=INVISIBILITY((#901));#901=PRESENTATION_LAYER_ASSIGNMENT('off','',(#88,#110));\nENDSEC;\nEND-ISO")
+        assert read_all(std.bytes.of_str(layer), Fine {})?.faces == 4
+        let all = whole.replace("ENDSEC;\nEND-ISO", "#900=INVISIBILITY((#166));\nENDSEC;\nEND-ISO")
+        assert read_all(std.bytes.of_str(all), Fine {})?.faces == 6
+    }
+}
+
+test "a face of an unknown kind is listed" {
+    let m = read_all(std.bytes.of_str(square("#30=BLOB_SURFACE('',#31);")), Fine {})?
+    assert m.groups.len() == 0 && m.skipped.len() == 1
+    assert m.skipped[0] == "Face #22 (BLOB_SURFACE) was left out: surface #30 (BLOB_SURFACE) is of a kind that is not supported."
+}
+
+test "a point on a curved surface is found again" {
+    let f = Frame.of(math.DVec3.new(1.0, 2.0, 3.0), math.DVec3.new(0.2, -0.3, 1.0), math.DVec3.new(1.0, 0.0, 0.0))
+    let points: Vec<math.DVec3> = []
+    for i in 0..4u64 { for j in 0..5u64 { points.push(math.DVec3.new(i.to_f64() * 10.0, j.to_f64() * 8.0, ((i * 7 + j * 5) % 6).to_f64())) } }
+    let net = Net { du: 3, dv: 3, ku: [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], kv: [0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0], nu: 4, nv: 5, points: move points }
+    net.prepare()
+    let profile = Curve.Spline { s: Spline { degree: 3, knots: [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: [f.put(10.0, 0.0, 0.0), f.put(20.0, 0.0, 10.0), f.put(4.0, 0.0, 20.0), f.put(12.0, 0.0, 30.0)] } }
+    let all: Vec<Surface> = [
+        Surface.new(Kind.Plane { f }), Surface.new(Kind.Cylinder { f, r: 7.0 }), Surface.new(Kind.Cone { f, r: 9.0, slope: 0.4 }),
+        Surface.new(Kind.Sphere { f, r: 11.0, side: 1.0 }), Surface.new(Kind.Torus { f, big: 20.0, small: 5.0 }),
+        Surface.new(Kind.Turn { k: Track.new(profile.clone(), Sight.Around { f }), f, out: f.x }),
+        Surface.new(Kind.Push { k: Track.new(move profile, Sight.Along { dir: f.y }), dir: f.y }), Surface.new(Kind.Net { n: move net }),
+    ]
+    for s in all {
+        for i in 1..6u64 {
+            for j in 1..6u64 {
+                let u = i.to_f64() * 0.16
+                let v = j.to_f64() * 0.17
+                let p = s.at(u, v)
+                let q = s.find(p.0, .None)
+                assert (q.0 - u).abs() < 1e-6 && (q.1 - v).abs() < 1e-6
+                // The direction stands on both ways along the surface, and turns from u to v.
+                let a = s.at(u + 1e-5, v).0.sub(p.0)
+                let b = s.at(u, v + 1e-5).0.sub(p.0)
+                assert a.cross(b).normalize_or_zero().dot(p.1) > 0.99999
+            }
+        }
+    }
+}
+
+/// Area and volume of what a file makes.
+priv fn measure(m: Model) -> (f64, f64) {
+    let area: f64 = 0.0
+    let volume: f64 = 0.0
+    for g in m.groups {
+        for t in 0..g.mesh.corners.len() / 3 {
+            let a = g.mesh.points[g.mesh.corners[3 * t].to_u64()]
+            let b = g.mesh.points[g.mesh.corners[3 * t + 1].to_u64()]
+            let c = g.mesh.points[g.mesh.corners[3 * t + 2].to_u64()]
+            area += b.sub(a).cross(c.sub(a)).length() / 2.0
+            volume += a.dot(b.cross(c)) / 6.0
+        }
+    }
+    (area, volume)
+}
+
+test "shapes that vendors rarely write have the right area and volume" {
+    provide { std.sys.Host } {
+        // Exact values, or those of step2glb where there is no formula.
+        let bad: Vec<str> = []
+        for x in [("lens_asphere", 1181.0f64, 2297.0f64), ("rev_spline_egg", 1151.0, 3630.0), ("knob_rev", 1756.0, 2435.0), ("knob_torus", 1756.0, 2435.0), ("rev_ellipse", 538.0, 1047.0), ("torus_apple", 1335.0, 4487.0), ("ellipse_zone", 898.0, 1988.0), ("rev_hyperboloid", 2107.0, 6807.0), ("dome_ellipse", 783.0, 1256.6), ("void_wrong_side", 6000.0, 26000.0), ("gone_asm_SHAPE_DEFINITION_REPRESENTATION", 6600.0, 18000.0), ("noargs_asm_PRODUCT_DEFINITION_SHAPE", 6600.0, 18000.0), ("asm_doubling_30", 2800.0, 8000.0)] {
+            let m = read_all(std.sys.Fs.read("testdata/step/hard/${x.0}.step")?, Fine {})?
+            let got = measure(m)
+            if m.skipped.len() > 0 || (got.0 / x.1 - 1.0).abs() > 0.01 || (got.1 / x.2 - 1.0).abs() > 0.01 { bad.push("${x.0} ${got.0} ${got.1}") }
+        }
+        assert bad == []
+        assert read_all(std.sys.Fs.read("testdata/step/hard/mapped_coloured.step")?, Fine {})?.groups.len() == 3
+    }
+}
+
+test "damaged numbers and links end with a reason, not with a crash or a wrong shape" {
+    provide { std.sys.Host } {
+        for x in [("noargs_box_CARTESIAN_POINT", "Entity #9 (CARTESIAN_POINT) lacks its numbers."), ("num_allpts_1E12", "The shape reaches farther than 10 km. That cannot be right."), ("zero_scale", "The unit prefix .FOO. is not known.")] { assert trouble(std.sys.Fs.read_text("testdata/step/hard/${x.0}.step")?) == x.1 }
+        for name in ["num_circle_1E12", "num_circle_1E30", "num_radius_1E150", "fuzz_179"] { assert read_all(std.sys.Fs.read("testdata/step/hard/$name.step")?, Fine {})?.skipped.len() > 0 }
+        let box = std.sys.Fs.read_text("testdata/step/box.step")?
+        assert trouble(box.replace("(-200.0,0.0,0.0)", "(1E+,0.0,0.0)")).starts_with("The STEP file has an error in line")
+        // A face taken out of its solid, and a solid that no product shows.
+        let open = read_all(std.bytes.of_str(box.replace("(#48,#88,", "(#48,")), Fine {})?
+        assert open.skipped == ["Solid #158 is not closed: 4 edges lie open."]
+        let lost = read_all(std.bytes.of_str(box.replace("ENDSEC;\nEND-ISO", "#900=MANIFOLD_SOLID_BREP('',#157);\nENDSEC;\nEND-ISO")), Fine {})?
+        assert lost.skipped.len() == 1 && lost.skipped[0].starts_with("Shape #900 (MANIFOLD_SOLID_BREP) was left out")
+    }
+}

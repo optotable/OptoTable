@@ -1,0 +1,121 @@
+/// Flat shapes seen from above.
+namespace lab_draw
+
+priv fn turn(a: math.DVec2, b: math.DVec2) -> f64 { a.x * b.y - a.y * b.x }
+
+/// The smallest outline without dents around some points.
+fn hull(points: Vec<math.DVec2>) -> Vec<math.DVec2> {
+    let p = points.clone()
+    p.sort_by { a, b => if a.x < b.x || (a.x == b.x && a.y < b.y) { std.Ordering.Less } else if a == b { std.Ordering.Equal } else { std.Ordering.Greater } }
+    p.dedup()
+    if p.len() < 3 { return move p }
+    let h: Vec<math.DVec2> = []
+    for pass in 0..2u64 {
+        let start = h.len()
+        for q in p {
+            while h.len() >= start + 2 && turn(h[h.len() - 1].sub(h[h.len() - 2]), q.sub(h[h.len() - 2])) <= 0.0 { h.truncate(h.len() - 1) }
+            h.push(q)
+        }
+        h.truncate(h.len() - 1)
+        if pass == 0 { p.reverse() }
+    }
+    // Rounding leaves pairs of points that are really one.
+    let out: Vec<math.DVec2> = []
+    for q in h { if out.len() == 0 || (out[out.len() - 1].distance(q) > 1e-3 && out[0].distance(q) > 1e-3) { out.push(q) } }
+    move out
+}
+
+priv fn signed(p: Vec<math.DVec2>) -> f64 { let a: f64 = 0.0; for i in 0..p.len() { a += turn(p[i], p[(i + 1) % p.len()]) }; a }
+
+/// Whether a point lies in an outline without dents, with a twentieth of a millimetre of room.
+pub fn in_convex(p: math.DVec2, ring: Vec<math.DVec2>) -> bool {
+    if ring.len() < 3 { return false }
+    let way = if signed(ring) >= 0.0 { 1.0 } else { -1.0 }
+    for i in 0..ring.len() {
+        let e = ring[(i + 1) % ring.len()].sub(ring[i])
+        let long = e.length()
+        if long >= 1e-9 && way * turn(e, p.sub(ring[i])) / long < -0.05 { return false }
+    }
+    true
+}
+
+/// The piece of a line inside an outline without dents, as parts of its way.
+fn clip_convex(a: math.DVec2, b: math.DVec2, ring: Vec<math.DVec2>) -> Option<(f64, f64)> {
+    let way = if signed(ring) >= 0.0 { 1.0 } else { -1.0 }
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for i in 0..ring.len() {
+        let e = ring[(i + 1) % ring.len()].sub(ring[i])
+        let da = way * turn(e, a.sub(ring[i]))
+        let db = way * turn(e, b.sub(ring[i]))
+        if da < 0.0 && db < 0.0 { return .None }
+        if da < 0.0 { t0 = t0.max(da / (da - db)) } else if db < 0.0 { t1 = t1.min(da / (da - db)) }
+    }
+    if t0 < t1 { .Some((t0, t1)) } else { .None }
+}
+
+fn inside_convex(inner: Vec<math.DVec2>, outer: Vec<math.DVec2>) -> bool {
+    if inner.len() < 3 { return false }
+    for p in inner { if !in_convex(p, outer) { return false } }
+    true
+}
+
+priv fn apart(a: Vec<math.DVec2>, b: Vec<math.DVec2>) -> bool {
+    for i in 0..a.len() {
+        let e = a[(i + 1) % a.len()].sub(a[i])
+        if e == math.DVec2.ZERO { continue }
+        let side = math.DVec2.new(-e.y, e.x)
+        let x = spread(a, side)
+        let y = spread(b, side)
+        if x.1 <= y.0 || y.1 <= x.0 { return true }
+    }
+    false
+}
+
+priv fn spread(ring: Vec<math.DVec2>, along: math.DVec2) -> (f64, f64) {
+    let out: (f64, f64) = (1e300, -1e300)
+    for p in ring { let d = p.dot(along); out = (out.0.min(d), out.1.max(d)) }
+    out
+}
+
+/// Whether two outlines without dents share some area.
+fn convex_overlap(a: Vec<math.DVec2>, b: Vec<math.DVec2>) -> bool { !apart(a, b) && !apart(b, a) }
+
+fn centroid(p: Vec<math.DVec2>) -> math.DVec2 {
+    let area = signed(p)
+    let c = math.DVec2.ZERO
+    if area.abs() < 1e-9 { for q in p { c = c.add(q) }; return c.scale(1.0 / (if p.len() == 0 { 1.0 } else { p.len().to_f64() })) }
+    for i in 0..p.len() { c = c.add(p[i].add(p[(i + 1) % p.len()]).scale(turn(p[i], p[(i + 1) % p.len()]))) }
+    c.scale(1.0 / (3.0 * area))
+}
+
+fn box_of(p: Vec<math.DVec2>) -> (math.DVec2, math.DVec2) {
+    let lo = math.DVec2.new(1e300, 1e300)
+    let hi = math.DVec2.new(-1e300, -1e300)
+    for q in p { lo = lo.min(q); hi = hi.max(q) }
+    (lo, hi)
+}
+
+/// The largest of 1, 2 or 5 times a power of ten that is not above `target`.
+pub fn nice_length(target: f64) -> f64 {
+    let step = std.f64.pow(10.0, std.f64.floor(std.f64.log10(target)))
+    let best = step
+    for m in [2.0f64, 5.0, 10.0] { if m * step <= target { best = m * step } }
+    best
+}
+
+/// The piece of a line inside a box, or none when it misses the box.
+pub fn clip_line(a: math.DVec2, b: math.DVec2, lo: math.DVec2, hi: math.DVec2) -> Option<(math.DVec2, math.DVec2)> {
+    let d = b.sub(a)
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for pq in [(-d.x, a.x - lo.x), (d.x, hi.x - a.x), (-d.y, a.y - lo.y), (d.y, hi.y - a.y)] {
+        if pq.0 == 0.0 {
+            if pq.1 < 0.0 { return .None }
+        } else {
+            let t = pq.1 / pq.0
+            if pq.0 < 0.0 { t0 = t0.max(t) } else { t1 = t1.min(t) }
+        }
+    }
+    if t0 <= t1 { .Some((a.add(d.scale(t0)), a.add(d.scale(t1)))) } else { .None }
+}

@@ -1,0 +1,327 @@
+/// Parts that follow the pointer in the 3D view. The project changes once, when the pointer lets go; until
+/// then a copy of it shows where the parts would be.
+namespace lab_app
+
+pub struct Moving {
+    drag: lab_mates.Drag
+    /// The project with the parts where the pointer has them, and the edit that undoes this.
+    look: lab_core.Document
+    back: Option<lab_core.Command> = .None
+    carry: lab_view.Carry
+    /// The edit to make at the end; none when the parts cannot stand here.
+    edit: Option<lab_core.Command> = .None
+    at: (math.DVec3, math.DQuat)
+    /// Its refusal has been told.
+    told: bool = false
+}
+
+pub fn set_tool(mut s: State, tool: lab_mates.Tool) {
+    show(mut s, .Space)
+    if tool != .Constrain { close_constrain(mut s, false) }
+    s.aiming = 0
+    s.tool = tool
+    s.zoning = Zoning {}
+    s.measure = lab_view.Measure {}
+    s.cam.at = .None
+    s.cam.ticked = []
+    s.on_beam = .None
+    s.drop_back()
+    s.message = match tool { .Select => "Click a part to select it.", .Move => "Drag the blue handles, or the part.", .Rotate => "Drag the blue ring.", .Measure => "Click two points.", .Camera => "Hover a beam to see its spot; click to pin (Esc: back to Select)", _ => "" }
+    // A part that is held cannot be taken with these tools, so the hint says why.
+    if (tool == .Move || tool == .Rotate) && s.selected() != 0 && lab_mates.handles(s.project.doc, s.parts, s.selected(), tool).len() == 0 { s.message = lab_mates.held_by(s.project.doc, s.selected()) }
+    if tool == .Constrain { open_constrain(mut s) }
+}
+
+fn State.ray(s: State, x: f64, y: f64) -> lab_mates.Ray { let r = s.camera.ray(math.DVec2.new(x, y), s.size()); lab_mates.Ray { from: r.0, dir: r.1 } }
+
+/// The handles that are shown now; those of a part that is carried move with it.
+pub fn State.gizmo(s: State) -> Option<lab_view.Gizmo> {
+    let id = s.selected()
+    if s.shown != .Space || id == 0 || s.placing != "" { return .None }
+    if s.carried is .Some(m) { return lab_view.gizmo(m.look, s.parts, id, s.tool) }
+    let out = s.veil.left_out(s.project.doc)
+    if out.0.contains(id) { return .None }
+    lab_view.gizmo(s.project.doc, s.parts, id, s.tool)
+}
+
+pub fn State.handle_at(s: State, x: f64, y: f64) -> Option<lab_mates.Handle> {
+    let .Some(g) = s.gizmo() else { return .None }
+    let .Some(h) = g.grab(s.ray(x, y)) else { return .None }
+    .Some(h.0)
+}
+
+/// What a press at this place takes hold of: a handle of the selected part, or the part itself.
+pub fn State.grab(s: State, x: f64, y: f64) -> Option<lab_mates.Drag> {
+    if s.held.cmd || s.held.opt { return .None }
+    let .Some(g) = s.gizmo() else { return .None }
+    let ray = s.ray(x, y)
+    let hit = lab_render.pick(s.scene.view, s.camera, s.size(), math.DVec2.new(x, y))
+    let body = hit.0 == .Part(g.node)
+    if g.grab(ray) is .Some(h) && !(body && hit.1 < h.2) { return lab_mates.begin_drag(s.project.doc, s.parts, g.node, h.0, h.1) }
+    if !body { return .None }
+    lab_mates.begin_body_drag(s.project.doc, s.parts, g.node, s.tool, ray.from.add(ray.dir.scale(hit.1)))
+}
+
+/// Moves what was taken to the pointer.
+pub fn State.carry(mut s: State, x: f64, y: f64, mods: ui.Mods) {
+    if s.carried.is_none() {
+        if !s.choose_freedom(x, y) { return }
+        s.typed = ""
+        let .Some(drag) = std.mem.replace(mut s.taken, .None) else { return }
+        let d = s.project.doc.clone()
+        let ids: Vec<u64> = []
+        let roots = d.chain_roots(s.picked.nodes())
+        roots.push(d.chain_root(drag.start.id))
+        for r in roots { if !ids.contains(r) { ids.push(r); for k in d.descendants(r) { ids.push(k) } } }
+        s.scene.clear_tools()
+        let carry = lab_view.Carry.take(s.scene, d, ids)
+        let at = (drag.start.position, drag.start.rotation)
+        s.hover = 0
+        s.carried = .Some(Moving { drag: move drag, look: move d, carry: move carry, at })
+    }
+    let ray = s.ray(x, y)
+    let ids = s.picked.nodes()
+    let .Some(m) = std.mem.replace(mut s.carried, .None) else { return }
+    let lead = m.drag.update(s.project.doc, s.parts, ray, mods.shift, mods.cmd)
+    if lead is .Some(c) && c is .SetAttach { position, rotation, .. } && (position, rotation) != m.at {
+        m.at = (position, rotation)
+        // The copy goes back first, so that nothing adds up.
+        if std.mem.replace(mut m.back, .None) is .Some(b) { let _ = try lab_core.apply(mut m.look, move b) }
+        m.edit = .None
+        try {
+            let all = m.drag.with_others(s.project.doc, s.parts, c.clone(), ids)?
+            let done = lab_core.apply(mut m.look, all.clone())?
+            m.back = .Some(move done.inverse)
+            m.edit = .Some(move all)
+        } catch { lab_core.CommandError { text } => { if !m.told { m.told = true; s.trouble(text) } } }
+        s.scene.clear_tools()
+        m.carry.put(mut s.scene, m.look)
+        s.rev += 1
+    }
+    s.carried = .Some(move m)
+}
+
+/// A joint with more than one freedom goes along the one that the pointer moves along first, after 6 pixels.
+priv fn State.choose_freedom(mut s: State, x: f64, y: f64) -> bool {
+    let .Some(drag) = s.taken else { return false }
+    if drag.handle != .Joint || drag.dof.is_some() { return true }
+    let .Some(g) = s.grip else { return false }
+    let move_ = math.DVec2.new(x - g.0, y - g.1)
+    if move_.length() < 6.0 { return false }
+    let size = s.size()
+    let .Some(from) = s.camera.place(drag.grab, size) else { return false }
+    let ways = drag.joint_ways()
+    let best: (f64, u64) = (-1.0, 0)
+    for i in 0..ways.len() {
+        let .Some(to) = s.camera.place(drag.grab.add(ways[i].scale(20.0)), size) else { continue }
+        let k = to.sub(from).normalize_or_zero().dot(move_.normalize_or_zero()).abs()
+        if k > best.0 { best = (k, i) }
+    }
+    if std.mem.replace(mut s.taken, .None) is .Some(d) { d.dof = .Some(best.1); s.taken = .Some(move d) }
+    true
+}
+
+/// A key while a part is dragged: it makes the number in the small box, and Enter moves the part by it.
+pub fn State.type_digit(mut s: State, key: str) {
+    let .Some(m) = s.carried else { return }
+    if key == "back" { if s.typed.len() > 0 { s.typed = s.typed[0..s.typed.len() - 1].clone() }; return }
+    if key != "enter" { s.typed = "${s.typed}$key"; return }
+    let to = if m.drag.in_degrees() { (try std.num.parse_f64(s.typed)).ok() } else { (try lab_core.parse_length(s.typed, s.unit)).ok() }
+    let .Some(value) = to else { return }
+    let .Some(lead) = m.drag.exact(s.project.doc, s.parts, value, m.at.0) else { return }
+    let label = m.drag.label()
+    let ids = s.picked.nodes()
+    let all: Option<lab_core.Command> = .None
+    try { all = .Some(m.drag.with_others(s.project.doc, s.parts, move lead, ids)?) } catch { lab_core.CommandError { text } => s.trouble(text) }
+    // The drag ends here; the pointer may still be down.
+    s.carried = .None
+    s.grip = .None
+    s.typed = ""
+    if all is .Some(c) && s.edit_as(c.clone(), label) { return }
+    s.build()
+}
+
+fn typing_keys(mut v: ui.View<Msg>) {
+    let signs = "0123456789.-"
+    for i in 0..signs.len() { v.key(.Char { ch: signs.byte(i).to_u32() }, ui.Mods {}, .Digit(signs[i..i + 1].clone())) }
+    v.key(.Backspace, ui.Mods {}, .Digit("back"))
+    v.key(.Enter, ui.Mods {}, .Digit("enter"))
+}
+
+/// The box beside the pointer that shows the typed number.
+fn typed_chip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    let .Some(m) = s.carried else { return }
+    chip(mut v, "typed", t, "${if s.typed == "" { "Type a value" } else { s.typed }} ${if m.drag.in_degrees() { "°" } else { s.unit.name() }}", s.pointer.x + 16.0, s.pointer.y + 16.0, w, h)
+}
+
+/// Aim Mirror: with two parts selected the first one is aimed at the second, else the next click is the target.
+pub fn aim_selected(mut s: State) {
+    let ids = s.picked.nodes()
+    if ids.len() > 1 { s.aim(ids[0], .Node(ids[1])); return }
+    if ids.len() == 0 || !lab_optics.is_mirror(s.project.doc, s.parts, ids[0]) { s.say("Select a mirror first, then pick Aim Mirror."); return }
+    set_tool(mut s, .Aim)
+    s.aiming = ids[0]
+}
+
+fn State.aim(mut s: State, mirror: u64, to: lab_optics.AimTarget) {
+    if to is .Node(t) && (t == mirror || s.project.doc.descendants(t).contains(mirror)) { s.trouble("${s.name_of(t)} carries the mirror. Pick a target away from it."); return }
+    try {
+        let a = lab_optics.aim_mirror(s.project.doc, s.parts, mirror, to)?
+        if s.edit_as(move a.command, a.label) { s.say_undo(a.message) }
+    } catch { lab_optics.AimError { text } => s.trouble(text) }
+}
+
+/// The click on the target: a part, a hole of a table or a point of it.
+fn State.aim_at(mut s: State, x: f64, y: f64) {
+    let r = s.ray(x, y)
+    let hit = lab_render.pick(s.scene.view, s.camera, s.size(), math.DVec2.new(x, y))
+    let mirror = s.aiming
+    let to: lab_optics.AimTarget = match hit.0 {
+        .Part(id) => .Node(id)
+        .Table(id) => { let p = r.from.add(r.dir.scale(hit.1)); .Point(lab_view.hole_near(s.project.doc, id, p) ?? p) }
+        .Nothing => return
+    }
+    set_tool(mut s, .Select)
+    s.aim(mirror, to)
+}
+
+/// The pointer lets go: one edit, one undo step.
+pub fn State.put_down(mut s: State) {
+    s.taken = .None
+    let .Some(m) = std.mem.replace(mut s.carried, .None) else { return }
+    let label = m.drag.label()
+    let changed = m.back.is_some()
+    let .Some(edit) = std.mem.replace(mut m.edit, .None) else { if changed || m.told { s.build() }; return }
+    if !s.edit_as(move edit, label) { s.build() }
+}
+
+/// Puts what is carried back where it was.
+pub fn State.drop_back(mut s: State) {
+    s.taken = .None
+    if std.mem.replace(mut s.carried, .None).is_some() { s.build(); s.message = "Not moved." }
+}
+
+/// The Escape key: puts back what is carried, else leaves the tool, else selects nothing.
+pub fn step_back(mut s: State) {
+    // On the page: a drag goes back, else the tool is put away and nothing is selected.
+    if s.shown == .Diagram { if s.ed.busy() { let _ = s.paper_step(.Cancel, 0.0, 0.0, ui.Mods {}, 0.0, 0.0) } else { let _ = s.page_run("select-id:") }; return }
+    if s.wizard is .Some(_) { let _ = s; return }
+    if s.wall_back() { s.grip = .None; return }
+    if s.carried.is_some() { if s.typed != "" { s.typed = ""; return }; s.drop_back(); s.grip = .None; return }
+    if s.placing != "" { s.end_place(); return }
+    if s.tool == .Zone && s.zoning.escape() { s.build(); return }
+    if s.constrain_escape() { return }
+    // The first Escape in the Beam Camera takes the ticks off.
+    if s.tool == .Camera && s.cam.ticked.len() > 0 { s.cam.ticked = []; return }
+    if s.tool != .Select { set_tool(mut s, .Select); return }
+    select(mut s, 0)
+}
+
+/// Puts the handles in the scene, for the next picture.
+pub fn State.show_tools(mut s: State) {
+    s.scene.clear_tools()
+    if s.placing != "" {
+        if s.ghost is .Some(p) && s.ghost_look is .Some(look) { s.scene.show_ghost(look, p.at, p.turn) }
+        return
+    }
+    if s.gizmo() is .Some(g) { let lit = s.handle; if s.carried is .Some(m) { lit = .Some(m.drag.handle) }; s.scene.show_gizmo(g, lit) }
+}
+
+/// The words at the foot of the picture: where the carried part is, or what a drag would do.
+pub fn hint(s: State) -> str {
+    if s.wizard is .Some(w) { return if w.stage == .Wait { if w.head { "Click the beam exit point on the part" } else { "Click a hole or an optical face on the part" } } else { "" } }
+    if s.carried is .Some(m) {
+        let id = m.drag.start.id
+        let .Some(n) = m.look.node(id) else { return "" }
+        if m.edit.is_none() && m.told { return s.message.clone() }
+        return match m.drag.handle {
+            .Plane => "X ${s.long(n.position.x)}  ·  Y ${s.long(n.position.y)}${if n.attach is .Hole { .. } { "  ·  in a hole" } else { "  ·  free" }}"
+            .Slide => if n.attach is .Mate { slide, .. } { "Slide ${s.long(slide)}" } else { "Moved ${s.long(n.position.sub(m.drag.start.position).dot(m.drag.slide_way()))}" }
+            .Joint => { let q = m.drag.joint_now(n); if q.1 { "${lab_core.format_angle_deg(q.0)}°" } else { s.long(q.0) } }
+            .Ring => "${lab_core.format_angle_deg(lab_core.turn_between(n.rotation, m.drag.start.rotation))}°"
+        }
+    }
+    if s.walling.is_some() { return s.wall_hint() }
+    if s.placing != "" {
+        let .Some(p) = s.ghost else { return "Click where the part goes (Esc: not at all)" }
+        return match p.attach { .Hole { .. } => "In a hole  ·  Shift: free", .Mate { .. } => "On ${if p.parent is .Node(n) { s.name_of(n) } else { "" }}", _ => if p.parent is .Room { "On the floor" } else { "Free on the table" } }
+    }
+    if s.tool == .Zone { return s.zone_hint() }
+    if s.tool == .Constrain { return s.constrain_hint() }
+    if s.tool == .Aim { return "Click an optic or table hole to aim ${s.name_of(s.aiming)} (Esc to cancel)" }
+    if s.tool == .Measure { return if s.measure.a.is_none() { "Click the first point (Esc: back to Select)" } else if s.measure.b.is_none() { "Click the second point" } else { "" } }
+    if s.tool == .Camera { return "Hover a beam to see its spot; click to pin (Esc: back to Select)" }
+    if s.tool == .Move || s.tool == .Rotate { return "Esc: back to Select" }
+    if s.tool == .Select { lab_mates.stack_hint(s.project.doc, s.parts, s.picked) } else { "" }
+}
+
+/// A length with its unit, as the user wants to see it.
+pub fn State.long(s: State, mm: f64) -> str { lab_core.format_length_with_unit(mm, s.unit) }
+
+/// The outlines of the handles, on top of everything.
+pub fn tool_lines(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32) {
+    if s.tool == .Zone { zone_lines(s, mut v, camera, w, h); return }
+    if s.tool == .Measure { measure_lines(s, mut v, camera, w, h); return }
+    sign_lines(s, mut v, camera, w, h, false)
+    if s.selected() != 0 && s.shown == .Space && s.placing == "" { room_lines(mut v, "free signs", lab_view.free_signs(if s.carried is .Some(m) { m.look } else { s.project.doc }, s.selected()), camera, w, h, false) }
+    let .Some(g) = s.gizmo() else { return }
+    let size = s.size()
+    v.canvas_static("handles", ui.Size { w, h }) { mut c =>
+        for l in g.lines() {
+            if camera.place(l.0, size) is .Some(a) && camera.place(l.1, size) is .Some(b) {
+                c.line(ui.canvas.Pt.new(a.x.to_f32(), a.y.to_f32()), ui.canvas.Pt.new(b.x.to_f32(), b.y.to_f32()), ui.canvas.StrokeStyle { width: 1.5, ink: handle_ink() })
+            }
+        }
+    }
+}
+
+/// The measured line with a dot at each end, and what it measures beside its middle.
+priv fn measure_lines(s: State, mut v: ui.View<Msg>, camera: lab_render.Camera, w: f32, h: f32) {
+    let m = s.measure
+    let size = s.size()
+    let ends: Vec<ui.canvas.Pt> = []
+    for p in [if m.a.is_some() { m.a } else { m.hover }, if m.a.is_none() { .None } else if m.b.is_some() { m.b } else { m.hover }] {
+        if p is .Some(x) && camera.place(x, size) is .Some(q) { ends.push(ui.canvas.Pt.new(q.x.to_f32(), q.y.to_f32())) }
+    }
+    if ends.len() == 0 { return }
+    v.canvas_static("measured", ui.Size { w, h }) { mut c =>
+        if ends.len() == 2 { c.line(ends[0], ends[1], ui.canvas.StrokeStyle { width: 2.0, ink: handle_ink() }) }
+        for e in ends { c.arc(e, 2.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 5.0, ink: handle_ink() }) }
+    }
+}
+
+/// The measured distance in a chip beside the middle of its line.
+pub fn measured_chip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, camera: lab_render.Camera, w: f32, h: f32) {
+    if s.tool == .Zone { zone_chip(s, mut v, t, camera, w, h); return }
+    typed_chip(s, mut v, t, w, h)
+    let .Some(a) = s.measure.a else { return }
+    let .Some(b) = if s.measure.b.is_some() { s.measure.b } else { s.measure.hover } else { return }
+    let text = lab_draw.measure_text(a, b, s.unit)
+    let at = camera.place(a.lerp(b, 0.5), s.size()) ?? math.DVec2.new(w.to_f64() / 2.0, h.to_f64() - 80.0)
+    chip(mut v, "measure", t, text, at.x.to_f32() + 14.0, at.y.to_f32() - 34.0, w, h)
+}
+
+/// Words on a round plate, kept inside the picture.
+pub fn chip(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, text: str, x: f32, y: f32, w: f32, h: f32) {
+    let wide = (std.f32.ceil(v.measure_text(text, lab_widgets.caption())) + 24.0).min(w)
+    v.col("$key place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x.min(w - wide).max(0.0), top: y.min(h - 26.0).max(0.0) } }) { mut v =>
+        v.row(key, ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), radius: 13.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.3 }), w: .Fixed(wide), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 11.0, lab_widgets.REGULAR, t.text) }
+    }
+}
+
+pub fn hint_chip(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    let text = hint(s)
+    if text == "" { return }
+    let wide = std.f32.ceil(v.measure_text(text, lab_widgets.caption())) + 24.0
+    chip(mut v, "hint", t, text, (w - wide) / 2.0, h - 44.0, w, h)
+}
+
+/// For --time-drag: carries the first part that stands on a table around in a circle, step `n`.
+pub fn State.drag_round(mut s: State, n: u64) {
+    if s.carried.is_none() {
+        for k in s.project.doc.nodes { if s.picked.node() == 0 && k.parent is .Platform(_) { s.picked = lab_core.Selection.of(.Node(k.id)) } }
+        if s.gizmo() is .Some(g) { s.taken = lab_mates.begin_drag(s.project.doc, s.parts, g.node, .Plane, g.centre) }
+    }
+    let t = std.f64.sin_cos(n.to_f64() * 0.1)
+    s.carry(s.size().width * (0.5 + 0.2 * t.1), s.size().height * (0.5 + 0.2 * t.0), ui.Mods { shift: true })
+}

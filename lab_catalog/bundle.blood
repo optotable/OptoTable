@@ -1,0 +1,112 @@
+/// Bundles: parts of a project that were saved together, to be placed again as one.
+namespace lab_catalog
+
+/// Parts with their numbers and places as they were saved, the first one being the one that is put down.
+/// `group` is the name of the group that they were; empty for none.
+pub struct Bundle { name: str, nodes: Vec<lab_core.Node>, group: str = "" }
+
+/// The first name of these that is free: "x", "x 2", "x 3". Empty when `name` is.
+pub fn free_name(taken: [str], name: str) -> str {
+    let base = name.trim()
+    if base == "" { return "" }
+    let out = base.clone()
+    let n: u64 = 2
+    while taken.any({ t => t == out }) { out = "$base $n"; n += 1 }
+    move out
+}
+
+/// The stacks of these parts as a bundle, from the first one's place. None without parts.
+pub fn save_bundle(d: lab_core.Document, picked: lab_core.Selection, name: str) -> Option<Bundle> {
+    let nodes = lab_core.copy_nodes(d, picked.nodes())
+    if nodes.len() == 0 { return .None }
+    let from = nodes[0].position
+    let hole: Option<lab_core.LatticeIndex> = if nodes[0].attach is .Hole { hole: h } { .Some(h) } else { .None }
+    let ids: Vec<u64> = [n.id for n in nodes]
+    let platform = nodes[0].parent
+    let out: Vec<lab_core.Node> = []
+    for n in nodes {
+        let k = n.clone()
+        let inside = n.parent is .Node(p) && ids.contains(p)
+        if !inside {
+            k.position = n.position.sub(from)
+            if n.attach is .Hole { hole: h } {
+                k.attach = if hole is .Some(o) && n.parent == platform { .Hole { hole: lab_core.LatticeIndex { i: h.i - o.i, j: h.j - o.j } } } else { .Free }
+            }
+            k.parent = .Room
+        }
+        out.push(move k)
+    }
+    let group = ""
+    if picked.whole_group(d) is .Some(g) { for x in d.groups { if x.id == g { group = x.name.clone() } } }
+    .Some(Bundle { name: name.clone(), nodes: move out, group: move group })
+}
+
+/// The name that a new bundle gets first: that of the whole group, or else of the first stack.
+pub fn bundle_name(d: lab_core.Document, picked: lab_core.Selection) -> str {
+    if picked.whole_group(d) is .Some(g) { for x in d.groups { if x.id == g { return x.name.clone() } } }
+    let root = d.chain_root(picked.node())
+    if d.node(root) is .Some(n) { n.name.clone() } else { "" }
+}
+
+/// The parts of a bundle with new numbers, where its first part was put down. Parts that `keep` does not know are
+/// left out, with everything on them; their number comes second.
+pub fn place_bundle(nodes: [lab_core.Node], next: u64, parent: lab_core.Parent, attach: lab_core.Attach, position: math.DVec3, keep: |lab_core.Node| -> bool) -> (Vec<lab_core.Node>, u64) {
+    let map: Vec<(u64, u64)> = []
+    let out: Vec<lab_core.Node> = []
+    let skipped: u64 = 0
+    let id = next
+    for k in 0..nodes.len() {
+        let n = nodes[k].clone()
+        let up: u64 = 0
+        if nodes[k].parent is .Node(p) { up = p }
+        if up != 0 && nodes.any({ m => m.id == up }) {
+            let now: u64 = 0
+            for m in map { if m.0 == up { now = m.1 } }
+            if now == 0 { skipped += 1; continue }
+            n.parent = .Node(now)
+        } else {
+            n.parent = parent
+            n.position = n.position.add(position)
+            let was = n.attach.clone()
+            if was is .Hole { hole } && attach is .Hole { hole: at } { n.attach = .Hole { hole: lab_core.LatticeIndex { i: hole.i + at.i, j: hole.j + at.j } } } else if k == 0 && !(attach is .Hole { .. }) && attach != .Free { n.attach = attach.clone() } else if was is .Hole { .. } { n.attach = .Free }
+        }
+        if !keep(nodes[k]) { skipped += 1; continue }
+        map.push((nodes[k].id, id))
+        n.id = id
+        id += 1
+        out.push(move n)
+    }
+    (move out, skipped)
+}
+
+/// The edit that puts a bundle in the project where a ghost of its first part stands, the number of its first part,
+/// and how many of its parts the library does not have.
+pub fn bundle_command(d: lab_core.Document, parts: lab_core.Parts, b: Bundle, parent: lab_core.Parent, attach: lab_core.Attach, position: math.DVec3, rotation: math.DQuat) -> Option<(lab_core.Command, u64, u64)> {
+    let next = d.next_id
+    let made = place_bundle(b.nodes, next, parent, attach, position, { n => !(n.shape is .Part) || parts.get(n.part).is_some() })
+    let nodes = move made.0
+    if nodes.len() == 0 { return .None }
+    let holes: Option<lab_core.HoleSet> = if parent is .Platform(p) && d.platform(p) is .Some(t) { (try lab_core.compute_holes(t)).ok() } else { .None }
+    // The whole bundle turns with its first part.
+    let turn = rotation.mul(b.nodes[0].rotation.inverse())
+    let ids: Vec<u64> = [n.id for n in nodes]
+    for i in 0..nodes.len() {
+        if nodes[i].parent is .Node(p) && ids.contains(p) { continue }
+        let off = nodes[i].position.sub(position)
+        nodes[i].position = position.add(turn.mul_vec3(off))
+        nodes[i].rotation = turn.mul(nodes[i].rotation)
+        if nodes[i].attach is .Hole { hole } {
+            let there = if holes is .Some(h) { h.contains(hole) } else { false }
+            let turned = off.truncate().length() > 1e-6 && turn.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0)).x < 1.0 - 1e-9
+            if !there || turned { nodes[i].attach = .Free }
+        }
+    }
+    let n = nodes.len()
+    let roots: Vec<u64> = [x.id for x in nodes if !(x.parent is .Node(_))]
+    let first = nodes[0].id
+    let place: lab_core.Command = .PlaceAssembly { nodes: move nodes }
+    if b.group != "" && roots.len() > 0 {
+        return .Some((.Batch { commands: [move place, .AddGroup { group: lab_core.Group { id: next + n, name: b.group.clone(), members: move roots }, index: .None }] }, first, made.1))
+    }
+    .Some((move place, first, made.1))
+}

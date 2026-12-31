@@ -1,0 +1,159 @@
+namespace lab_core
+
+pub const HISTORY_LIMIT: u64 = 500
+
+struct Entry {
+    /// The edit that takes the project to the other side of this entry.
+    command: Command
+    label: str
+    /// The drag this entry belongs to, or empty.
+    gesture: str = ""
+    before: u64
+    after: u64
+}
+
+/// Undo and redo. Every state of the project has an id, so undoing back to a saved state makes the
+/// project clean again.
+pub struct History {
+    undo: Vec<Entry> = []
+    redo: Vec<Entry> = []
+    limit: u64 = HISTORY_LIMIT
+    current: u64 = 0
+    next_state: u64 = 1
+    open_gesture: str = ""
+}
+
+priv fn History.take_state(mut h: History) -> u64 {
+    let s = h.next_state
+    h.next_state += 1
+    s
+}
+
+priv fn History.push_undo(mut h: History, move e: Entry) {
+    h.undo.push(move e)
+    if h.undo.len() > h.limit { let _ = try h.undo.remove(0) }
+}
+
+/// Makes one edit as one undo step. An edit that changes nothing records nothing.
+pub fn History.execute(mut h: History, mut d: Document, move command: Command) -> ChangeSet fails { CommandError } {
+    let label = command.label(d)
+    h.execute_labeled(mut d, move command, label)?
+}
+
+pub fn History.execute_labeled(mut h: History, mut d: Document, move command: Command, label: str) -> ChangeSet fails { CommandError } {
+    h.record(mut d, move command, label, "")?
+}
+
+/// While the drag called `gesture` is open its edits join one undo step.
+pub fn History.execute_coalescing(mut h: History, mut d: Document, move command: Command, label: str, gesture: str) -> ChangeSet fails { CommandError } {
+    h.record(mut d, move command, label, gesture)?
+}
+
+priv fn History.record(mut h: History, mut d: Document, move command: Command, label: str, gesture: str) -> ChangeSet fails { CommandError } {
+    let done = apply_with_groups(mut d, move command)?
+    if done.changes.is_empty() { return move done.changes }
+    let after = h.take_state()
+    let n = h.undo.len()
+    let joins = gesture != "" && h.open_gesture == gesture && n > 0 && h.undo[n - 1].gesture == gesture
+    if joins {
+        // The first edit of a drag already leads back to its start; keep later group fixes in front of it.
+        if done.inverse is .Batch(_) {
+            let first = std.mem.replace(mut h.undo[n - 1].command, .Batch([]))
+            h.undo[n - 1].command = .Batch([move done.inverse, move first])
+        }
+        h.undo[n - 1].after = after
+    } else {
+        h.push_undo(Entry { command: move done.inverse, label: label.clone(), gesture: gesture.clone(), before: h.current, after })
+        h.open_gesture = gesture.clone()
+    }
+    h.current = after
+    h.redo.clear()
+    move done.changes
+}
+
+/// Ends a drag: the next one starts a new undo step.
+pub fn History.end_gesture(mut h: History) { h.open_gesture = "" }
+
+/// An undo that cannot be made drops both lists, and the project counts as changed.
+priv fn History.reset_after_failure(mut h: History) {
+    h.clear()
+    h.current = h.take_state()
+}
+
+/// Takes back the last step; none when there is nothing to undo.
+pub fn History.undo(mut h: History, mut d: Document) -> Option<ChangeSet> fails { CommandError } {
+    let .Some(e) = (try h.undo.pop()).ok() else { return .None }
+    h.open_gesture = ""
+    try {
+        let done = apply(mut d, move e.command)?
+        h.redo.push(Entry { command: move done.inverse, label: move e.label, before: e.before, after: e.after })
+        h.current = e.before
+        .Some(move done.changes)
+    } catch {
+        CommandError { text } => {
+            h.reset_after_failure()
+            fail CommandError { text }
+        }
+    }
+}
+
+/// Makes the last undone step again.
+pub fn History.redo(mut h: History, mut d: Document) -> Option<ChangeSet> fails { CommandError } {
+    let .Some(e) = (try h.redo.pop()).ok() else { return .None }
+    h.open_gesture = ""
+    try {
+        let done = apply(mut d, move e.command)?
+        h.push_undo(Entry { command: move done.inverse, label: move e.label, before: e.before, after: e.after })
+        h.current = e.after
+        .Some(move done.changes)
+    } catch {
+        CommandError { text } => {
+            h.reset_after_failure()
+            fail CommandError { text }
+        }
+    }
+}
+
+pub fn History.can_undo(h: History) -> bool { h.undo.len() > 0 }
+pub fn History.can_redo(h: History) -> bool { h.redo.len() > 0 }
+
+/// The name of the step that Undo takes back, or empty.
+pub fn History.undo_label(h: History) -> str { if h.undo.len() > 0 { h.undo[h.undo.len() - 1].label.clone() } else { "" } }
+pub fn History.redo_label(h: History) -> str { if h.redo.len() > 0 { h.redo[h.redo.len() - 1].label.clone() } else { "" } }
+
+pub fn History.state_id(h: History) -> u64 { h.current }
+
+pub fn History.clear(mut h: History) {
+    h.undo.clear()
+    h.redo.clear()
+    h.open_gesture = ""
+}
+
+/// Deletes parts, and first takes them out of their groups, so one undo brings all of it back.
+pub fn remove_nodes_command(d: Document, move ids: Vec<u64>) -> Command {
+    let gone: Vec<u64> = []
+    for id in ids {
+        if !gone.contains(id) { gone.push(id) }
+        for x in d.descendants(id) { if !gone.contains(x) { gone.push(x) } }
+    }
+    let out: Vec<Command> = []
+    for g in d.groups {
+        let kept: Vec<u64> = [m for m in g.members if !gone.contains(m)]
+        if kept.len() == g.members.len() { continue }
+        if kept.len() == 0 { out.push(.RemoveGroup(g.id)) } else { out.push(.SetGroupMembers { id: g.id, members: move kept }) }
+    }
+    if out.len() == 0 { return .RemoveNodes(move ids) }
+    out.push(.RemoveNodes(move ids))
+    .Batch(move out)
+}
+
+/// Deletes a platform and the groups on it.
+pub fn remove_platform_command(d: Document, id: u64) -> Command {
+    let out: Vec<Command> = []
+    for g in d.groups {
+        if g.members.any({ m => d.root_platform(m) is .Some(p) && p == id }) { out.push(.RemoveGroup(g.id)) }
+    }
+    if out.len() == 0 { return .RemovePlatform(id) }
+    out.push(.RemovePlatform(id))
+    .Batch(move out)
+}

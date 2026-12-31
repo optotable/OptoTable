@@ -1,0 +1,401 @@
+/// Reads STEP files and makes triangles of them. No other program and no library is used.
+/// This file: the text of a STEP file (ISO 10303-21) becomes a table of its entities.
+namespace lab_step
+
+/// Why a STEP file could not be used. `text` is written for the user. When not `whole`, only one face
+/// or one shape is concerned, and the others can still be shown.
+@derive(Eq)
+pub struct StepError { text: str, whole: bool = false }
+
+/// One value of an entity. Lists and names point into the table, so that a value is small.
+@derive(Copy, Eq)
+priv enum Val {
+    /// `$`, also used for a value that is not there.
+    None_
+    /// `*`
+    Star
+    Ref { id: u32 }
+    Num { x: f64 }
+    Text { at: u32 }
+    /// A word between dots, such as `.T.`
+    Word { at: u32 }
+    List { from: u32, len: u32 }
+    /// A value with its type, such as `LENGTH_MEASURE(0.1)`
+    Typed { name: u32, from: u32, len: u32 }
+}
+
+/// One type name with its values. A plain entity has one, a complex one several.
+@derive(Copy)
+priv struct Record { name: u32, from: u32, len: u32 }
+
+@derive(Copy)
+priv struct Row { id: u32, from: u32, len: u32 }
+
+/// All entities of a file.
+struct Table {
+    vals: Vec<Val> = []
+    records: Vec<Record> = []
+    pub rows: Vec<Row> = []
+    /// Type names and words between dots, each stored once.
+    names: Vec<str> = []
+    texts: Vec<str> = []
+    name_of: Map<str, u32> = Map.new()
+    row_of: Map<u32, u32> = Map.new()
+    pub schema: str = ""
+}
+
+priv struct Text21 { at: u64 = 0 }
+
+priv const DEEPEST: u64 = 60
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12 || c == 11 }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_name(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || is_digit(c) || c == '_' || c == '-' }
+
+/// The line of a place in the file, for messages.
+priv fn line_of(d: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..(if at < d.len() { at } else { d.len() }) { if d[i] == '\n' { n += 1 } }
+    n
+}
+priv fn bad(d: [u8], at: u64, what: str) -> StepError {
+    if at >= d.len() { return StepError { text: "The STEP file is cut off: it ends in the middle of its data." } }
+    StepError { text: "The STEP file has an error in line ${line_of(d, at)}: $what." }
+}
+
+/// Steps over spaces and comments.
+priv fn Text21.skip(mut t: Text21, d: [u8]) {
+    while t.at < d.len() {
+        let c = d[t.at]
+        if is_space(c) { t.at += 1; continue }
+        if c == '/' && t.at + 1 < d.len() && d[t.at + 1] == '*' {
+            let end = std.bytes.find(d, t.at + 2, d.len(), b"*/")
+            t.at = if end >= d.len() { d.len() } else { end + 2 }
+            continue
+        }
+        return
+    }
+}
+fn Text21.peek(mut t: Text21, d: [u8]) -> u8 { t.skip(d); if t.at < d.len() { d[t.at] } else { 0 } }
+priv fn Text21.want(mut t: Text21, d: [u8], c: u8, what: str) fails { StepError } {
+    if t.peek(d) != c { fail bad(d, t.at, what) }
+    t.at += 1
+}
+fn Text21.word(mut t: Text21, d: [u8]) -> (u64, u64) {
+    t.skip(d)
+    let from = t.at
+    while t.at < d.len() && is_name(d[t.at]) { t.at += 1 }
+    (from, t.at)
+}
+fn Text21.whole(mut t: Text21, d: [u8]) -> u32 fails { StepError } {
+    let from = t.at
+    let x: u64 = 0
+    while t.at < d.len() && is_digit(d[t.at]) && x < 4294967295 { x = x * 10 + (d[t.at] - '0').to_u64(); t.at += 1 }
+    if t.at == from || x >= 4294967295 { fail bad(d, t.at, "a number is expected after #") }
+    x.to_u32()
+}
+
+priv fn power(e: i64) -> f64 { let x: f64 = 10.0; x.pow(e.to_f64()) }
+
+fn Text21.number(mut t: Text21, d: [u8]) -> f64 fails { StepError } {
+    let minus = d[t.at] == '-'
+    if d[t.at] == '-' || d[t.at] == '+' { t.at += 1 }
+    let m: u64 = 0
+    let e: i64 = 0
+    let seen = false
+    let dot = false
+    while t.at < d.len() {
+        let c = d[t.at]
+        if is_digit(c) {
+            seen = true
+            if m < 100000000000000000 { m = m * 10 + (c - '0').to_u64(); if dot { e -= 1 } } else if !dot { e += 1 }
+        } else if c == '.' && !dot { dot = true } else { break }
+        t.at += 1
+    }
+    if !seen { fail bad(d, t.at, "a number is expected") }
+    if t.at < d.len() && (d[t.at] == 'E' || d[t.at] == 'e') {
+        t.at += 1
+        let less = t.at < d.len() && d[t.at] == '-'
+        if t.at < d.len() && (d[t.at] == '-' || d[t.at] == '+') { t.at += 1 }
+        let x: i64 = 0
+        if t.at >= d.len() || !is_digit(d[t.at]) { fail bad(d, t.at, "a number is expected") }
+        while t.at < d.len() && is_digit(d[t.at]) { if x < 100000 { x = x * 10 + (d[t.at] - '0').to_i64() }; t.at += 1 }
+        e += if less { -x } else { x }
+    }
+    let x = if e == 0 || m == 0 { m.to_f64() } else if e < 0 && e >= -300 { m.to_f64() / power(-e) } else { m.to_f64() * power(e) }
+    if !x.is_finite() { fail bad(d, t.at, "a number is too large") }
+    if minus { -x } else { x }
+}
+
+priv fn hex(c: u8) -> u32 {
+    if is_digit(c) { (c - '0').to_u32() } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 0 }
+}
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 128 { out.push(c.to_u8()) } else if c < 2048 {
+        out.push((192 + c / 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        if c >= 55296 && c < 57344 { out.push('?'); return }
+        out.push((224 + c / 4096).to_u8())
+        out.push((128 + c / 64 % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else if c < 1114112 {
+        out.push((240 + c / 262144).to_u8())
+        out.push((128 + c / 4096 % 64).to_u8())
+        out.push((128 + c / 64 % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else { out.push('?') }
+}
+
+/// The text between two quotes, with the signs for letters outside of ASCII turned into these letters.
+priv fn decode(raw: [u8]) -> str {
+    let plain = try { std.bytes.validate_utf8(raw)?; true } catch { _ => false }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        let left = raw.len() - i
+        if c == '\'' && left > 1 && raw[i + 1] == '\'' { out.push('\''); i += 2; continue }
+        if c != '\\' { if c < 128 || plain { out.push(c) } else { push_char(mut out, c.to_u32()) }; i += 1; continue }
+        if left > 1 && raw[i + 1] == '\\' { out.push('\\'); i += 2; continue }
+        if left > 3 && raw[i + 1] == 'S' && raw[i + 2] == '\\' { push_char(mut out, raw[i + 3].to_u32() % 128 + 128); i += 4; continue }
+        if left > 4 && raw[i + 1] == 'X' && raw[i + 2] == '\\' { push_char(mut out, hex(raw[i + 3]) * 16 + hex(raw[i + 4])); i += 5; continue }
+        if left > 3 && raw[i + 1] == 'X' && (raw[i + 2] == '2' || raw[i + 2] == '4') && raw[i + 3] == '\\' {
+            let wide: u64 = if raw[i + 2] == '2' { 4 } else { 8 }
+            i += 4
+            while i + wide <= raw.len() && raw[i] != '\\' {
+                let x: u32 = 0
+                for k in 0..wide { x = (x % 268435456) * 16 + hex(raw[i + k]) }
+                push_char(mut out, x)
+                i += wide
+            }
+            while i < raw.len() && raw[i] != '\\' { i += 1 }
+            i = if i + 4 <= raw.len() { i + 4 } else { raw.len() }
+            continue
+        }
+        if left > 3 && raw[i + 1] == 'P' && raw[i + 3] == '\\' { i += 4; continue }
+        out.push('\\')
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn Table.name(mut s: Table, raw: [u8]) -> u32 {
+    let key = std.text.ascii_upper_str(std.text.from_utf8_lossy(raw))
+    if s.name_of.get_view_str(key) is .Some(i) { return i }
+    let i = s.names.len().to_u32()
+    s.names.push(key.clone())
+    let _ = s.name_of.insert(key, i)
+    i
+}
+
+/// Reads the values up to the closing bracket. The opening one has been read.
+priv fn Table.values(mut s: Table, mut t: Text21, d: [u8], deep: u64) -> (u32, u32) fails { StepError } {
+    if deep > DEEPEST { fail bad(d, t.at, "lists are nested too deeply") }
+    let own: Vec<Val> = []
+    if t.peek(d) == ')' { t.at += 1; return (0, 0) }
+    while true {
+        own.push(s.value(mut t, d, deep)?)
+        let c = t.peek(d)
+        t.at += 1
+        if c == ')' { break }
+        if c != ',' { fail bad(d, t.at - 1, "a comma or a closing bracket is expected") }
+    }
+    let from = s.vals.len().to_u32()
+    for v in own { s.vals.push(v) }
+    (from, own.len().to_u32())
+}
+
+priv fn Table.value(mut s: Table, mut t: Text21, d: [u8], deep: u64) -> Val fails { StepError } {
+    let c = t.peek(d)
+    if c == '#' { t.at += 1; return Val.Ref { id: t.whole(d)? } }
+    if c == '$' { t.at += 1; return Val.None_ }
+    if c == '*' { t.at += 1; return Val.Star }
+    if c == '(' {
+        t.at += 1
+        let r = s.values(mut t, d, deep + 1)?
+        return Val.List { from: r.0, len: r.1 }
+    }
+    if c == '\'' {
+        t.at += 1
+        let from = t.at
+        while true {
+            if t.at >= d.len() { fail bad(d, t.at, "") }
+            if d[t.at] == '\'' { if t.at + 1 < d.len() && d[t.at + 1] == '\'' { t.at += 2; continue }; break }
+            t.at += 1
+        }
+        s.texts.push(decode(d[from..t.at]))
+        t.at += 1
+        return Val.Text { at: (s.texts.len() - 1).to_u32() }
+    }
+    if c == '"' {
+        t.at += 1
+        while t.at < d.len() && d[t.at] != '"' { t.at += 1 }
+        t.at += 1
+        return Val.None_
+    }
+    if c == '.' {
+        t.at += 1
+        let w = t.word(d)
+        t.want(d, '.', "a word has no second dot")?
+        return Val.Word { at: s.name(d[w.0..w.1]) }
+    }
+    if is_digit(c) || c == '-' || c == '+' { return Val.Num { x: t.number(d)? } }
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+        let w = t.word(d)
+        let name = s.name(d[w.0..w.1])
+        t.want(d, '(', "a bracket is expected after a type name")?
+        let r = s.values(mut t, d, deep + 1)?
+        return Val.Typed { name, from: r.0, len: r.1 }
+    }
+    fail bad(d, t.at, "a value is expected")
+}
+
+/// Reads one `NAME(values)`.
+fn Table.record(mut s: Table, mut t: Text21, d: [u8]) -> Record fails { StepError } {
+    let w = t.word(d)
+    if w.0 == w.1 { fail bad(d, t.at, "a type name is expected") }
+    let name = s.name(d[w.0..w.1])
+    t.want(d, '(', "a bracket is expected after a type name")?
+    let r = s.values(mut t, d, 0)?
+    Record { name, from: r.0, len: r.1 }
+}
+
+/// Reads the text of a STEP file.
+priv fn read_table(d: [u8]) -> Table fails { StepError } {
+    if d.len() == 0 { fail StepError { text: "The file is empty." } }
+    if d.len() > 3 && d[0] == 'P' && d[1] == 'K' && d[2] == 3 { fail StepError { text: "This is a ZIP archive. Take the STEP file out of it first." } }
+    let head = if d.len() < 4096 { d.len() } else { 4096 }
+    if std.bytes.find(d, 0, head, b"ISO-10303-21") >= head { fail StepError { text: "This is not a STEP file." } }
+    let s = Table {}
+    let t = Text21 { at: std.bytes.find(d, 0, head, b"ISO-10303-21") + 12 }
+    t.want(d, ';', "a semicolon is expected")?
+    let data = false
+    while true {
+        let w = t.word(d)
+        if w.0 == w.1 { fail bad(d, t.at, "a section name is expected") }
+        let kind = std.text.ascii_upper_str(std.text.from_utf8_lossy(d[w.0..w.1]))
+        if kind == "END-ISO-10303-21" { break }
+        if kind == "DATA" {
+            data = true
+            if t.peek(d) == '(' { t.at += 1; let _ = s.values(mut t, d, 0)?; }
+            t.want(d, ';', "a semicolon is expected")?
+            while t.peek(d) == '#' {
+                t.at += 1
+                let id = t.whole(d)?
+                t.want(d, '=', "an equals sign is expected")?
+                let own: Vec<Record> = []
+                if t.peek(d) == '(' {
+                    t.at += 1
+                    while t.peek(d) != ')' { own.push(s.record(mut t, d)?) }
+                    t.at += 1
+                } else { own.push(s.record(mut t, d)?) }
+                t.want(d, ';', "a semicolon is expected")?
+                if s.row_of.contains(id) { fail bad(d, t.at, "#$id is there twice") }
+                let _ = s.row_of.insert(id, s.rows.len().to_u32())
+                s.rows.push(Row { id, from: s.records.len().to_u32(), len: own.len().to_u32() })
+                for r in own { s.records.push(r) }
+            }
+            let end = t.word(d)
+            if std.text.from_utf8_lossy(d[end.0..end.1]) != "ENDSEC" { fail bad(d, end.0, "an entity or the end of the data is expected") }
+            t.want(d, ';', "a semicolon is expected")?
+        } else if kind == "HEADER" {
+            t.want(d, ';', "a semicolon is expected")?
+            while true {
+                let before = t.at
+                let e = t.word(d)
+                if std.text.from_utf8_lossy(d[e.0..e.1]) == "ENDSEC" { break }
+                t.at = before
+                let r = s.record(mut t, d)?
+                if s.names[r.name.to_u64()] == "FILE_SCHEMA" { s.schema = s.first_text(Val.List { from: r.from, len: r.len }) }
+                t.want(d, ';', "a semicolon is expected")?
+            }
+            t.want(d, ';', "a semicolon is expected")?
+        } else {
+            // Sections of later editions that say nothing about shapes.
+            let end = std.bytes.find(d, t.at, d.len(), b"ENDSEC;")
+            if end >= d.len() { fail bad(d, d.len(), "") }
+            t.at = end + 7
+        }
+    }
+    if !data { fail StepError { text: "The STEP file has no data section." } }
+    move s
+}
+
+priv fn Table.first_text(s: Table, v: Val) -> str {
+    match v {
+        .Text { at } => s.texts[at.to_u64()].clone()
+        .List { from, len } => if len > 0 { s.first_text(s.vals[from.to_u64()]) } else { "" }
+        _ => ""
+    }
+}
+
+/// The values of a list. Anything else is an empty list.
+fn Table.list(s: Table, v: Val) -> [Val] {
+    match v {
+        .List { from, len } => s.vals.view_of()[from.to_u64()..from.to_u64() + len.to_u64()]
+        .Typed { name: _, from, len } => s.vals.view_of()[from.to_u64()..from.to_u64() + len.to_u64()]
+        _ => s.vals.view_of()[0..0]
+    }
+}
+fn Table.text(s: Table, v: Val) -> str { if v is .Text { at } { s.texts[at.to_u64()].clone() } else { "" } }
+/// A word between dots, or the type name of a typed value.
+fn Table.word(s: Table, v: Val) -> str {
+    match v { .Word { at } => s.names[at.to_u64()].clone(), .Typed { name, from: _, len: _ } => s.names[name.to_u64()].clone(), _ => "" }
+}
+
+/// The first type name of an entity, or an empty text when it is not in the file.
+fn Table.kind(s: Table, id: u32) -> str {
+    let .Some(r) = s.row_of.get_view(id) else { return "" }
+    let row = s.rows[r.to_u64()]
+    if row.len == 0 { return "" }
+    s.names[s.records[row.from.to_u64()].name.to_u64()].clone()
+}
+/// True when an entity has this type among its types.
+fn Table.is_a(s: Table, id: u32, name: str) -> bool {
+    let .Some(r) = s.row_of.get_view(id) else { return false }
+    let row = s.rows[r.to_u64()]
+    for i in 0..row.len.to_u64() { if s.names[s.records[row.from.to_u64() + i].name.to_u64()] == name { return true } }
+    false
+}
+/// The values of an entity under one of its type names, empty when it has no such type.
+fn Table.part(s: Table, id: u32, name: str) -> [Val] {
+    if s.row_of.get_view(id) is .Some(r) {
+        let row = s.rows[r.to_u64()]
+        for i in 0..row.len.to_u64() {
+            let p = s.records[row.from.to_u64() + i]
+            if s.names[p.name.to_u64()] == name { return s.vals.view_of()[p.from.to_u64()..p.from.to_u64() + p.len.to_u64()] }
+        }
+    }
+    s.vals.view_of()[0..0]
+}
+/// The values of an entity under its first type name.
+fn Table.args(s: Table, id: u32) -> [Val] {
+    if s.row_of.get_view(id) is .Some(r) {
+        let row = s.rows[r.to_u64()]
+        if row.len > 0 {
+            let p = s.records[row.from.to_u64()]
+            return s.vals.view_of()[p.from.to_u64()..p.from.to_u64() + p.len.to_u64()]
+        }
+    }
+    s.vals.view_of()[0..0]
+}
+
+priv fn nth(a: [Val], i: u64) -> Val { if i < a.len() { a[i] } else { Val.None_ } }
+priv fn last_of(a: [Val]) -> Val { if a.len() > 0 { a[a.len() - 1] } else { Val.None_ } }
+priv fn ref_of(v: Val) -> u32 { if v is .Ref { id } { id } else { 0 } }
+priv fn num_of(v: Val, other: f64) -> f64 { if v is .Num { x } { x } else { other } }
+
+/// The number of an entity that another one points to. It must be in the file.
+fn Table.need(s: Table, of: u32, v: Val) -> u32 fails { StepError } {
+    let .Ref { id } = v else { fail StepError { text: "Entity #$of (${s.kind(of)}) lacks a reference.", whole: true } }
+    if !s.row_of.contains(id) { fail StepError { text: "Entity #$of (${s.kind(of)}) points to #$id, which is not in the file.", whole: true } }
+    id
+}
+fn Table.need_num(s: Table, of: u32, v: Val) -> f64 fails { StepError } {
+    match v {
+        .Num { x } => x
+        .Typed { name: _, from, len } => if len > 0 && s.vals[from.to_u64()] is .Num { x } { x } else { fail StepError { text: "Entity #$of (${s.kind(of)}) lacks a number.", whole: true } }
+        _ => fail StepError { text: "Entity #$of (${s.kind(of)}) lacks a number.", whole: true }
+    }
+}

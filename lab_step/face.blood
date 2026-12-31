@@ -1,0 +1,473 @@
+/// One face of a shape becomes triangles: its outlines are laid flat in (u, v), cut, and lifted back.
+/// The corners on an outline are those of the edge, which the next face uses too, so nothing gapes.
+namespace lab_step
+
+/// A corner of an outline: its place in (u, v) and its number in the list of points.
+@derive(Copy)
+priv struct Corner { u: f64, v: f64, id: u32 }
+
+/// Points of the whole shape, and pairs of numbers that mean the same point.
+struct Cloud { points: Vec<math.DVec3> = [], same: Vec<(u32, u32)> = [] }
+
+fn Cloud.add(mut c: Cloud, p: math.DVec3) -> u32 { c.points.push(p); (c.points.len() - 1).to_u32() }
+
+/// The triangles of one face. `ids` are numbers of points, `corners` count in `ids`.
+struct Patch { ids: Vec<u32> = [], normals: Vec<math.DVec3> = [], corners: Vec<u32> = [] }
+
+/// An outline in (u, v). `turns` says how often it goes around: +1 along u, -1 against it.
+priv struct Ring { at: Vec<Corner> = [], turns: i64 = 0, across: i64 = 0 }
+
+priv fn near_turn(x: f64, to: f64, period: f64) -> f64 { if period > 0.0 { x + period * ((to - x) / period).round() } else { x } }
+
+/// The number of straight pieces for a way of this length.
+priv fn pieces(way: f64, step: f64) -> u64 { if step.is_finite() && step > 0.0 { (way.abs() / step - 1e-6).ceil().max(1.0).min(5000.0).to_u64() } else { 1 } }
+
+/// Half the area of a ring as (u, v) gives it, positive against the clock's direction.
+priv fn Ring.area(r: Ring) -> f64 {
+    let s: f64 = 0.0
+    let n = r.at.len()
+    if n == 0 { return 0.0 }
+    let o = r.at[0]
+    for i in 0..n {
+        let a = r.at[i]
+        let b = r.at[(i + 1) % n]
+        s += (a.u - o.u) * (b.v - o.v) - (b.u - o.u) * (a.v - o.v)
+    }
+    0.5 * s
+}
+fn Ring.holds(r: Ring, u: f64, v: f64) -> bool {
+    let inside = false
+    let n = r.at.len()
+    for i in 0..n {
+        let a = r.at[i]
+        let b = r.at[(i + 1) % n]
+        if (a.v > v) != (b.v > v) && u < a.u + (b.u - a.u) * (v - a.v) / (b.v - a.v) { inside = !inside }
+    }
+    inside
+}
+priv fn Ring.turn_round(mut r: Ring) { r.at.reverse(); r.turns = -r.turns; r.across = -r.across }
+
+/// Lays an outline flat. Where it passes a point into which the surface runs, it follows the whole side
+/// of (u, v) that is this point.
+priv fn flatten(s: Surface, ids: [u32], cloud: Cloud, tips: [(f64, math.DVec3)], fine: Fine) -> Ring {
+    let n = ids.len()
+    let r = Ring {}
+    let tip_of: Vec<u64> = []
+    let start = n
+    for i in 0..n {
+        let p = cloud.points[ids[i].to_u64()]
+        let t: u64 = 99
+        for k in 0..tips.len() { if tips[k].1.distance(p) < 0.0002 { t = k } }
+        if t < 99 { start = i }
+        tip_of.push(t)
+    }
+    let hint: Option<(f64, f64)> = .None
+    if start == n {
+        for i in 0..n {
+            let q = s.find(cloud.points[ids[i].to_u64()], hint)
+            if hint is .Some(h) { q = (near_turn(q.0, h.0, s.per_u), near_turn(q.1, h.1, s.per_v)) }
+            r.at.push(Corner { u: q.0, v: q.1, id: ids[i] })
+            hint = .Some(q)
+        }
+        let a = r.at[0]
+        let z = r.at[n - 1]
+        if s.per_u > 0.0 { r.turns = ((near_turn(a.u, z.u, s.per_u) - a.u) / s.per_u).round().to_i64() }
+        if s.per_v > 0.0 { r.across = ((near_turn(a.v, z.v, s.per_v) - a.v) / s.per_v).round().to_i64() }
+        return r
+    }
+    let first: Option<(f64, f64)> = .None
+    let wait = start
+    for k in 1..n + 1 {
+        let i = (start + k) % n
+        if tip_of[i] < 99 && k < n { wait = i; continue }
+        let q = if k == n { first ?? (0.0, 0.0) } else { s.find(cloud.points[ids[i].to_u64()], hint) }
+        if hint is .Some(h) {
+            if wait < n {
+                let v = tips[tip_of[wait]].0
+                let high = v > h.1
+                if k < n && s.per_u > 0.0 {
+                    // At the upper end an outline runs against u, at the lower end along it.
+                    let to = near_turn(q.0, h.0, s.per_u)
+                    if high && to > h.0 - 1e-7 { to -= s.per_u }
+                    if !high && to < h.0 + 1e-7 { to += s.per_u }
+                    q = (to, q.1)
+                }
+                let c = pieces(q.0 - h.0, s.steps((h.0.min(q.0), h.1.min(v)), (h.0.max(q.0), h.1.max(v)), fine).0)
+                for j in 0..c + 1 { r.at.push(Corner { u: h.0 + (q.0 - h.0) * j.to_f64() / c.to_f64(), v, id: ids[wait] }) }
+                wait = n
+            } else if k == n {
+                let v = tips[tip_of[start]].0
+                let c = pieces(q.0 - h.0, s.steps((h.0.min(q.0), h.1.min(v)), (h.0.max(q.0), h.1.max(v)), fine).0)
+                for j in 0..c + 1 { r.at.push(Corner { u: h.0 + (q.0 - h.0) * j.to_f64() / c.to_f64(), v, id: ids[start] }) }
+            } else { q = (near_turn(q.0, h.0, s.per_u), near_turn(q.1, h.1, s.per_v)) }
+        } else { first = .Some(q); wait = n }
+        if k == n { break }
+        r.at.push(Corner { u: q.0, v: q.1, id: ids[i] })
+        hint = .Some(q)
+    }
+    move r
+}
+
+/// True when the way from a to b meets any outline, also one that is a whole turn away.
+priv fn blocked(a: (f64, f64), b: (f64, f64), rings: [Ring], per: (f64, f64)) -> bool {
+    let lo = (a.0.min(b.0) - 1e-9, a.1.min(b.1) - 1e-9)
+    let hi = (a.0.max(b.0) + 1e-9, a.1.max(b.1) + 1e-9)
+    let mv: i64 = if per.1 > 0.0 { 2 } else { 0 }
+    let mu: i64 = if per.0 > 0.0 { 2 } else { 0 }
+    for r in rings {
+        let n = r.at.len()
+        for i in 0..n {
+            let p = r.at[i]
+            let q = r.at[(i + 1) % n]
+            if i + 1 == n { q.u += r.turns.to_f64() * per.0; q.v += r.across.to_f64() * per.1 }
+            for x in 0i64 - mu..mu + 1 {
+                let du = x.to_f64() * per.0
+                if p.u.min(q.u) + du > hi.0 || p.u.max(q.u) + du < lo.0 { continue }
+                for y in 0i64 - mv..mv + 1 {
+                    let dv = y.to_f64() * per.1
+                    if p.v.min(q.v) + dv > hi.1 || p.v.max(q.v) + dv < lo.1 { continue }
+                    let c = (p.u + du, p.v + dv)
+                    let d = (q.u + du, q.v + dv)
+                    // Touching at the two ends is what the way is made for.
+                    let ends = [close(a, c), close(a, d), close(b, c), close(b, d)]
+                    if ends[0] || ends[1] || ends[2] || ends[3] {
+                        if (ends[0] || ends[1]) && (ends[2] || ends[3]) { return true }
+                        let o = if ends[0] || ends[2] { d } else { c }
+                        let from = if ends[0] || ends[1] { a } else { b }
+                        let to = if ends[0] || ends[1] { b } else { a }
+                        // The outline may not run along the way.
+                        let l = (to.0 - from.0).hypot(to.1 - from.1) * (o.0 - from.0).hypot(o.1 - from.1)
+                        if side2(from, to, o).abs() < 1e-9 * l && (to.0 - from.0) * (o.0 - from.0) + (to.1 - from.1) * (o.1 - from.1) > 0.0 { return true }
+                        continue
+                    }
+                    if side2(a, b, c) * side2(a, b, d) <= 0.0 && side2(c, d, a) * side2(c, d, b) <= 0.0 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+priv fn close(a: (f64, f64), b: (f64, f64)) -> bool { (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 }
+priv fn side2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+
+/// Corners strictly between two places, with their points on the surface.
+priv fn between(s: Surface, a: (f64, f64), b: (f64, f64), step: (f64, f64), mut cloud: Cloud) -> Vec<Corner> {
+    let x = pieces(b.0 - a.0, step.0)
+    let y = pieces(b.1 - a.1, step.1)
+    let n = if x > y { x } else { y }
+    let out: Vec<Corner> = []
+    for i in 1..n {
+        let t = i.to_f64() / n.to_f64()
+        let u = a.0 + (b.0 - a.0) * t
+        let v = a.1 + (b.1 - a.1) * t
+        out.push(Corner { u, v, id: cloud.add(s.at(u, v).0) })
+    }
+    move out
+}
+
+/// Joins the outlines that go all the way around into one, along a way that both of its sides share.
+priv fn join_rings(s: Surface, rings: [Ring], up: u64, down: Option<u64>, high: bool, step: (f64, f64), mut cloud: Cloud) -> Ring fails { StepError } {
+    let per = (s.per_u, s.per_v)
+    let a = rings[up]
+    let n = a.at.len()
+    // With one outline the face ends in a point of the surface.
+    let tip: f64 = 0.0
+    if down is .None {
+        let v = a.at[0].v
+        let found = false
+        for ask in [high, !high] {
+            for t in s.poles { if !found && (t > v) == ask { tip = t; found = true } }
+        }
+        if !found { fail StepError { text: "it goes around without an end" } }
+    }
+    for k in 0..n {
+        // Not the first corners one after another, but spread over the outline.
+        let i = (k * 7919) % n
+        let c = a.at[i]
+        let from = (c.u, c.v)
+        let j: u64 = 0
+        let to = (c.u, tip)
+        let shift = (0.0f64, 0.0f64)
+        if down is .Some(d) {
+            let b = rings[d]
+            let far = std.f64.INFINITY
+            for m in 0..b.at.len() { let x = (near_turn(b.at[m].u, c.u, per.0) - c.u).abs(); if x < far { far = x; j = m } }
+            let q = b.at[j]
+            let v = q.v
+            if per.1 > 0.0 { v = c.v + (q.v - c.v).rem_euclid(per.1) }
+            to = (near_turn(q.u, c.u, per.0), v)
+            shift = (to.0 - q.u, to.1 - q.v)
+        }
+        if blocked(from, to, rings, per) { continue }
+        let way = between(s, from, to, step, mut cloud)
+        let out = Ring {}
+        for m in 0..n + 1 { let q = a.at[(i + m) % n]; if i + m >= n { q.u += per.0 }; out.at.push(q) }
+        for q in way { out.at.push(Corner { u: q.u + per.0, v: q.v, id: q.id }) }
+        if down is .Some(d) {
+            let b = rings[d]
+            let l = b.at.len()
+            for m in 0..l + 1 { let q = b.at[(j + m) % l]; q.u += shift.0 + (if j + m >= l { 0.0 } else { per.0 }); q.v += shift.1; out.at.push(q) }
+        } else {
+            let id = cloud.add(s.at(c.u, tip).0)
+            let l = pieces(per.0, step.0)
+            for m in 0..l + 1 { out.at.push(Corner { u: c.u + per.0 * (1.0 - m.to_f64() / l.to_f64()), v: tip, id }) }
+        }
+        way.reverse()
+        for q in way { out.at.push(q) }
+        return out
+    }
+    fail StepError { text: "its outlines leave no way between them" }
+}
+
+/// The outline of a surface that is closed on all sides, cut open where no other outline is in the way.
+priv fn whole(s: Surface, rings: [Ring], step: (f64, f64), mut cloud: Cloud) -> Ring fails { StepError } {
+    let per = (s.per_u, s.per_v)
+    for k in 0..48u64 {
+        let u = per.0 * k.to_f64() / 48.0 + 0.013
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        if per.1 > 0.0 {
+            let found = false
+            for j in 0..48u64 {
+                lo = per.1 * j.to_f64() / 48.0 + 0.017
+                if !blocked((u, lo), (u + per.0, lo), rings, per) { found = true; break }
+            }
+            if !found { continue }
+            hi = lo + per.1
+        } else { lo = s.poles[0].min(s.poles[1]); hi = s.poles[0].max(s.poles[1]) }
+        if blocked((u, lo), (u, hi), rings, per) { continue }
+        let out = Ring {}
+        let c0 = Corner { u, v: lo, id: cloud.add(s.at(u, lo).0) }
+        let c1 = if per.1 > 0.0 { Corner { u, v: hi, id: c0.id } } else { Corner { u, v: hi, id: cloud.add(s.at(u, hi).0) } }
+        let up = between(s, (u, lo), (u, hi), step, mut cloud)
+        let flat: Vec<Corner> = []
+        if per.1 > 0.0 { flat = between(s, (u, lo), (u + per.0, lo), step, mut cloud) } else {
+            let l = pieces(per.0, step.0)
+            for m in 1..l { flat.push(Corner { u: u + per.0 * m.to_f64() / l.to_f64(), v: lo, id: c0.id }) }
+        }
+        out.at.push(c0)
+        for q in flat { out.at.push(q) }
+        out.at.push(Corner { u: u + per.0, v: lo, id: c0.id })
+        for q in up { out.at.push(Corner { u: q.u + per.0, v: q.v, id: q.id }) }
+        out.at.push(Corner { u: u + per.0, v: hi, id: c1.id })
+        flat.reverse()
+        for q in flat { out.at.push(Corner { u: q.u, v: hi, id: if per.1 > 0.0 { q.id } else { c1.id } }) }
+        out.at.push(c1)
+        up.reverse()
+        for q in up { out.at.push(q) }
+        return out
+    }
+    fail StepError { text: "its outlines leave no way between them" }
+}
+
+/// Makes the triangles of a face. `loops` are numbers of points, against the clock's direction when seen
+/// from outside for the outline and with it for holes. `same` is false when outside is not where the
+/// surface points.
+priv fn mesh_face(move surface: Surface, same: bool, loops: Vec<Vec<u32>>, mut cloud: Cloud, fine: Fine) -> Patch fails { StepError } {
+    let s = move surface
+    let outward = same
+    if s.kind is .Sphere { f, r, side } {
+        let best = f
+        let most: f64 = -1.0
+        let some = [f.z, f.x, f.y, math.DVec3.new(0.61, 0.53, 0.59), math.DVec3.new(-0.55, 0.62, 0.56), math.DVec3.new(0.57, -0.6, 0.56), math.DVec3.new(0.6, 0.55, -0.58), math.DVec3.new(0.1, 0.35, 0.93), math.DVec3.new(0.93, -0.1, 0.35), math.DVec3.new(-0.35, 0.93, 0.1)]
+        for z in some {
+            let k = Frame.of(f.at, z, f.x)
+            let least: f64 = 1.0
+            for l in loops { for id in l { least = least.min(1.0 - k.local(cloud.points[id.to_u64()]).z.abs() / r) } }
+            if least > most + 0.02 { most = least; best = k }
+        }
+        if side < 0.0 { best = Frame { at: best.at, x: best.x, y: best.y.scale(-1.0), z: best.z } }
+        s = Surface.new(Kind.Sphere { f: best, r, side })
+    }
+    let rings: Vec<Ring> = []
+    for go in 0..2u64 {
+        rings.clear()
+        let tips: Vec<(f64, math.DVec3)> = []
+        for v in s.poles { tips.push((v, s.at(0.0, v).0)) }
+        let slanted = false
+        for l in loops {
+            if l.len() < 2 { continue }
+            let ids: Vec<u32> = [x for x in l]
+            if !outward { ids.reverse() }
+            let r = flatten(s, ids, cloud, tips, fine)
+            for c in r.at { if c.id != NO_ONE && !(s.at(c.u, c.v).0.distance(cloud.points[c.id.to_u64()]) < 1.0) { fail StepError { text: "its outline does not lie on it" } } }
+            if r.across != 0 { slanted = true }
+            rings.push(move r)
+        }
+        if !slanted { break }
+        if go == 1 || (rings.any { r => r.turns != 0 }) { fail StepError { text: "it winds around a ring" } }
+        s.turn_over()
+        outward = !outward
+    }
+    // How far one piece may go, for the part of the surface that is used.
+    let lo = (std.f64.INFINITY, std.f64.INFINITY)
+    let hi = (std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for r in rings { for c in r.at { lo = (lo.0.min(c.u), lo.1.min(c.v)); hi = (hi.0.max(c.u), hi.1.max(c.v)) } }
+    if rings.len() == 0 { lo = (0.0, 0.0); hi = (s.per_u, s.per_v); if s.per_v == 0.0 && s.poles.len() == 2 { lo.1 = s.poles[0]; hi.1 = s.poles[1] } }
+    // With one outline around it the face goes on to the point into which the surface runs.
+    let around: u64 = 0
+    for r in rings { if r.turns != 0 { around += 1 } }
+    if around == 1 && s.kind is .Turn { k: _, f: _, out: _ } { for t in s.poles { lo.1 = lo.1.min(t); hi.1 = hi.1.max(t) } }
+    let step = s.steps(lo, hi, fine)
+    let ups: Vec<u64> = [i for i in 0..rings.len() if rings[i].turns > 0]
+    let downs: Vec<u64> = [i for i in 0..rings.len() if rings[i].turns < 0]
+    let closed = s.per_u > 0.0 && (s.per_v > 0.0 || s.poles.len() == 2)
+    if ups.len() + downs.len() > 0 {
+        // Only the region counts from here on, not which way round its outline runs.
+        let high = ups.len() > 0
+        if ups.len() + downs.len() == 1 {
+            if !high { rings[downs[0]].turn_round(); ups = [downs[0]]; downs = [] }
+        } else if ups.len() != 1 || downs.len() != 1 { fail StepError { text: "it has ${ups.len() + downs.len()} outlines that go around it" } }
+        let all = join_rings(s, rings, ups[0], if downs.len() > 0 { .Some(downs[0]) } else { .None }, high, step, mut cloud)?
+        let rest: Vec<Ring> = [move all]
+        for r in rings { if r.turns == 0 { rest.push(r.clone()) } }
+        rings = move rest
+    } else {
+        let big: u64 = 0
+        for i in 0..rings.len() { if rings[i].area().abs() > rings[big].area().abs() { big = i } }
+        if rings.len() == 0 && !closed { fail StepError { text: "it has no outline" } }
+        if rings.len() == 0 || (closed && rings[big].area() < 0.0) {
+            let all = whole(s, rings, step, mut cloud)?
+            let rest: Vec<Ring> = [move all]
+            for r in rings { rest.push(r.clone()) }
+            rings = move rest
+        } else if big > 0 {
+            let x = rings[0].clone()
+            rings[0] = rings[big].clone()
+            rings[big] = move x
+        }
+    }
+    if s.per_u > 0.0 || s.per_v > 0.0 {
+        // Holes may lie a whole turn away from the outline.
+        for i in 1..rings.len() {
+            let c = rings[i].at[0]
+            let put = false
+            for x in [0.0f64, 1.0, -1.0, 2.0, -2.0] {
+                for y in [0.0f64, 1.0, -1.0] {
+                    if put || (y != 0.0 && s.per_v == 0.0) { continue }
+                    let du = x * s.per_u
+                    let dv = y * s.per_v
+                    if rings[0].holds(c.u + du + 1.1e-7, c.v + dv + 1.3e-7) {
+                        put = true
+                        for m in 0..rings[i].at.len() { rings[i].at[m].u += du; rings[i].at[m].v += dv }
+                    }
+                }
+            }
+        }
+    }
+    s.cut_rings(rings, step, outward, mut cloud, fine)?
+}
+
+/// Cuts the region between the outlines, first one the outer one, and lifts the triangles back.
+priv fn Surface.cut_rings(s: Surface, rings: [Ring], step: (f64, f64), outward: bool, mut cloud: Cloud, fine: Fine) -> Patch fails { StepError } {
+    let lo = (std.f64.INFINITY, std.f64.INFINITY)
+    let hi = (std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for r in rings { for c in r.at { lo = (lo.0.min(c.u), lo.1.min(c.v)); hi = (hi.0.max(c.u), hi.1.max(c.v)) } }
+    let w = hi.0 - lo.0
+    let h = hi.1 - lo.1
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 { fail StepError { text: "it has no area" } }
+    let flat = s.kind is .Plane { f: _ }
+    let su = if flat { 1.0 } else if step.0.is_finite() { step.0 } else { w }
+    let sv = if flat { 1.0 } else if step.1.is_finite() { step.1 } else { h }
+    let kx = 2.0 * QUARTER / w
+    let ky = 2.0 * QUARTER / h
+    let c = Cut.new(1.0 / (kx * su), 1.0 / (ky * sv))
+    // For every corner of the cut its place and its point. The first four belong to the square.
+    let info: Vec<Corner> = [Corner { u: 0.0, v: 0.0, id: NO_ONE } for _i in 0..4u64]
+    let lines: Vec<(u32, u32)> = []
+    for r in rings {
+        let nums: Vec<u32> = []
+        for q in r.at {
+            let k = c.add((QUARTER + (q.u - lo.0) * kx).round(), (QUARTER + (q.v - lo.1) * ky).round())
+            if k == NO_ONE { fail StepError { text: "the outline cannot be followed" } }
+            if k.to_u64() == info.len() { info.push(q) } else if info[k.to_u64()].id != q.id && cloud.points[info[k.to_u64()].id.to_u64()].distance(cloud.points[q.id.to_u64()]) < 0.001 { cloud.same.push((info[k.to_u64()].id, q.id)) }
+            if nums.len() == 0 || nums[nums.len() - 1] != k { nums.push(k) }
+        }
+        for i in 0..nums.len() { let b = nums[(i + 1) % nums.len()]; if b != nums[i] { lines.push((nums[i], b)) } }
+    }
+    for l in lines { c.keep(l.0, l.1)? }
+    c.fill()
+    if !flat {
+        if step.0.is_finite() && step.1.is_finite() {
+            let nu = pieces(w, su)
+            let nv = pieces(h, sv)
+            for i in 1..nu {
+                for j in 1..nv {
+                    let u = lo.0 + w * i.to_f64() / nu.to_f64()
+                    let v = lo.1 + h * j.to_f64() / nv.to_f64()
+                    s.inner(mut c, mut info, u, v, (QUARTER + (u - lo.0) * kx).round(), (QUARTER + (v - lo.1) * ky).round(), 0.45, mut cloud)
+                }
+            }
+        }
+        // More corners where a side is still too far from the surface.
+        let round = match s.kind { .Net { n: _ } => false, .Push { k: _, dir: _ } => false, _ => true }
+        for go in 0..8u64 {
+            let more: Vec<(f64, f64)> = []
+            for t in c.cells {
+                if !t.inside { continue }
+                for i in 0..3u64 {
+                    let a = t.v[after(i)]
+                    let b = t.v[before(i)]
+                    if t.edge[i] != 0 || a > b { continue }
+                    let p = info[a.to_u64()]
+                    let q = info[b.to_u64()]
+                    if p.id == q.id || (round && (p.u - q.u).abs() < 1.1 * su && (p.v - q.v).abs() < 1.1 * sv) { continue }
+                    let x = cloud.points[p.id.to_u64()]
+                    let y = cloud.points[q.id.to_u64()]
+                    if x.distance(y) < 0.002 { continue }
+                    let m = s.at(0.5 * (p.u + q.u), 0.5 * (p.v + q.v))
+                    if m.0.distance(x.lerp(y, 0.5)) > 1.2 * fine.gap || angle(s.at(p.u, p.v).1, s.at(q.u, q.v).1) > 1.6 * fine.turn { more.push((0.5 * (p.u + q.u), 0.5 * (p.v + q.v))) }
+                }
+            }
+            if more.len() == 0 || c.cells.len() > 400000 { break }
+            for m in more { s.inner(mut c, mut info, m.0, m.1, (QUARTER + (m.0 - lo.0) * kx).round(), (QUARTER + (m.1 - lo.1) * ky).round(), 0.02, mut cloud) }
+        }
+    }
+    let out = Patch {}
+    let place: Vec<u32> = Vec.filled(info.len(), NO_ONE)
+    for t in c.cells {
+        if !t.inside { continue }
+        let a = info[t.v[0].to_u64()].id
+        let b = info[t.v[1].to_u64()].id
+        let d = info[t.v[2].to_u64()].id
+        if a == b || b == d || d == a || a == NO_ONE || b == NO_ONE || d == NO_ONE { continue }
+        for i in 0..3u64 {
+            let k = t.v[if outward { i } else { 2 - i }].to_u64()
+            if place[k] == NO_ONE {
+                place[k] = out.ids.len().to_u32()
+                let q = info[k]
+                let n = s.at(q.u, q.v).1
+                out.ids.push(q.id)
+                out.normals.push(if outward { n } else { n.scale(-1.0) })
+            }
+            out.corners.push(place[k])
+        }
+    }
+    if out.corners.len() == 0 { fail StepError { text: "it has no area" } }
+    move out
+}
+
+/// Adds a corner inside the region, unless one is near by already. `room` counts in steps.
+fn Surface.inner(s: Surface, mut c: Cut, mut info: Vec<Corner>, u: f64, v: f64, x: f64, y: f64, room: f64, mut cloud: Cloud) {
+    let f = c.find(x, y)
+    if f.1 >= 4 { return }
+    let t = c.cells[f.0.to_u64()]
+    c.last = f.0
+    if !t.inside || (f.1 < 3 && t.edge[f.1] != 0) { return }
+    for i in 0..3u64 {
+        let a = t.v[after(i)].to_u64()
+        let b = t.v[before(i)].to_u64()
+        let dx = (c.xs[a] - x) * c.wx
+        let dy = (c.ys[a] - y) * c.wy
+        if dx * dx + dy * dy < room * room { return }
+        if t.edge[i] == 0 { continue }
+        let ex = (c.xs[b] - c.xs[a]) * c.wx
+        let ey = (c.ys[b] - c.ys[a]) * c.wy
+        let k = -(dx * ex + dy * ey) / (ex * ex + ey * ey)
+        let qx = dx + ex * k.max(0.0).min(1.0)
+        let qy = dy + ey * k.max(0.0).min(1.0)
+        if qx * qx + qy * qy < room * room { return }
+    }
+    let k = c.add(x, y)
+    if k != NO_ONE && k.to_u64() == info.len() { info.push(Corner { u, v, id: cloud.add(s.at(u, v).0) }) }
+}

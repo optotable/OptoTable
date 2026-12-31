@@ -1,0 +1,15 @@
+/// The frame of the window: its title bar, its pointer and files dropped on it. No C code of our own: on Windows it uses
+/// functions of Windows and one of Blood's `ui` package that has no Blood function (win/shell_win.c, see
+/// docs/BLOOD-NOTES.md), on Linux the library of X11 that `ui` uses too.
+Package {
+    name: "lab_frame"
+    version: "0.1.0"
+    src: "."
+    caps: [.Env, .Fs]
+    deps: [Dep { name: "lab_system", caps: [.Env, .Fs] }]
+    ffi: Ffi {
+        symbols: ["blood_win_*", "GetWindowLongPtrW", "SetWindowLongPtrW", "CallWindowProcW", "SetPropW", "GetPropW", "RemovePropW", "PostMessageW", "LoadCursorW", "SetCursor", "DragAcceptFiles", "DragQueryFileW", "DragQueryPoint", "DragFinish", "lab_drop_proc", "xcb_*", "memcpy", "free", "getpid", "unsetenv"]
+        windows: Link { libs: ["user32", "shell32"] }
+        linux: Link { libs: ["xcb"] }
+    }
+}

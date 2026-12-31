@@ -1,0 +1,98 @@
+namespace lab_geom
+
+/// Flat-coloured triangles in millimetres, +Z up: three corners after each other, one normal each.
+/// `corners` holds the direction of the surface at each corner, so that turned shapes look round.
+pub struct TriMesh { points: Vec<math.DVec3> = [], normals: Vec<math.DVec3> = [], corners: Vec<math.DVec3> = [] }
+
+pub fn TriMesh.triangle_count(m: TriMesh) -> u64 { m.points.len() / 3 }
+
+/// Adds a triangle; its normal follows the right-hand rule.
+pub fn TriMesh.tri(mut m: TriMesh, a: math.DVec3, b: math.DVec3, c: math.DVec3) {
+    m.points.push(a)
+    m.points.push(b)
+    m.points.push(c)
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    m.normals.push(n)
+    for i in 0..3u64 { m.corners.push(n) }
+}
+
+/// Adds a triangle of a round surface, with the direction of the surface at each corner.
+pub fn TriMesh.round_tri(mut m: TriMesh, a: math.DVec3, b: math.DVec3, c: math.DVec3, na: math.DVec3, nb: math.DVec3, nc: math.DVec3) {
+    m.points.push(a)
+    m.points.push(b)
+    m.points.push(c)
+    m.normals.push(b.sub(a).cross(c.sub(a)).normalize_or_zero())
+    m.corners.push(na)
+    m.corners.push(nb)
+    m.corners.push(nc)
+}
+
+pub fn TriMesh.quad(mut m: TriMesh, a: math.DVec3, b: math.DVec3, c: math.DVec3, d: math.DVec3) {
+    m.tri(a, b, c)
+    m.tri(a, c, d)
+}
+
+/// Adds another mesh, turned and then moved.
+pub fn TriMesh.append(mut m: TriMesh, other: TriMesh, position: math.DVec3, rotation: math.DQuat) {
+    for p in other.points { m.points.push(position.add(rotation.mul_vec3(p))) }
+    for n in other.normals { m.normals.push(rotation.mul_vec3(n)) }
+    for n in other.corners { m.corners.push(rotation.mul_vec3(n)) }
+}
+
+/// A flat outline pushed up from `z0` to `z1`, with both ends closed.
+pub fn extrude(outline: [math.DVec2], z0: f64, z1: f64) -> TriMesh {
+    let out = TriMesh {}
+    let loop_points: Vec<math.DVec2> = [p for p in outline]
+    if signed_area(outline) < 0.0 { loop_points.reverse() }
+    let n = loop_points.len()
+    let cut = triangulate(loop_points)
+    for t in 0..cut.len() / 3 {
+        let a = loop_points[cut[3 * t].to_u64()]
+        let b = loop_points[cut[3 * t + 1].to_u64()]
+        let c = loop_points[cut[3 * t + 2].to_u64()]
+        out.tri(a.extend(z1), b.extend(z1), c.extend(z1))
+        out.tri(a.extend(z0), c.extend(z0), b.extend(z0))
+    }
+    for i in 0..n {
+        let a = loop_points[i]
+        let b = loop_points[(i + 1) % n]
+        out.quad(a.extend(z0), b.extend(z0), b.extend(z1), a.extend(z1))
+    }
+    move out
+}
+
+/// A box with its centre at the origin.
+pub fn box_mesh(size: math.DVec3) -> TriMesh {
+    let h = size.scale(0.5)
+    let base: Vec<math.DVec2> = [
+        math.DVec2.new(-h.x, -h.y), math.DVec2.new(h.x, -h.y), math.DVec2.new(h.x, h.y), math.DVec2.new(-h.x, h.y),
+    ]
+    extrude(base, -h.z, h.z)
+}
+
+/// A cylinder along +Z with its centre at the origin. It has `sides` flat sides that take the light like a round one.
+pub fn cylinder_mesh(radius: f64, length: f64, sides: u64) -> TriMesh {
+    let ring: Vec<math.DVec2> = []
+    for i in 0..sides {
+        let sc = std.f64.sin_cos(2.0 * std.f64.PI * i.to_f64() / sides.to_f64())
+        ring.push(math.DVec2.new(radius * sc.1, radius * sc.0))
+    }
+    let out = extrude(ring, -length / 2.0, length / 2.0)
+    for i in 0..out.points.len() { if out.normals[i / 3].z.abs() < 0.5 { let p = out.points[i]; out.corners[i] = math.DVec3.new(p.x, p.y, 0.0).normalize_or_zero() } }
+    move out
+}
+
+/// Triangles that share their corners, for parts with many of them: millimetres, +Z up. A corner has a
+/// place and the direction of the surface there; three numbers in `corners` make a triangle.
+pub struct Mesh { points: Vec<math.DVec3> = [], normals: Vec<math.DVec3> = [], corners: Vec<u32> = [] }
+
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.corners.len() / 3 }
+
+/// The lowest and the highest place, or zero for an empty mesh.
+pub fn Mesh.bounds(m: Mesh) -> (math.DVec3, math.DVec3) {
+    if m.points.len() == 0 { return (math.DVec3.ZERO, math.DVec3.ZERO) }
+    let lo = m.points[0]
+    let hi = lo
+    for p in m.points { lo = lo.min(p); hi = hi.max(p) }
+    (lo, hi)
+}

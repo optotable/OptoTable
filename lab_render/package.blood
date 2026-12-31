@@ -1,0 +1,9 @@
+Package {
+    name: "lab_render"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "lab_geom" }
+        Dep { name: "math", source: .Blood }
+    ]
+}

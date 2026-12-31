@@ -1,0 +1,153 @@
+namespace lab_render
+
+const SIZE: PageSize = PageSize { width: 800.0, height: 600.0 }
+
+test "the view buttons turn the camera" {
+    let top = Camera.top_view()
+    let a = top.place(math.DVec3.new(100.0, 0.0, 0.0), SIZE) ?? math.DVec2.ZERO
+    let b = top.place(math.DVec3.new(0.0, 100.0, 0.0), SIZE) ?? math.DVec2.ZERO
+    assert a.x > 400.0 && (a.y - 300.0).abs() < 1e-9 && b.y < 300.0 && (b.x - 400.0).abs() < 1e-9
+    let c = Camera.orbit_view()
+    let up = c.place(math.DVec3.new(0.0, 0.0, 900.0), SIZE) ?? math.DVec2.ZERO
+    assert up.y < 300.0 && (up.x - 400.0).abs() < 1e-9
+    // The point it turns around keeps its place.
+    let around = math.DVec3.new(200.0, 50.0, 800.0)
+    let was = c.place(around, SIZE) ?? math.DVec2.ZERO
+    c.orbit(0.5, 9.0, around)
+    let now = c.place(around, SIZE) ?? math.DVec2.ZERO
+    assert (c.turn - 1.15).abs() < 1e-9 && c.tilt == STEEPEST && was.distance(now) < 1e-6
+    let near = c.distance
+    c.zoom(2.0, 0.0, 0.0)
+    assert c.distance == near / 2.0
+    let v = Camera.top_view()
+    v.pan(0.1, 0.0)
+    let moved = v.place(math.DVec3.new(0.0, 0.0, 800.0), SIZE) ?? math.DVec2.ZERO
+    assert (moved.x - 460.0).abs() < 1e-6 && (moved.y - 300.0).abs() < 1e-6
+}
+
+priv fn cad_side(side: u64, a: f64, b: f64) -> math.DVec3 {
+    let sign = if side % 2 == 0 { 1.0 } else { -1.0 }
+    let p = [0.0f64, 0.0, 0.0]
+    p[side / 2] = 50.0 * sign
+    p[(side / 2 + 1) % 3] = 100.0 * a - 50.0
+    p[(side / 2 + 2) % 3] = (100.0 * b - 50.0) * sign
+    math.DVec3.new(p[0], p[1], p[2])
+}
+
+/// A box of 100 mm as a CAD part, with `fine` pieces along each side on the finest level and one on the others.
+priv fn cad_box(fine: u64) -> Model {
+    let m = Model { levels: [] }
+    for n in [fine, 1u64, 1] {
+        let mesh = lab_geom.Mesh {}
+        for side in 0..6u64 {
+            let way = cad_side(side, 0.5, 0.5).normalize_or_zero()
+            for i in 0..n { for j in 0..n {
+                let k = n.to_f64()
+                let from = mesh.points.len().to_u32()
+                for c in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] { mesh.points.push(cad_side(side, c.0.to_f64() / k, c.1.to_f64() / k)); mesh.normals.push(way) }
+                for c in [0u32, 1, 2, 0, 2, 3] { mesh.corners.push(from + c) }
+            } }
+        }
+        m.levels.push([(Stuff { color: math.Vec3.new(0.5, 0.1, 0.1) }, move mesh)])
+    }
+    move m
+}
+
+test "a CAD part is picked, framed, moved and drawn with the triangles its size needs" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene {}
+        s.add_model(cad_box(40), math.DVec3.new(1000.0, 0.0, 50.0), math.DQuat.IDENTITY, 7)
+        assert s.casts.len() == 1 && s.faces.len() == 19200 + 12 + 12
+        let b = s.bounds_of([7])
+        assert b.0.distance(math.DVec3.new(950.0, -50.0, 0.0)) < 0.001 && b.1.distance(math.DVec3.new(1050.0, 50.0, 100.0)) < 0.001
+        let c = Camera.top_view()
+        c.target = math.DVec3.new(1000.0, 0.0, 100.0)
+        c.distance = 400.0
+        let size = PageSize { width: 400.0, height: 400.0 }
+        let hit = pick(s, c, size, math.DVec2.new(200.0, 200.0))
+        assert hit.0 == .Part(7) && pick(s, c, size, math.DVec2.new(2.0, 2.0)).0 == .Nothing
+        let sky = math.Vec3.new(0.0, 0.0, 255.0)
+        let shot = Shot { wide: 400, high: 400, sky: [sky, sky, sky] }
+        let p = Painter {}
+        p.draw(s, c, shot, 1, [], [])
+        // One side is seen from above: 40 by 40 pieces near, one from far away, none beside the picture.
+        assert p.drawn == 3200
+        let mid = 4 * (200 * 400 + 200)
+        assert p.pixels[mid] > p.pixels[mid + 2]
+        c.distance = 8000.0
+        p.draw(s, c, shot, 1, [], [])
+        assert p.drawn == 2
+        c.target.x = 90000.0
+        p.draw(s, c, shot, 1, [], [])
+        assert p.drawn == 0
+    }
+}
+
+/// A box of 100 mm at the middle, one look for all of it.
+priv fn one_box(m: Stuff, node: u32, at: math.DVec3) -> Scene {
+    let s = Scene { stuffs: [m] }
+    s.add_mesh(lab_geom.box_mesh(math.DVec3.new(100.0, 100.0, 100.0)), at, math.DQuat.IDENTITY, Face { node, ..like(0) }, true)
+    move s
+}
+
+/// How many pixels have the orange of the outline.
+priv fn orange(p: Painter) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.pixels.len() / 4 { if p.pixels[4 * i] > 220 && p.pixels[4 * i + 1] > 120 && p.pixels[4 * i + 1] < 190 && p.pixels[4 * i + 2] < 70 { n += 1 } }
+    n
+}
+
+priv const DARK: [math.Vec3; 3] = [NONE, NONE, NONE]
+
+/// How large the outline of the box is when it has this look.
+priv fn outlined(m: Stuff, quick: bool, marked: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let s = one_box(m, 7, math.DVec3.ZERO)
+    let p = Painter {}
+    p.draw(s, s.portrait(), Shot { wide: 200, high: 150, sky: DARK, quick }, 1, [], marked)
+    orange(p)
+}
+
+test "a see-through part has the same outline as a solid one" {
+    provide { std.tasks.PoolTasks } {
+        let solid = Stuff { color: math.Vec3.new(0.2, 0.2, 0.2) }
+        let glass = Stuff { alpha: 0.3, ..solid }
+        for quick in [false, true] {
+            assert outlined(glass, quick, []) == 0
+            let n = outlined(solid, quick, [7])
+            assert n > 200 && outlined(glass, quick, [7]) == n
+        }
+        // Behind something solid it is drawn over that, as for solid parts.
+        let s = one_box(glass, 7, math.DVec3.ZERO)
+        s.stuffs.push(solid)
+        let c = s.portrait()
+        let toward = c.look(200, 150).z
+        s.add_mesh(lab_geom.box_mesh(math.DVec3.new(160.0, 160.0, 160.0)), math.DVec3.ZERO.sub(math.DVec3.from_f32(toward).scale(200.0)), math.DQuat.IDENTITY, Face { node: 8, ..like(1) }, false)
+        let p = Painter {}
+        p.draw(s, c, Shot { wide: 200, high: 150, sky: DARK }, 1, [], [7])
+        assert orange(p) > 100
+    }
+}
+
+test "a face with an unknown look is left out" {
+    provide { std.tasks.PoolTasks } {
+        let s = one_box(Stuff { color: math.Vec3.new(0.2, 0.2, 0.2) }, 7, math.DVec3.ZERO)
+        let c = s.portrait()
+        for i in 0..s.faces.len() { s.faces[i].stuff = 99 }
+        let p = Painter {}
+        p.draw(s, c, Shot { wide: 64, high: 64, sky: DARK }, 1, [7], [7])
+        assert p.pixels.len() == 4 * 64 * 64 && p.drawn == 0
+    }
+}
+
+test "a picture with one look follows one with four looks and a quarter of its pixels" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene {}
+        s.add_model(cad_box(2), math.DVec3.new(0.0, 0.0, 800.0), math.DQuat.IDENTITY, 7)
+        let p = Painter {}
+        let sky: [math.Vec3; 3] = [NONE, NONE, NONE]
+        for shot in [Shot { wide: 40, high: 24, sky }, Shot { wide: 160, high: 24, quick: true, sky }, Shot { wide: 40, high: 24, sky }] {
+            p.draw(s, Camera.orbit_view(), shot, 1, [], [])
+            assert p.pixels.len() == 4 * shot.wide * shot.high
+        }
+    }
+}

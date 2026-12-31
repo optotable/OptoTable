@@ -1,0 +1,87 @@
+/// The setup check by LabSetup's rules. Overlaps, and beams that parts stop, come from the shapes of the parts:
+/// the caller hands them in.
+namespace lab_draw
+
+@derive(Copy, Eq)
+pub enum IssueKind { Blocked, Clipped, Collision, Unattached, OffTable, BackReflection, HeightChange }
+
+pub fn IssueKind.label(k: IssueKind) -> str {
+    match k { .Blocked => "Blocked beam", .Collision => "Collision", .Clipped => "Clipped beam", .Unattached => "Not attached (note)", .OffTable => "Beam leaves table", .BackReflection => "Back-reflection", .HeightChange => "Beam height" }
+}
+
+/// The name in the replies to an AI agent.
+pub fn IssueKind.key(k: IssueKind) -> str {
+    match k { .Blocked => "blocked", .Clipped => "clipped", .Collision => "collision", .Unattached => "unattached", .OffTable => "off_table", .BackReflection => "back_reflection", .HeightChange => "height_change" }
+}
+pub fn issue_kinds() -> Vec<IssueKind> { [.Blocked, .Clipped, .Collision, .Unattached, .OffTable, .BackReflection, .HeightChange] }
+
+/// A problem that is shown in red; the others are warnings.
+pub fn IssueKind.is_bad(k: IssueKind) -> bool { k == .Blocked || k == .Collision || k == .BackReflection }
+
+/// One thing to look at: the part, and the second one that it is about, or 0.
+@derive(Eq)
+pub struct Issue { kind: IssueKind, node: u64, other: u64 = 0, message: str, point: Option<math.DVec3> = .None }
+
+pub fn Issue.is_about(i: Issue, id: u64) -> bool { id != 0 && (i.node == id || i.other == id) }
+
+/// A beam may rise or sink this much, in millimetres.
+const HEIGHT_ROOM: f64 = 1.0
+
+priv fn list(mut out: Vec<Issue>, kind: IssueKind, node: u64, other: u64, point: Option<math.DVec3>, message: str) {
+    if out.find_index({ i => i.kind == kind && i.node == node && i.other == other && i.message == message }).is_none() { out.push(Issue { kind, node, other, message: message.clone(), point }) }
+}
+
+priv fn title(d: lab_core.Document, id: u64) -> str { if d.node(id) is .Some(n) { if n.name != "" { n.name.clone() } else { n.part.clone() } } else { "#$id" } }
+
+priv fn over(tables: Vec<Vec<math.DVec2>>, p: math.DVec3) -> bool { tables.any({ r => lab_geom.point_in_polygon(r, math.DVec2.new(p.x, p.y)) }) }
+
+/// Where a beam from `a` over a table to `b` beside it leaves the table.
+priv fn leaves_at(tables: Vec<Vec<math.DVec2>>, a: math.DVec3, b: math.DVec3) -> math.DVec3 {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for _ in 0..24 { let mid = 0.5 * (lo + hi); if over(tables, a.add(b.sub(a).scale(mid))) { lo = mid } else { hi = mid } }
+    a.add(b.sub(a).scale(hi))
+}
+
+/// The free end of a beam that hits nothing only shows where it points.
+pub fn preflight(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, overlaps: [(u64, u64)]) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let ports = lab_optics.scene(d, parts).ports
+    let tables: Vec<Vec<math.DVec2>> = []
+    for p in d.platforms {
+        let .Some(pose) = d.platform_pose(p.id) else { continue }
+        tables.push([lab_core.rotate2(q, pose.1).add(math.DVec2.new(pose.0.x, pose.0.y)) for q in p.outline.flatten() ?? p.outline.points()])
+    }
+    for s in t.segments {
+        if s.blocked != 0 { list(mut out, .Blocked, s.source, s.blocked, .Some(s.end), "beam from ${title(d, s.source)} is blocked by ${title(d, s.blocked)}") }
+        if s.hit is .Some(h) {
+            for p in ports { if p.node == h.node && p.port == h.port && p.kind == .Source { list(mut out, .BackReflection, h.node, 0, .Some(s.end), "beam returns into the output of ${title(d, h.node)}") } }
+        }
+        if over(tables, s.start) && !over(tables, s.end) { list(mut out, .OffTable, s.source, 0, .Some(leaves_at(tables, s.start, s.end)), "beam from ${title(d, s.source)} runs off the edge of its table") }
+    }
+    for c in t.clipped(ports) {
+        let at: Option<math.DVec3> = if lab_optics.find_port(ports, c.node, c.port) is .Some(i) { .Some(ports[i].origin) } else { .None }
+        list(mut out, .Clipped, c.node, 0, at, "beam Ø${f1(c.beam_diameter)} mm is ${std.text.fmt_f64_fixed(100.0 * c.beam_diameter / c.aperture, 0)}% of the ${f1(c.aperture)} mm clear aperture of ${title(d, c.node)}")
+    }
+    for p in overlaps { list(mut out, .Collision, p.0, p.1, .None, "${title(d, p.0)} collides with ${title(d, p.1)}") }
+    for n in d.nodes { if n.shape == .Part && n.attach == .Free && n.parent != .Room { list(mut out, .Unattached, n.id, 0, .None, "${title(d, n.id)} is not attached to anything") } }
+    let done: Vec<u64> = []
+    for first in t.segments {
+        if done.contains(first.source) { continue }
+        done.push(first.source)
+        let worst: f64 = 0.0
+        let at = first.start
+        for s in t.segments {
+            if s.source != first.source { continue }
+            if (s.start.z - first.start.z).abs() > worst { worst = (s.start.z - first.start.z).abs(); at = s.start }
+            if (s.hit.is_some() || s.blocked != 0) && (s.end.z - first.start.z).abs() > worst { worst = (s.end.z - first.start.z).abs(); at = s.end }
+        }
+        if worst > HEIGHT_ROOM { list(mut out, .HeightChange, first.source, 0, .Some(at), "beam from ${title(d, first.source)} changes height by ${f1(worst)} mm (limit 1 mm)") }
+    }
+    move out
+}
+
+/// Parts that the library does not know. Boxes and cylinders are drawn from their own shape and need none.
+pub fn missing_parts(d: lab_core.Document, parts: lab_core.Parts) -> Vec<str> {
+    ["node ${n.id} '${n.name}': part '${n.part}' is not in the catalog" for n in d.nodes if n.shape == .Part && parts.get(n.part).is_none()]
+}

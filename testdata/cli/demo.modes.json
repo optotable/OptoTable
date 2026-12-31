@@ -1,0 +1,441 @@
+{
+  "conventions": {
+    "matrix": "output = U * input; rows are output modes, columns are input modes; element [r][c] = real[r][c] + i*imag[r][c]",
+    "phase": "time dependence exp(-i w t); a beam of optical path L gains exp(+i 2 pi L / wavelength)",
+    "polarization": "H is the lab horizontal for the beam direction, V = direction x H"
+  },
+  "elements": [
+    {
+      "inputs": [],
+      "kind": "source",
+      "name": "Laser (ECDL, 780 nm)",
+      "node": 2,
+      "outputs": [
+        "p0:H",
+        "p0:V"
+      ],
+      "params": {},
+      "part": "generic:laser-head"
+    },
+    {
+      "inputs": [
+        "p0:H",
+        "p0:V"
+      ],
+      "kind": "mirror",
+      "name": "M1",
+      "node": 7,
+      "outputs": [
+        "p1:H",
+        "p1:V"
+      ],
+      "params": {},
+      "part": "generic:mirror-1in"
+    },
+    {
+      "inputs": [
+        "p1:H",
+        "p1:V"
+      ],
+      "kind": "mirror",
+      "name": "M2",
+      "node": 12,
+      "outputs": [
+        "p2:H",
+        "p2:V"
+      ],
+      "params": {},
+      "part": "generic:mirror-1in"
+    },
+    {
+      "inputs": [
+        "p2:H",
+        "p2:V"
+      ],
+      "kind": "lens",
+      "name": "L1 (f = 100 mm)",
+      "node": 17,
+      "outputs": [
+        "p3:H",
+        "p3:V"
+      ],
+      "params": {
+        "focal_length_mm": 100.0
+      },
+      "part": "generic:lens-1in"
+    },
+    {
+      "inputs": [
+        "p3:H",
+        "p3:V"
+      ],
+      "kind": "half_wave_plate",
+      "name": "HWP",
+      "node": 22,
+      "outputs": [
+        "p4:H",
+        "p4:V"
+      ],
+      "params": {
+        "angle_deg": 22.5,
+        "retardance_deg": 180.0
+      },
+      "part": "generic:hwp-1in"
+    },
+    {
+      "inputs": [
+        "p4:H",
+        "p4:V"
+      ],
+      "kind": "polarizing_beam_splitter",
+      "name": "PBS",
+      "node": 27,
+      "outputs": [
+        "p5:H",
+        "p5:V",
+        "p6:H",
+        "p6:V"
+      ],
+      "params": {
+        "reflects": "component perpendicular to the plane of incidence",
+        "transmits": "component in the plane of incidence"
+      },
+      "part": "generic:pbs-cube-1in"
+    },
+    {
+      "inputs": [
+        "p5:H",
+        "p5:V"
+      ],
+      "kind": "detector",
+      "name": "D1 (transmitted)",
+      "node": 31,
+      "outputs": [],
+      "params": {
+        "efficiency": 1.0
+      },
+      "part": "thorlabs:PDA36A/M"
+    },
+    {
+      "inputs": [
+        "p6:H",
+        "p6:V"
+      ],
+      "kind": "detector",
+      "name": "D2 (reflected)",
+      "node": 35,
+      "outputs": [],
+      "params": {
+        "efficiency": 1.0
+      },
+      "part": "thorlabs:PDA36A/M"
+    }
+  ],
+  "format": "labsetup-modes",
+  "inputs": [
+    "p0:H",
+    "p0:V"
+  ],
+  "linear": true,
+  "lossless": true,
+  "lossless_note": null,
+  "modes": [
+    {
+      "id": "p0:H",
+      "path": "p0",
+      "polarization": "H"
+    },
+    {
+      "id": "p0:V",
+      "path": "p0",
+      "polarization": "V"
+    },
+    {
+      "id": "p1:H",
+      "path": "p1",
+      "polarization": "H"
+    },
+    {
+      "id": "p1:V",
+      "path": "p1",
+      "polarization": "V"
+    },
+    {
+      "id": "p2:H",
+      "path": "p2",
+      "polarization": "H"
+    },
+    {
+      "id": "p2:V",
+      "path": "p2",
+      "polarization": "V"
+    },
+    {
+      "id": "p3:H",
+      "path": "p3",
+      "polarization": "H"
+    },
+    {
+      "id": "p3:V",
+      "path": "p3",
+      "polarization": "V"
+    },
+    {
+      "id": "p4:H",
+      "path": "p4",
+      "polarization": "H"
+    },
+    {
+      "id": "p4:V",
+      "path": "p4",
+      "polarization": "V"
+    },
+    {
+      "id": "p5:H",
+      "path": "p5",
+      "polarization": "H"
+    },
+    {
+      "id": "p5:V",
+      "path": "p5",
+      "polarization": "V"
+    },
+    {
+      "id": "p6:H",
+      "path": "p6",
+      "polarization": "H"
+    },
+    {
+      "id": "p6:V",
+      "path": "p6",
+      "polarization": "V"
+    }
+  ],
+  "outputs": [
+    "p5:H",
+    "p5:V",
+    "p6:H",
+    "p6:V"
+  ],
+  "paths": [
+    {
+      "direction": [
+        0.9999999999999999,
+        -2.842170943040402e-16,
+        0.0
+      ],
+      "from": "Laser (ECDL, 780 nm)",
+      "id": "p0",
+      "length_mm": 199.99999999999991,
+      "modes": [
+        "p0:H",
+        "p0:V"
+      ],
+      "path_length_before_mm": 0.0,
+      "phase_rad": 1.6110731548414066,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        -337.5,
+        -237.50000000000003,
+        875.0
+      ],
+      "to": "M1",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        -2.1316282072803005e-16,
+        1.0,
+        0.0
+      ],
+      "from": "M1",
+      "id": "p1",
+      "length_mm": 400.0,
+      "modes": [
+        "p1:H",
+        "p1:V"
+      ],
+      "path_length_before_mm": 199.99999999999991,
+      "phase_rad": 3.2221463115454583,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        -137.50000000000009,
+        -237.50000000000009,
+        875.0
+      ],
+      "to": "M2",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "from": "M2",
+      "id": "p2",
+      "length_mm": 200.00000000000017,
+      "modes": [
+        "p2:H",
+        "p2:V"
+      ],
+      "path_length_before_mm": 599.9999999999999,
+      "phase_rad": 1.611073157169713,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        -137.50000000000017,
+        162.49999999999991,
+        875.0
+      ],
+      "to": "L1 (f = 100 mm)",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "from": "L1 (f = 100 mm)",
+      "id": "p3",
+      "length_mm": 100.0,
+      "modes": [
+        "p3:H",
+        "p3:V"
+      ],
+      "path_length_before_mm": 800.0,
+      "phase_rad": 0.8055365778863646,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        62.5,
+        162.49999999999991,
+        875.0
+      ],
+      "to": "HWP",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "from": "HWP",
+      "id": "p4",
+      "length_mm": 100.00000000000006,
+      "modes": [
+        "p4:H",
+        "p4:V"
+      ],
+      "path_length_before_mm": 900.0,
+      "phase_rad": 0.8055365783520259,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        162.5,
+        162.49999999999991,
+        875.0
+      ],
+      "to": "PBS",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "from": "PBS",
+      "id": "p5",
+      "length_mm": 179.99999999999994,
+      "modes": [
+        "p5:H",
+        "p5:V"
+      ],
+      "path_length_before_mm": 1000.0000000000001,
+      "phase_rad": 1.449965839427115,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        262.50000000000006,
+        162.49999999999991,
+        875.0
+      ],
+      "to": "D1 (transmitted)",
+      "wavelength_nm": 780.0
+    },
+    {
+      "direction": [
+        -2.0301221021717157e-16,
+        -1.0,
+        0.0
+      ],
+      "from": "PBS",
+      "id": "p6",
+      "length_mm": 279.9999999999999,
+      "modes": [
+        "p6:H",
+        "p6:V"
+      ],
+      "path_length_before_mm": 1000.0000000000001,
+      "phase_rad": 2.2555024171970643,
+      "source": "Laser (ECDL, 780 nm)",
+      "start_mm": [
+        262.50000000000006,
+        162.49999999999991,
+        875.0
+      ],
+      "to": "D2 (reflected)",
+      "wavelength_nm": 780.0
+    }
+  ],
+  "title": "Demo — Rb-87 beam path",
+  "unitary": {
+    "columns": [
+      "p0:H",
+      "p0:V"
+    ],
+    "imag": [
+      [
+        -0.056898456444212896,
+        -0.056898456444212854
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.5477284216476852,
+        -0.547728421647685
+      ]
+    ],
+    "real": [
+      [
+        -0.7048138517752512,
+        -0.7048138517752515
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.44720641332536337,
+        -0.4472064133253633
+      ]
+    ],
+    "rows": [
+      "p5:H",
+      "p5:V",
+      "p6:H",
+      "p6:V"
+    ],
+    "square": false
+  },
+  "version": 1
+}

@@ -1,0 +1,75 @@
+/// Files from the internet, fetched with the curl of the system. Only what the user asked for is fetched,
+/// only over https, and nothing about the user or the project is sent.
+namespace lab_app
+
+/// A STEP file is never larger than this.
+const MOST_BYTES: u64 = 200000000
+
+/// Fetches one address into a file. With `body` it is a question in JSON. `stop` is asked ten times a second.
+pub fn fetch_file(url: str, target: str, body: str, most: u64, stop: || -> bool) needs { std.sys.Process } fails { lab_import.ImportError } {
+    lab_import.need_https(url)?
+    fetch_from(url, target, body, most, "https", false, stop)?
+}
+
+/// The same over the named scheme only. `more` goes on where the file that is there ends.
+fn fetch_from(url: str, target: str, body: str, most: u64, scheme: str, more: bool, stop: || -> bool) needs { std.sys.Process } fails { lab_import.ImportError } {
+    let cmd = std.sys.command(lab_system.here().curl().0)
+    // Without data for a minute it gives up; there is no limit on the whole time.
+    cmd.args = ["-sSfL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--proto", "=$scheme", "--proto-redir", "=$scheme", "--max-filesize", "$most", "-o", target.clone()]
+    if body != "" { for a in ["-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-"] { cmd.args.push(a.clone()) } }
+    if more { cmd.args.push("-C"); cmd.args.push("-") }
+    cmd.args.push("--")
+    cmd.args.push(url.trim().clone())
+    let why = try { run_curl(cmd, body, stop)? } catch { _ => lab_system.here().curl().1 }
+    if why != "" { fail lab_import.ImportError { text: move why } }
+}
+
+/// Runs it. Gives what went wrong, or nothing.
+priv fn run_curl(cmd: std.sys.Command, body: str, stop: || -> bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if body != "" { let _ = try c.write_all(std.bytes.of_str(body)) }
+    c.close_stdin()
+    let end: Option<std.sys.Exit> = .None
+    while end.is_none() {
+        if stop() { c.abort(); return "Cancelled." }
+        end = (try c.wait_within(100000000)).ok() ?? .Some(.Unknown)
+    }
+    let said = try { let o = c.close()?; o.stderr.trim().clone() } catch { _ => "" }
+    if end == .Some(.Code(0)) { "" } else { "Download failed: ${if said == "" { "no answer" } else { said }}" }
+}
+
+/// Downloads a STEP file into a folder and checks that it is one. A file that came from the same link before is used
+/// again. Gives its path.
+pub fn save_step(url: str, folder: str, name: str, stop: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { lab_import.ImportError } {
+    lab_import.need_https(url)?
+    if folder == "" { fail lab_import.ImportError { text: "There is no folder for downloads." } }
+    let path = "$folder/${lab_catalog.safe_name(name)}"
+    let mark = "$path.url"
+    if (try std.sys.Fs.read_text(mark)).ok() == .Some(url.clone()) && good_step(path) { return path }
+    if (try std.sys.Fs.make_dir_all(folder)).ok().is_none() { fail lab_import.ImportError { text: "$folder could not be made." } }
+    let part = "$path.part"
+    try { fetch_file(url, part, "", MOST_BYTES, stop)? } catch { lab_import.ImportError { text } => { let _ = try std.sys.Fs.remove(part); fail lab_import.ImportError { text } } }
+    if !good_step(part) { let _ = try std.sys.Fs.remove(part); fail lab_import.ImportError { text: "$url did not return a STEP file." } }
+    let _ = try std.sys.Fs.remove(path)
+    if (try std.sys.Fs.rename(part, path)).ok().is_none() { fail lab_import.ImportError { text: "$path could not be saved." } }
+    let _ = try std.sys.Fs.write(mark, std.bytes.of_str(url))
+    path
+}
+
+priv fn good_step(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.read(path)).ok() is .Some(b) { lab_import.is_step(b) } else { false } }
+
+/// Downloads what a link from the user means: a STEP file, or the one that the page of a Thorlabs part offers.
+pub fn download_step(url: str, folder: str, stop: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { lab_import.ImportError } {
+    match lab_import.step_from_url(url)? {
+        .File(u) => save_step(u, folder, lab_import.link_file(u), stop)?
+        .Item(part) => {
+            if (try std.sys.Fs.make_dir_all(folder)).ok().is_none() { fail lab_import.ImportError { text: "$folder could not be made." } }
+            let answer = "$folder/answer.json"
+            fetch_file(lab_catalog.SHOP, answer, lab_catalog.part_question(part), MOST_BYTES, stop)?
+            let bytes = (try std.sys.Fs.read(answer)).ok() ?? []
+            let _ = try std.sys.Fs.remove(answer)
+            let link = try { lab_catalog.step_link(bytes, part)? } catch { lab_catalog.StoreError { text } => fail lab_import.ImportError { text } }
+            save_step(link, folder, "$part.step", stop)?
+        }
+    }
+}

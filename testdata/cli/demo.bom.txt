@@ -1,0 +1,17 @@
+﻿Vendor,Part number,Name,Labels,Spec,Quantity
+Generic,hwp-1in,"Half-Wave Plate, Ø1""",HWP,wp_angle_deg=22.5,1
+Generic,laser-head,Laser Head (generic),"Laser (ECDL, 780 nm)",,1
+Generic,lens-1in,"Plano-Convex Lens, Ø1"", f = 100 mm",L1 (f = 100 mm),,1
+Generic,mirror-1in,"Mirror, Ø1""","M1, M2",,2
+Generic,pbs-cube-1in,"Polarizing Beamsplitter Cube, 1""",PBS,,1
+Generic,post-12.7-30,Post 12.7 30,"D1 (transmitted) · post, D2 (reflected) · post",,2
+Generic,post-12.7-33,Post 12.7 33,HWP · post,,1
+Generic,post-12.7-36,Post 12.7 36,"L1 (f = 100 mm) · post, M1 · post, M2 · post",,3
+Generic,post-12.7-37,Post 12.7 37,PBS · post,,1
+Generic,prism-platform,Prism platform,PBS · platform,,1
+Generic,ring-mount-1in,Ring mount 1in,"HWP · mount, L1 (f = 100 mm) · mount",,2
+Generic,table-m-1200x900,Table A 1200×900,,1200×900×210 mm,1
+Thorlabs,BA1/M,"Mounting Base, 75 mm x 25 mm","D1 (transmitted) · base, D2 (reflected) · base, HWP · base, L1 (f = 100 mm) · base, M1 · base, M2 · base, PBS · base",,7
+Thorlabs,KM100/M,"Kinematic Mirror Mount, Ø1"" Optics","M1 · mount, M2 · mount",,2
+Thorlabs,PDA36A/M,Switchable Gain Si Detector,"D1 (transmitted), D2 (reflected)",,2
+Thorlabs,PH40/M,"Post Holder, Ø12 mm, L = 40 mm","D1 (transmitted) · post holder, D2 (reflected) · post holder, HWP · post holder, L1 (f = 100 mm) · post holder, M1 · post holder, M2 · post holder, PBS · post holder",,7

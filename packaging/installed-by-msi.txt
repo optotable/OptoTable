@@ -1,0 +1,1 @@
+The Windows installer put OptoTable here. OptoTable reads this file to know that it can update itself.

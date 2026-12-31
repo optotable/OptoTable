@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "Untitled",
+  "room": {
+    "outline": [
+      [
+        -3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        2500.0
+      ],
+      [
+        -3000.0,
+        2500.0
+      ]
+    ],
+    "wall_height": 3000.0,
+    "wall_thickness": 150.0,
+    "openings": [],
+    "walls": false
+  },
+  "platforms": [
+    {
+      "id": 1,
+      "name": "Table A",
+      "kind": "OpticalTable",
+      "surface": "Stainless",
+      "outline": {
+        "Rectangle": {
+          "size": [
+            1200.0,
+            900.0
+          ]
+        }
+      },
+      "thickness": 210.0,
+      "top_height": 800.0,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "rotation_z": 0.0,
+      "hole_grid": {
+        "pitch": [
+          25.0,
+          25.0
+        ],
+        "thread": "M6",
+        "margin": 12.5,
+        "origin": "Auto",
+        "exclusions": []
+      },
+      "support": {
+        "Legs": {
+          "size": 120.0,
+          "inset": 150.0
+        }
+      }
+    }
+  ],
+  "nodes": [],
+  "groups": [],
+  "next_id": 2
+}

@@ -1,0 +1,306 @@
+/// One line of JSON from an AI agent: which command it is, and whether its arguments fit. The words of the errors
+/// are those of LabSetup.
+namespace lab_agent
+
+@derive(Copy, Eq)
+pub enum ErrorCode { BadRequest, NotFound, Refused, Busy, DocChanged, Disabled }
+
+pub fn ErrorCode.name(c: ErrorCode) -> str {
+    match c { .BadRequest => "bad_request", .NotFound => "not_found", .Refused => "refused", .Busy => "busy", .DocChanged => "doc_changed", .Disabled => "disabled" }
+}
+
+pub struct LiveError { code: ErrorCode, message: str }
+
+pub fn live_error(code: ErrorCode, message: str) -> LiveError { LiveError { code, message: message.clone() } }
+fn bad(message: str) -> LiveError { live_error(.BadRequest, message) }
+fn missing(message: str) -> LiveError { live_error(.NotFound, message) }
+fn refused(message: str) -> LiveError { live_error(.Refused, message) }
+
+/// A request whose arguments have the right names and types.
+pub struct Request {
+    cmd: str
+    group: Group
+    /// The mark of the project that the agent read, or empty.
+    doc: str = ""
+    args: std.json.Value
+    /// How `place` was asked: "hole", "mate", "platform" or "free".
+    way: str = ""
+}
+
+/// The arguments of each command with their types; `!` marks those that must be there. In LabSetup's order.
+priv fn arguments(cmd: str) -> str {
+    match cmd {
+        "list" => "platform:id"
+        "holes" => "platform:id!"
+        "part" => "id:text!"
+        "catalog" => "search:text! limit:count"
+        "features" => "node:id!"
+        "snapshot" => "path:path width:size height:size"
+        "beam_profile" => "path:text node:id samples:count"
+        "beam_at" => "point:v3 path:text z:num"
+        "measure" => "a:end! b:end!"
+        "problems" | "check" => "kind:text node:id"
+        "place" => "part:text! name:text rotate_z:num"
+        "stack" => "platform:id! hole:hole! holder:text! post:text! mount:text! base:text optic:text axis_height:num slide:num rotate_z:num"
+        "place_bundle" => "name:text! platform:id! hole:hole! rotate_z:num"
+        "constrain" => "node:id! to:parent! constraints:rows!"
+        "move" => "node:id! position:v3 rotation:v3"
+        "set_params" => "node:id! params:map!"
+        "rename" => "node:id! name:text!"
+        "note" => "node:id! text:text!"
+        "set_symbol" => "node:id! symbol:text!"
+        "remove" => "nodes:ids!"
+        "detach" => "node:id!"
+        "aim_mirror" => "node:id! target:id point:v3 hole:hole platform:id"
+        "pin_add" => "point:v3 path:text z:num name:text"
+        "pin_remove" => "pin:count!"
+        "pin_rename" => "pin:count! name:text!"
+        "zone_add" => "platform:id! shape:text! center:v2 size:v2 radius:num name:text"
+        "zone_edit" => "platform:id! zone:count! center:v2 size:v2 radius:num name:text"
+        "zone_remove" => "platform:id! zone:count!"
+        "room_set" => "width:num depth:num height:num thickness:num"
+        "room_walls" => "on:flag!"
+        "platform_add" => "preset:text! position:v2 rotation:num on:id"
+        "book" => "search:text! limit:count"
+        "book_add" | "book_remove" => "parts:texts!"
+        "file" => "action:text!"
+        "set_view" => "mode:text!"
+        "frame" => "node:id platform:id all:flag"
+        "select" => "nodes:ids platform:id stack:flag clear:flag"
+        "show_path" => "path:text! overlay:flag"
+        "recalculate_beams" => "laser:id node:id"
+        _ => ""
+    }
+}
+
+const PLACE_ARGS: str = "part name rotate_z platform hole on conn parent_conn slide twist parent position rotation"
+const CONSTRAINT_ARGS: str = "child parent kind offset angle flip lock_rotation"
+
+priv fn is_whole(text: str) -> bool { !text.contains(".") && !text.contains("e") && !text.contains("E") }
+
+/// What was found in place of the right type, in the words of LabSetup's reader.
+priv fn found(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => "boolean `$b`"
+        .Number(n) => if is_whole(n.text) { "integer `${n.text}`" } else { "floating point `${n.text}`" }
+        .Str(s) => "string ${std.json.encode(s)}"
+        .List(_) => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+priv fn wrong_type(v: std.json.Value, want: str) -> str { "invalid type: ${found(v)}, expected $want" }
+
+fn whole(v: std.json.Value) -> Option<u64> { if v is .Number(n) && is_whole(n.text) { v.as_u64() } else { .None } }
+fn number(v: std.json.Value) -> Option<f64> { if v is .Number(_) { v.as_f64() } else { .None } }
+
+priv fn numbers(v: std.json.Value, n: u64) -> Option<Vec<f64>> {
+    let .List(items) = v else { return .None }
+    if items.len() != n { return .None }
+    let out: Vec<f64> = []
+    for i in 0..n { let .Some(x) = number(items[i]) else { return .None }; out.push(x) }
+    .Some(move out)
+}
+
+/// Why this value is not of this type, or nothing.
+priv fn trouble(v: std.json.Value, kind: str) -> str {
+    match kind {
+        "id" | "count" | "size" => {
+            let want = match kind { "id" => "u64", "count" => "usize", _ => "u32" }
+            if v is .Number(n) && n.text.starts_with("-") && is_whole(n.text) { return "invalid value: ${found(v)}, expected $want" }
+            if whole(v) is .Some(x) { return if kind == "size" && x > 4294967295 { "invalid value: ${found(v)}, expected u32" } else { "" } }
+            wrong_type(v, want)
+        }
+        "num" => if number(v).is_some() { "" } else { wrong_type(v, "f64") }
+        "text" => if v is .Str(_) { "" } else { wrong_type(v, "a string") }
+        "path" => if v is .Str(_) { "" } else { wrong_type(v, "path string") }
+        "flag" => if v is .Bool(_) { "" } else { wrong_type(v, "a boolean") }
+        "map" => if v is .Object { .. } { "" } else { wrong_type(v, "a map") }
+        "v2" | "v3" => {
+            let n: u64 = if kind == "v2" { 2 } else { 3 }
+            let .List(items) = v else { return wrong_type(v, "an array of length $n") }
+            for i in 0..items.len() { if i < n { let t = trouble(items[i], "num"); if t != "" { return move t } } }
+            if items.len() < n { return "invalid length ${items.len()}, expected an array of length $n" }
+            if items.len() > n { "invalid length ${items.len()}, expected fewer elements in array" } else { "" }
+        }
+        "ids" | "texts" => {
+            let .List(items) = v else { return wrong_type(v, "a sequence") }
+            for i in 0..items.len() { let t = trouble(items[i], if kind == "ids" { "id" } else { "text" }); if t != "" { return move t } }
+            ""
+        }
+        "hole" => if hole_of(v).is_some() { "" } else { "data did not match any variant of untagged enum HoleArg" }
+        "end" => if whole(v).is_some() || numbers(v, 3).is_some() { "" } else { "data did not match any variant of untagged enum MeasureEnd" }
+        "parent" => parent_trouble(v)
+        "rows" => {
+            let .List(items) = v else { return wrong_type(v, "a sequence") }
+            for i in 0..items.len() {
+                let .Object { .. } = items[i] else { return wrong_type(items[i], "struct ConstraintArg") }
+                let t = misfit(items[i], "child:text! parent:text! kind:mate offset:num angle:num flip:flag lock_rotation:flag")
+                if t != "" { return move t }
+            }
+            ""
+        }
+        "mate" => {
+            let .Str(s) = v else { return wrong_type(v, "a string") }
+            if s == "mate" || s == "flush" || s == "concentric" || s == "angle" { "" } else { "unknown constraint kind `$s`, expected mate, flush, concentric or angle" }
+        }
+        _ => ""
+    }
+}
+
+priv fn parent_trouble(v: std.json.Value) -> str {
+    let names = "expected one of `room`, `platform`, `node`"
+    if v is .Str(s) {
+        if s == "room" { return "" }
+        return if s == "platform" || s == "node" { "invalid type: unit variant, expected newtype variant" } else { "unknown variant `$s`, $names" }
+    }
+    let .Object { keys, values } = v else { return wrong_type(v, "string or map") }
+    if keys.len() != 1 { return "invalid value: map, expected map with a single key" }
+    if keys[0] == "room" { return if values[0] is .Null { "" } else { wrong_type(values[0], "unit") } }
+    if keys[0] == "platform" || keys[0] == "node" { trouble(values[0], "id") } else { "unknown variant `${keys[0]}`, $names" }
+}
+
+/// Keys in the order of the alphabet, as LabSetup reads them.
+fn sorted_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out.sort()
+    move out
+}
+
+/// Why the arguments do not fit the list of them: first the types, then what is missing.
+priv fn misfit(args: std.json.Value, fields: str) -> str {
+    if fields == "" { return "" }
+    let all = std.text.split(fields, " ")
+    for key in sorted_keys(args) {
+        for f in all {
+            let cut = std.text.split(f, ":")
+            if cut[0] != key { continue }
+            let must = cut[1].ends_with("!")
+            let .Some(v) = args.get_view(key) else { continue }
+            if v is .Null && !must { continue }
+            let t = trouble(v, cut[1].replace("!", ""))
+            if t != "" { return move t }
+        }
+    }
+    for f in all { let cut = std.text.split(f, ":"); if cut[1].ends_with("!") && args.get_view(cut[0]).is_none() { return "missing field `${cut[0]}`" } }
+    ""
+}
+
+pub fn Request.has(r: Request, key: str) -> bool { r.args.get_view(key).is_some() }
+fn given(r: Request, key: str) -> Option<view std.json.Value> {
+    let .Some(v) = r.args.get_view(key) else { return .None }
+    if v is .Null { .None } else { .Some(v) }
+}
+pub fn Request.id(r: Request, key: str) -> Option<u64> { if given(r, key) is .Some(v) { whole(v) } else { .None } }
+pub fn Request.need(r: Request, key: str) -> u64 { r.id(key) ?? 0 }
+pub fn Request.num(r: Request, key: str) -> Option<f64> { if given(r, key) is .Some(v) { number(v) } else { .None } }
+pub fn Request.text(r: Request, key: str) -> Option<str> { if given(r, key) is .Some(v) && v is .Str(s) { .Some(s.clone()) } else { .None } }
+pub fn Request.words(r: Request, key: str) -> str { r.text(key) ?? "" }
+pub fn Request.flag(r: Request, key: str) -> Option<bool> { if given(r, key) is .Some(v) && v is .Bool(b) { .Some(b) } else { .None } }
+pub fn Request.v3(r: Request, key: str) -> Option<math.DVec3> { if given(r, key) is .Some(v) && numbers(v, 3) is .Some(x) { .Some(math.DVec3.new(x[0], x[1], x[2])) } else { .None } }
+pub fn Request.v2(r: Request, key: str) -> Option<math.DVec2> { if given(r, key) is .Some(v) && numbers(v, 2) is .Some(x) { .Some(math.DVec2.new(x[0], x[1])) } else { .None } }
+pub fn Request.ids(r: Request, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if given(r, key) is .Some(v) && v is .List(items) { for i in 0..items.len() { out.push(whole(items[i]) ?? 0) } }
+    move out
+}
+pub fn Request.texts(r: Request, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if given(r, key) is .Some(v) && v is .List(items) { for i in 0..items.len() { if items[i] is .Str(s) { out.push(s.clone()) } } }
+    move out
+}
+
+/// A hole by its label or by its two numbers.
+pub enum HoleArg { Label(str), Index(lab_core.LatticeIndex) }
+
+priv fn hole_of(v: std.json.Value) -> Option<HoleArg> {
+    if v is .Str(s) { return .Some(.Label(s.clone())) }
+    let .List(items) = v else { return .None }
+    if items.len() != 2 { return .None }
+    let at: [i64; 2] = [0, 0]
+    for i in 0..2 {
+        let .Number(n) = items[i] else { return .None }
+        if !is_whole(n.text) { return .None }
+        let .Some(x) = items[i].as_i64() else { return .None }
+        at[i] = x
+    }
+    .Some(.Index(lab_core.LatticeIndex { i: at[0], j: at[1] }))
+}
+pub fn Request.hole(r: Request) -> Option<HoleArg> { if given(r, "hole") is .Some(v) { hole_of(v) } else { .None } }
+
+pub fn Request.parent(r: Request, key: str) -> Option<lab_core.Parent> {
+    let .Some(v) = given(r, key) else { return .None }
+    if v.get_view("platform") is .Some(p) { return .Some(.Platform(whole(p) ?? 0)) }
+    if v.get_view("node") is .Some(n) { return .Some(.Node(whole(n) ?? 0)) }
+    .Some(.Room)
+}
+
+/// How a part is to be placed: the first of the four ways whose arguments are all there.
+priv fn place_way(args: std.json.Value) -> str {
+    for w in [("hole", "platform:id! hole:hole!"), ("mate", "on:id! conn:text! parent_conn:text! slide:num twist:num"), ("platform", "platform:id! position:v2!"), ("free", "parent:parent position:v3! rotation:v3")] {
+        if misfit(args, w.1) == "" { return w.0.clone() }
+    }
+    ""
+}
+
+priv fn stray(v: std.json.Value, allowed: str, what: str) fails { LiveError } {
+    let names = std.text.split(allowed, " ")
+    for k in sorted_keys(v) { if !names.contains(k) { fail bad("unknown argument '$k' for $what") } }
+}
+
+priv fn write_names() -> str { std.text.join(["`${t.cmd.replace("-", "_")}`" for t in tools() if t.group == .Write], ", ") }
+
+pub fn parse_request(line: str) -> Request fails { LiveError } {
+    let v = try { std.json.Value.parse(line)? } catch { e => fail bad("invalid JSON: ${e.format()}") }
+    let .Object { .. } = v else { fail bad("request must be a JSON object") }
+    if !(v.get_view("v") is .Some(n) && whole(n) == .Some(1)) { fail bad("unsupported protocol version: field \"v\" must be 1") }
+    let doc = ""
+    if v.get_view("doc") is .Some(d) && !(d is .Null) { if d is .Str(s) { doc = s.clone() } else { fail bad("field \"doc\" must be a string") } }
+    let .Some(c) = v.get_view("cmd") else { fail bad("missing field \"cmd\"") }
+    let .Str(cmd) = c else { fail bad(wrong_type(c, "variant identifier")) }
+    let args = std.json.object().finish()
+    if v.get_view("args") is .Some(a) && !(a is .Null) { args = a.to_owned() }
+    let tool = find_tool(cmd)
+    if tool.is_none() || cmd.contains("-") { fail bad("unknown variant `$cmd`, expected one of ${write_names()}") }
+    let group: Group = if tool is .Some(t) { t.group } else { .Read }
+    let fields = arguments(cmd)
+    let .Object { keys, .. } = args else { fail bad(wrong_type(args, "struct variant")) }
+    if fields == "" && keys.len() > 0 { fail bad("invalid type: map, expected unit variant ${match group { .Read => "Read", .Write => "Write", .App => "App", .View => "View" }}Request::${camel(cmd)}") }
+    let t = misfit(args, fields)
+    if t != "" { fail bad(t) }
+    let r = Request { cmd: cmd.clone(), group, doc, args: args.clone() }
+    if cmd == "place" {
+        r.way = place_way(args)
+        if r.way == "" { fail bad("data did not match any variant of untagged enum PlaceAt") }
+    }
+    if cmd != "place_bundle" { stray(args, if cmd == "place" { PLACE_ARGS } else { std.text.join([std.text.split(f, ":")[0].clone() for f in std.text.split(fields, " ")], " ") }, cmd)? }
+    if cmd == "constrain" && args.get_view("constraints") is .Some(rows) && rows is .List(items) { for i in 0..items.len() { stray(items[i], CONSTRAINT_ARGS, "a constraint")? } }
+    if cmd == "place" {
+        if r.has("hole") && r.has("position") { fail bad("place takes 'hole' or 'position', not both") }
+        if r.way == "free" {
+            if r.has("platform") && r.has("position") { fail bad("place on a platform takes 'position' [x,y] in platform mm (it stands on the top)") }
+            if r.has("platform") || r.has("hole") { fail bad("place in a hole needs both 'platform' and 'hole'") }
+            if r.has("on") || r.has("conn") || r.has("parent_conn") { fail bad("place on a part needs 'on', 'conn' and 'parent_conn'") }
+        }
+    }
+    move r
+}
+
+/// `beam_paths` as `BeamPaths`.
+priv fn camel(cmd: str) -> str { std.text.join(["${std.text.upper(w[0..1])}${w[1..]}" for w in std.text.split(cmd, "_") if w != ""], "") }
+
+pub fn ok_line(doc: str, result: str) -> str { "{\"ok\":true,\"doc\":${std.json.encode(doc)},\"result\":$result}\n" }
+pub fn error_line(doc: str, e: LiveError) -> str { "{\"ok\":false,\"doc\":${std.json.encode(doc)},\"error\":{\"code\":\"${e.code.name()}\",\"message\":${std.json.encode(e.message)}}}\n" }
+
+/// A JSON object with its keys in the order of the alphabet, as LabSetup writes them.
+fn obj(move fields: Vec<(str, str)>) -> str {
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    "{${std.text.join(["${std.json.encode(f.0)}:${f.1}" for f in fields], ",")}}"
+}
+fn list_of(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+fn jt(s: str) -> str { std.json.encode(s) }
+fn jf(x: f64) -> str { lab_core.json_number(x) }
+fn jv(p: math.DVec3) -> str { "[${jf(p.x)},${jf(p.y)},${jf(p.z)}]" }
+fn ids_of(ids: [u64]) -> str { list_of(["$i" for i in ids]) }

@@ -1,0 +1,97 @@
+/// Projects saved in the formats 1 and 2 are brought up to format 3 while they are opened, in the same steps and
+/// with the same notes as LabSetup.
+namespace lab_core
+
+priv fn json_value(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+
+/// The object with some keys set and one taken out; the others keep their order.
+priv fn object_with(v: std.json.Value, set: Vec<(str, std.json.Value)>, drop: str) -> std.json.Value {
+    let o = std.json.object()
+    let done: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if keys[i] == drop { continue }
+            if set.find_index({ s => s.0 == keys[i] }) is .Some(at) { o.push(keys[i], set[at].1.clone()); done.push(keys[i].clone()) } else if v.get_view(keys[i]) is .Some(x) { o.push(keys[i], x.clone()) }
+        }
+    }
+    for s in set { if !done.contains(s.0) { o.push(s.0, s.1.clone()) } }
+    o.finish()
+}
+
+priv fn pair_at(v: std.json.Value, key: str) -> Option<(f64, f64)> {
+    let .Some(p) = v.get_view(key) else { return .None }
+    if !p.is_array() || p.len() != 2 { return .None }
+    if p.at_view(0) is .Some(a) && p.at_view(1) is .Some(b) && a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { .Some((x, y)) } else { .None }
+}
+
+priv fn number_in(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+
+/// A number as a person writes it: 400, not 400.0.
+priv fn short(x: f64) -> str { let s = json_number(x); if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { move s } }
+
+priv fn no_step(from: u64, detail: str) -> LoadError { LoadError { text: "could not convert from format $from: $detail" } }
+
+/// Format 1 to 2: a room with a size becomes an outline with walls, each platform gets a kind, a surface and an
+/// outline, and each grid the origin that gives the same holes and labels.
+priv fn first_step(d: std.json.Value, mut notes: Vec<str>) -> std.json.Value fails { LoadError } {
+    let .Some(room) = d.get_view("room") else { fail no_step(1, "the room is missing") }
+    if !room.is_object() { fail no_step(1, "the room is missing") }
+    let .Some(size) = pair_at(room, "size") else { fail no_step(1, "the room size is missing or invalid") }
+    let .Some(height) = number_in(room, "height") else { fail no_step(1, "the room height is missing or invalid") }
+    let wall = height.clamp(500.0, 10000.0)
+    if wall != height { notes.push("The room height of ${short(height)} mm was changed to ${short(wall)} mm (walls are 500–10000 mm high).") }
+    let x = json_number(size.0 / 2.0)
+    let y = json_number(size.1 / 2.0)
+    let nx = json_number(-size.0 / 2.0)
+    let ny = json_number(-size.1 / 2.0)
+    let new_room = json_value("{\"outline\":[[$nx,$ny],[$x,$ny],[$x,$y],[$nx,$y]],\"wall_height\":${json_number(wall)},\"wall_thickness\":150.0,\"openings\":[]}")
+    let .Some(list) = d.get_view("platforms") else { fail no_step(1, "the platform list is missing") }
+    if !list.is_array() { fail no_step(1, "the platform list is missing") }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let n = i + 1
+        let .Some(p) = list.at_view(i) else { continue }
+        if !p.is_object() { fail no_step(1, "platform $n is not an object") }
+        let table = if p.get_view("support") is .Some(s) { s.get_view("Legs").is_some() } else { false }
+        let .Some(s) = pair_at(p, "size") else { fail no_step(1, "the size of platform $n is missing or invalid") }
+        let wrong = "the hole grid of platform $n is invalid"
+        let grid: std.json.Value = .Null
+        if p.get_view("hole_grid") is .Some(g) && !g.is_null() {
+            let .Some(pitch) = number_in(g, "pitch") else { fail no_step(1, wrong) }
+            let .Some(margin) = number_in(g, "margin") else { fail no_step(1, wrong) }
+            let .Some(thread) = g.get_view("thread") else { fail no_step(1, wrong) }
+            let at = math.DVec2.new(-s.0 / 2.0 + margin, -s.1 / 2.0 + margin)
+            // The thread has nothing to do with where the holes begin.
+            let probe = HoleGrid { pitch: math.DVec2.new(pitch, pitch), thread: .M6, margin }
+            let usual = lattice_origin(probe, (math.DVec2.new(-s.0 / 2.0, -s.1 / 2.0), math.DVec2.new(s.0 / 2.0, s.1 / 2.0)))
+            let origin = if (usual.x - at.x).abs() <= 1e-9 && (usual.y - at.y).abs() <= 1e-9 { "\"Auto\"" } else { "{\"At\":[${json_number(at.x)},${json_number(at.y)}]}" }
+            grid = json_value("{\"pitch\":[${json_number(pitch)},${json_number(pitch)}],\"thread\":${thread.encode()},\"margin\":${json_number(margin)},\"origin\":$origin,\"exclusions\":[]}")
+        }
+        let next = object_with(p, [
+            ("kind", json_value(if table { "\"OpticalTable\"" } else { "\"Breadboard\"" })), ("surface", json_value(if table { "\"Stainless\"" } else { "\"BlackAnodized\"" })),
+            ("outline", json_value("{\"Rectangle\":{\"size\":[${json_number(s.0)},${json_number(s.1)}]}}")), ("hole_grid", move grid),
+        ], "size")
+        out.push(next.encode())
+    }
+    object_with(d, [("room", move new_room), ("platforms", json_value("[${std.text.join(out, ",")}]")), ("schema_version", json_value("2"))], "")
+}
+
+/// Format 2 to 3: the platform of a part becomes its parent, and it stands there freely.
+priv fn second_step(d: std.json.Value, mut notes: Vec<str>) -> std.json.Value fails { LoadError } {
+    let .Some(list) = d.get_view("nodes") else { fail no_step(2, "the node list is missing") }
+    if !list.is_array() { fail no_step(2, "the node list is missing") }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(n) = list.at_view(i) else { continue }
+        if !n.is_object() { fail no_step(2, "part ${i + 1} is not an object") }
+        let .Some(p) = n.get_view("platform") else { fail no_step(2, "the platform of part ${i + 1} is missing") }
+        out.push(object_with(n, [("parent", json_value("{\"Platform\":${p.encode()}}")), ("attach", json_value("\"Free\"")), ("params", json_value("{}")), ("locked", json_value("false"))], "platform").encode())
+    }
+    if out.len() > 0 { notes.push("Converted from an older format.") }
+    object_with(d, [("nodes", json_value("[${std.text.join(out, ",")}]")), ("schema_version", json_value("3"))], "")
+}
+
+/// The project in format 3. `from` is the format it has.
+pub fn migrate(d: std.json.Value, from: u64, mut notes: Vec<str>) -> std.json.Value fails { LoadError } {
+    if from == 1 { second_step(first_step(d, mut notes)?, mut notes)? } else if from == 2 { second_step(d, mut notes)? } else { d.clone() }
+}

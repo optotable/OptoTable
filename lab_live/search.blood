@@ -1,0 +1,28 @@
+namespace lab_live
+
+/// The app actions that match, best first: titles that start with the words, then any word that starts
+/// with them, then the letters in order. An empty search gives every action. LabSetup also searches
+/// extra words for each action; the register does not hold those.
+pub fn search(query: str) -> Vec<Feature> {
+    let q = std.text.lower(query.trim())
+    let ranked: Vec<(u64, Feature)> = []
+    for f in features() {
+        if !f.area.starts_with("App action: ") { continue }
+        let title = std.text.lower(f.title)
+        let all = "$title ${std.text.lower(f.area[12..])}"
+        let words: Vec<str> = [w.clone() for w in std.text.split(all, " ")]
+        let rank: u64 = if q == "" || title.starts_with(q) { 0 } else if words.any({ w => w.starts_with(q) }) { 1 } else if in_order(q, all) { 2 } else { 3 }
+        if rank < 3 { ranked.push((rank, f.clone())) }
+    }
+    let out: Vec<Feature> = []
+    for rank in 0..3u64 { for r in ranked { if r.0 == rank { out.push(r.1.clone()) } } }
+    move out
+}
+
+/// Whether the letters of `needle` come in this order in `hay`.
+priv fn in_order(needle: str, hay: str) -> bool {
+    let want: Vec<std.text.Char> = [c for c in needle.chars() if c != ' ']
+    let at: u64 = 0
+    for c in hay.chars() { if at < want.len() && c == want[at] { at += 1 } }
+    at == want.len()
+}

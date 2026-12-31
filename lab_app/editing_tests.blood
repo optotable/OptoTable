@@ -1,0 +1,592 @@
+namespace lab_app
+
+priv fn demo_with(names: [str]) -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = demo()
+    s.resized(1440.0, 860.0)
+    let ids: Vec<u64> = [named(s, n) for n in names]
+    s.picked = lab_core.Selection.of_nodes(ids)
+    move s
+}
+
+priv fn place_of(s: State, id: u64) -> math.DVec3 { if s.project.doc.node(id) is .Some(n) { n.position } else { math.DVec3.new(-1.0, -1.0, -1.0) } }
+
+test "copy, cut, paste, duplicate and groups work on what is selected" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with(["Laser (ECDL, 780 nm)", "M1 · base"])
+        let n = s.project.doc.nodes.len()
+        assert !can_run(s, "edit.paste") && can_run(s, "edit.copy") && can_run(s, "edit.group") && !can_run(s, "edit.ungroup")
+        press(mut s, .Run("edit.copy"))
+        assert s.clip.len() == 2 && !s.is_changed() && can_run(s, "edit.paste")
+        press(mut s, .Run("edit.paste"))
+        assert s.project.doc.nodes.len() == n + 2 && s.picked.nodes().len() == 2 && s.selected() != named(s, "Laser (ECDL, 780 nm)")
+        assert s.history.undo_label() == "Paste"
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.nodes.len() == n && s.selected() == 0
+        press(mut s, .Run("edit.redo"))
+        assert s.project.doc.nodes.len() == n + 2
+        press(mut s, .Run("edit.undo"))
+
+        press(mut s, .Pick(named(s, "HWP")))
+        press(mut s, .Run("edit.duplicate"))
+        assert s.project.doc.nodes.len() == n + 1 && s.history.undo_label() == "Duplicate"
+        press(mut s, .Run("edit.cut"))
+        assert s.project.doc.nodes.len() == n && s.clip.len() == 1 && s.selected() == 0
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("edit.undo"))
+        assert !s.is_changed()
+
+        // A group is clicked as one; a second click takes the part alone.
+        s.picked = lab_core.Selection.of_nodes([named(s, "M1"), named(s, "HWP")])
+        press(mut s, .Run("edit.group"))
+        assert s.project.doc.groups.len() == 1 && can_run(s, "edit.ungroup") && s.picked.nodes().len() == 2
+        s.picked = lab_core.Selection {}.click(s.project.doc, .Some(.Node(named(s, "M1"))))
+        assert s.picked.nodes().len() == 2
+        // One row in the menu for a group, and deleting takes both.
+        press(mut s, .Context { node: named(s, "HWP"), x: 5.0, y: 5.0 })
+        assert s.picked.nodes().len() == 2 && layer_rows(s).contains("edit.ungroup")
+        press(mut s, .Run("selection.delete"))
+        assert s.project.doc.nodes.len() == n - 2 && s.project.doc.groups.len() == 0
+        press(mut s, .Run("edit.undo"))
+        s.picked = lab_core.Selection.of_nodes([named(s, "M1")])
+        press(mut s, .Run("edit.ungroup"))
+        assert s.project.doc.groups.len() == 0
+    }
+}
+
+test "several parts are selected in the list, the pictures and the panels" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with([])
+        let one = named(s, "M1 · base")
+        let two = named(s, "M1 · post")
+        let none = ui.Mods {}
+        press(mut s, .Row(one, none))
+        press(mut s, .Row(two, ui.Mods { shift: true }))
+        assert s.picked.nodes().len() == 3 && pointed(s) == "Selected: M1 · base and 2 more"
+        press(mut s, .Row(two, ui.Mods { cmd: true }))
+        assert s.picked.nodes().len() == 2 && !s.picked.has(two)
+        let lit: u64 = 0
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        for n in w.a11y.update.nodes { let x = w.a11y.speak(n.id); if x.starts_with("M1 ") && x.contains("list item, selected") { lit += 1 } }
+        assert lit == 2
+        // The up key now steps through the list; after a click in the picture it moves the part.
+        press(mut s, .Arrow { x: 0, y: 1, mods: none })
+        assert s.picked.nodes().len() == 1 && !s.is_changed()
+        // A double click shows the part large and keeps it selected.
+        press(mut s, .Row(one, none))
+        press(mut s, .Near(one))
+        assert s.selected() == one
+        press(mut s, .Back)
+        assert s.selected() == 0
+        // Ctrl and a click in the 3D view.
+        run_action(mut s, "view.top")
+        run_action(mut s, "view.frame_all")
+        let p = s.picture_place()
+        for name in ["Laser (ECDL, 780 nm)", "M1"] {
+            let at = (s.project.doc.world_pose(named(s, name)) ?? (math.DVec3.new(0.0, 0.0, 0.0), math.DQuat.IDENTITY)).0
+            let q = s.camera.place(at.add(math.DVec3.new(0.0, 0.0, 30.0)), lab_render.PageSize { width: p.2.to_f64(), height: p.3.to_f64() }) ?? math.DVec2.ZERO
+            press(mut s, .Down { x: q.x, y: q.y, button: .Left, mods: ui.Mods { cmd: true } })
+            press(mut s, .Up { x: q.x, y: q.y, left: 0.0, top: 0.0 })
+        }
+        assert s.picked.nodes().len() == 2 && s.marked().len() >= 2
+        let was = s.rev
+        press(mut s, .Run("selection.delete"))
+        assert s.project.doc.nodes.len() == 32 && s.rev > was
+        press(mut s, .Run("edit.undo"))
+        assert !s.is_changed()
+    }
+}
+
+test "the arrow keys move the selected parts as one undo step" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let laser = "Laser (ECDL, 780 nm)"
+        let s = demo_with([laser.clone()])
+        let id = named(s, laser)
+        let was = place_of(s, id)
+        for i in 0..3 { press(mut s, .Arrow { x: 1, y: 0, mods: ui.Mods {} }) }
+        press(mut s, .Arrow { x: 0, y: 1, mods: ui.Mods { shift: true } })
+        press(mut s, .Arrow { x: 0, y: -1, mods: ui.Mods { opt: true } })
+        let now = place_of(s, id)
+        assert (now.x - was.x - 75.0).abs() < 1e-9 && (now.y - was.y - 124.0).abs() < 1e-9
+        press(mut s, .Run("edit.undo"))
+        assert place_of(s, id) == was && !s.is_changed()
+        press(mut s, .Run("tool.ground"))
+        press(mut s, .Arrow { x: 1, y: 0, mods: ui.Mods {} })
+        assert place_of(s, id) == was && s.message.contains("locked")
+    }
+}
+
+test "parts and walls are hidden, isolated and shown again, and focus mode clears the window" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with(["M1"])
+        let id = s.selected()
+        let whole = s.scene.view.faces.len()
+        assert !can_run(s, "view.show_all") && !can_run(s, "view.isolate")
+        press(mut s, .Run("view.hide"))
+        assert s.scene.view.faces.len() < whole && is_on(s, "view.hide") && label_of(s, "view.hide") == "Show" && !s.is_changed()
+        assert scene_lines(s).any({ l => l.node == id && l.hidden })
+        press(mut s, .Run("view.hide"))
+        assert s.scene.view.faces.len() == whole
+        press(mut s, .Veil(id))
+        press(mut s, .Back)
+        press(mut s, .Run("view.hide"))
+        assert s.scene.view.faces.len() == whole
+        press(mut s, .Pick(id))
+        press(mut s, .Run("view.isolate_selection"))
+        assert s.scene.view.walls.len() == 0 && s.scene.view.faces.len() < whole && is_on(s, "view.isolate_selection")
+        press(mut s, .Run("view.show_all"))
+        assert s.scene.view.faces.len() == whole
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        press(mut s, .Run("view.isolate"))
+        assert s.scene.view.walls.len() == 0 && s.veil.plate != 0
+        press(mut s, .Run("view.isolate"))
+        assert s.scene.view.faces.len() == whole
+        press(mut s, .Run("view.walls"))
+        assert s.scene.view.walls.len() == 0 && label_of(s, "view.walls") == "Show Room Walls"
+        press(mut s, .Run("view.walls"))
+        assert s.scene.view.faces.len() == whole
+        press(mut s, .Run("view.focus"))
+        assert s.picture_place() == (0.0, 36.0, 1440.0, 824.0) && spoken(s).any({ x => x.starts_with("Exit focus") })
+        press(mut s, .Run("view.focus"))
+        assert s.picture_place() == (260.0, 152.0, 880.0, 424.0)
+    }
+}
+
+/// Where a point of the room is in the picture.
+priv fn seen_at(s: State, p: math.DVec3) -> (f64, f64) { let q = s.camera.place(p, s.size()) ?? math.DVec2.ZERO; (q.x, q.y) }
+
+test "parts are dragged with their handles, and one drag is one undo step" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let laser = "Laser (ECDL, 780 nm)"
+        let s = demo_with([laser.clone()])
+        let id = named(s, laser)
+        for view in ["view.top", "view.3d"] {
+            run_action(mut s, view)
+            run_action(mut s, "view.frame_all")
+            let was = place_of(s, id)
+            let g = s.gizmo().get()?
+            assert g.handles == [.Plane]
+            let a = seen_at(s, g.centre.add(math.DVec3.new(g.radius, 0.0, 0.0)))
+            let b = seen_at(s, g.centre.add(math.DVec3.new(g.radius + 51.0, 26.0, 0.0)))
+            assert s.handle_at(a.0, a.1) == .Some(.Plane)
+            press(mut s, .Down { x: a.0, y: a.1, button: .Left, mods: ui.Mods {} })
+            press(mut s, .Move { x: (a.0 + b.0) / 2.0, y: (a.1 + b.1) / 2.0, mods: ui.Mods {} })
+            // The project stays as it is until the button is let go.
+            assert s.carried.is_some() && !s.is_changed() && place_of(s, id) == was
+            press(mut s, .Move { x: b.0, y: b.1, mods: ui.Mods {} })
+            assert hint(s).contains("in a hole")
+            let faces = s.scene.view.bounds_of([id])
+            press(mut s, .Up { x: b.0, y: b.1, left: 0.0, top: 0.0 })
+            let n = s.project.doc.node(id).get()?.to_owned()
+            assert n.attach is .Hole { .. } && n.position.distance(was) > 40.0 && s.history.undo_label() == "Move $laser"
+            // What was shown is what was made.
+            let made = s.scene.view.bounds_of([id])
+            assert faces.0.distance(made.0) < 0.01 && faces.1.distance(made.1) < 0.01 && s.carried.is_none()
+            press(mut s, .Run("edit.undo"))
+            assert place_of(s, id) == was && !s.is_changed()
+            press(mut s, .Run("edit.redo"))
+            assert place_of(s, id) == n.position
+            press(mut s, .Run("edit.undo"))
+        }
+        // Escape puts it back, and the button does nothing more.
+        let g = s.gizmo().get()?
+        let a = seen_at(s, g.centre.add(math.DVec3.new(g.radius, 0.0, 0.0)))
+        let whole = s.scene.view.bounds_of([id])
+        press(mut s, .Down { x: a.0, y: a.1, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Move { x: a.0 + 90.0, y: a.1 + 20.0, mods: ui.Mods { shift: true } })
+        assert hint(s).contains("free") && s.scene.view.bounds_of([id]).0.distance(whole.0) > 1.0
+        press(mut s, .Back)
+        press(mut s, .Move { x: a.0 + 95.0, y: a.1 + 20.0, mods: ui.Mods {} })
+        press(mut s, .Up { x: a.0 + 95.0, y: a.1 + 20.0, left: 0.0, top: 0.0 })
+        assert !s.is_changed() && s.selected() == id && s.scene.view.bounds_of([id]).0.distance(whole.0) < 0.01
+
+        // The ring of the Rotate tool turns by steps of 15 degrees.
+        press(mut s, .Run("tool.rotate"))
+        assert is_on(s, "tool.rotate")
+        let r = s.gizmo().get()?
+        let before = s.project.doc.node(id).get()?.rotation
+        let from = seen_at(s, r.centre.add(math.DVec3.new(1.2 * r.radius, 0.0, 0.0)))
+        let to = seen_at(s, r.centre.add(math.DVec3.new(0.0, 1.2 * r.radius, 0.0)))
+        press(mut s, .Down { x: from.0, y: from.1, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Move { x: to.0, y: to.1, mods: ui.Mods {} })
+        press(mut s, .Up { x: to.0, y: to.1, left: 0.0, top: 0.0 })
+        assert s.history.undo_label() == "Rotate $laser" && (lab_core.to_degrees(lab_core.turn_between(s.project.doc.node(id).get()?.rotation, before)) - 90.0).abs() < 1e-6
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Back)
+        assert s.tool == .Select && s.selected() == id
+        // A locked part has no handles, and a drag then turns the view.
+        press(mut s, .Run("tool.ground"))
+        assert s.gizmo().is_none()
+    }
+}
+
+test "selected parts are dragged together" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with(["M1 · base", "HWP · base"])
+        run_action(mut s, "view.top")
+        run_action(mut s, "view.frame_all")
+        let one = s.selected()
+        let two = named(s, "HWP · base")
+        let was = (place_of(s, one), place_of(s, two))
+        let g = s.gizmo().get()?
+        let a = seen_at(s, g.centre.add(math.DVec3.new(g.radius, 0.0, 0.0)))
+        let b = seen_at(s, g.centre.add(math.DVec3.new(g.radius + 50.0, 0.0, 0.0)))
+        press(mut s, .Down { x: a.0, y: a.1, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Move { x: b.0, y: b.1, mods: ui.Mods {} })
+        press(mut s, .Up { x: b.0, y: b.1, left: 0.0, top: 0.0 })
+        let by = place_of(s, one).sub(was.0)
+        assert by.length() > 40.0 && place_of(s, two).sub(was.1).distance(by) < 1e-9
+        press(mut s, .Run("edit.undo"))
+        assert place_of(s, one) == was.0 && place_of(s, two) == was.1 && !s.is_changed()
+    }
+}
+
+test "two clicks measure a distance, in millimetres or inches" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let laser = "Laser (ECDL, 780 nm)"
+        let s = demo_with([laser.clone()])
+        run_action(mut s, "view.top")
+        run_action(mut s, "view.frame_all")
+        press(mut s, .Run("tool.measure"))
+        assert is_on(s, "tool.measure") && s.gizmo().is_none() && hint(s).starts_with("Click the first point")
+        let a = s.project.doc.world_pose(named(s, laser)).get()?.0
+        let b = s.project.doc.world_pose(named(s, "HWP")).get()?.0
+        for p in [a, b] {
+            let q = seen_at(s, p)
+            // The pointer is a little beside the part.
+            press(mut s, .Aim { x: q.0 + 3.0, y: q.1 - 3.0, mods: ui.Mods {} })
+            press(mut s, .Down { x: q.0 + 3.0, y: q.1 - 3.0, button: .Left, mods: ui.Mods {} })
+            press(mut s, .Up { x: q.0 + 3.0, y: q.1 - 3.0, left: 0.0, top: 0.0 })
+        }
+        assert s.measure.a == .Some(a) && !s.is_changed() && named(s, laser) == s.selected()
+        let far = lab_view.measure(a, s.measure.b.get()?)
+        assert hint(s) == "" && spoken(s).any({ x => x.contains("${lab_core.format_length(far, .Millimetre)} mm") })
+        press(mut s, .Run("unit.inch"))
+        assert spoken(s).any({ x => x.contains("${lab_core.format_length(far, .Inch)} in") })
+        // A click on bare steel finds the next hole.
+        press(mut s, .Down { x: 1.0, y: 1.0, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Up { x: 1.0, y: 1.0, left: 0.0, top: 0.0 })
+        assert s.measure.a.is_none()
+        press(mut s, .Back)
+        assert s.tool == .Select && s.selected() != 0
+        // Lengths are typed in inches too, and the project keeps millimetres.
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        assert saved_text(s, .Table(.Wide)) == "47.244"
+        press(mut s, .Type(.Table(.Wide), "48"))
+        press(mut s, .Commit)
+        press(mut s, .Run("unit.mm"))
+        assert saved_text(s, .Table(.Wide)) == "1219.2"
+    }
+}
+
+test "the library lists the real parts by group, and search finds them" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with([])
+        let all = library_panel(s.catalog, s.own, Filter { search: "", builtin: true }, [])
+        let parts = [r.id.clone() for r in all.0 if !r.title]
+        assert parts.len() == s.parts.defs.len() && all.1 == "${parts.len()} parts"
+        for id in parts { assert s.parts.get(id).is_some() }
+        assert [r.label.clone() for r in all.0 if r.title][0..3] == ["Posts", "Mounts", "Optics"]
+        let found = library_panel(s.catalog, s.own, Filter { search: "mirror", builtin: true }, ["optics"])
+        assert found.0.len() > 1 && found.0.len() < 30 && found.1.contains(" of ")
+        assert library_panel(s.catalog, s.own, Filter { search: "", builtin: true }, ["posts"]).0.len() < all.0.len()
+        assert library_panel(s.catalog, s.own, Filter { search: "", builtin: false }, []).0.len() == 0
+        press(mut s, .Run("library.find"))
+        assert s.layer == .Library && spoken(s).any({ x => x.starts_with("Posts, ") })
+        press(mut s, .Fold("posts"))
+        assert s.folded == ["posts"]
+        press(mut s, .Fold("posts"))
+        press(mut s, .Dismiss)
+        press(mut s, .Run("library.show_builtin"))
+        assert !is_on(s, "library.show_builtin") && spoken(s).any({ x => x.starts_with("The built-in parts are hidden") })
+    }
+}
+
+test "a part from the library is placed with its ghost" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo_with([])
+        run_action(mut s, "view.top")
+        run_action(mut s, "view.frame_all")
+        let n = s.project.doc.nodes.len()
+        let whole = s.scene.view.faces.len()
+        let table = s.project.doc.platforms[0].id
+        let pose = s.project.doc.platform_pose(table).get()?
+        let at = seen_at(s, pose.0.add(math.DVec3.new(-480.0, 330.0, 0.0)))
+        let none = ui.Mods {}
+        let holder = library_panel(s.catalog, s.own, Filter { search: "post holder", builtin: true }, []).0[1].id.clone()
+        // A click takes the part, the pointer moves its ghost, and the next click places it.
+        press(mut s, .Take(holder.clone()))
+        press(mut s, .Aim { x: at.0, y: at.1, mods: none })
+        s.show_tools()
+        assert s.placing == holder && s.ghost.is_some() && s.scene.view.faces.len() > whole && !s.is_changed() && hint(s).starts_with("In a hole")
+        press(mut s, .Aim { x: at.0, y: at.1, mods: ui.Mods { shift: true } })
+        assert hint(s) == "Free on the table"
+        press(mut s, .Down { x: at.0, y: at.1, button: .Left, mods: none })
+        press(mut s, .Up { x: at.0, y: at.1, left: 0.0, top: 0.0 })
+        let id = s.selected()
+        assert s.project.doc.nodes.len() == n + 1 && s.placing == "" && s.project.doc.node(id).get()?.part == holder && s.project.doc.node(id).get()?.attach is .Hole { .. }
+        assert s.history.undo_label() == "Add ${s.name_of(id)}"
+        // A post dropped on it stands in its bore.
+        let post = library_panel(s.catalog, s.own, Filter { search: "optical post", builtin: true }, []).0[1].id.clone()
+        let bore = seen_at(s, s.project.doc.world_pose(id).get()?.0)
+        press(mut s, .Drag(post.clone()))
+        press(mut s, .Aim { x: bore.0, y: bore.1, mods: none })
+        press(mut s, .DropPart { x: bore.0, y: bore.1 })
+        assert s.project.doc.nodes.len() == n + 2 && s.project.doc.node(s.selected()).get()?.parent == .Node(id)
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.nodes.len() == n && !s.is_changed()
+        // Escape, or letting go outside the picture, adds nothing.
+        press(mut s, .Take(holder.clone()))
+        press(mut s, .Aim { x: at.0, y: at.1, mods: none })
+        press(mut s, .Back)
+        assert s.placing == "" && !s.is_changed()
+        press(mut s, .Drag(holder.clone()))
+        press(mut s, .DropPart { x: -50.0, y: 20.0 })
+        assert s.placing == "" && !s.is_changed()
+        // A laser that would shine too low gets a riser, as one step.
+        let risen: u64 = 0
+        for d in s.parts.defs.clone() {
+            if !d.category.starts_with("lasers/") { continue }
+            press(mut s, .Take(d.id.clone()))
+            press(mut s, .Aim { x: at.0, y: at.1, mods: none })
+            press(mut s, .DropPart { x: at.0, y: at.1 })
+            let laser = s.project.doc.node(s.selected()).get()?.to_owned()
+            let out = math.DVec3.ZERO
+            for o in d.optical_ports { if o.kind == "source" { out = o.frame.origin } }
+            let pose = s.project.doc.world_pose(laser.id).get()?
+            let high = pose.0.add(pose.1.mul_vec3(out)).z - s.project.doc.platform_pose(table).get()?.0.z
+            if s.project.doc.nodes.len() == n + 2 { risen += 1; assert (high - lab_view.BEAM_HEIGHT).abs() < 0.01 && s.history.undo_label().ends_with("on a riser") } else { assert high >= lab_view.BEAM_HEIGHT - 0.51 }
+            press(mut s, .Run("edit.undo"))
+            assert !s.is_changed()
+        }
+        assert risen > 0
+    }
+}
+
+test "the split view has a camera for each half, and the pointer works in the one it is in" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Run("view.split"))
+        assert is_on(s, "view.split") && !s.camera_of(0).flat && s.camera_of(1).flat
+        let p = s.picture_place()
+        let half = p.2.to_f64() / 2.0
+        assert s.size().width == half
+        let laser = named(s, "Laser (ECDL, 780 nm)")
+        let at = (s.project.doc.world_pose(laser).get()?).0.add(math.DVec3.new(0.0, 0.0, 60.0))
+        // A click in either half selects the part that is drawn there.
+        for i in 0..2u64 {
+            select(mut s, 0)
+            let q = s.camera_of(i).place(at, s.size()).get()?
+            let x = q.x + half * i.to_f64()
+            press(mut s, .Down { x, y: q.y, button: .Left, mods: ui.Mods {} })
+            press(mut s, .Up { x, y: q.y, left: 0.0, top: 0.0 })
+            assert s.half == i && s.selected() == laser
+        }
+        // The wheel and a drag move only their own half.
+        let left = s.camera_of(0)
+        let right = s.camera_of(1)
+        press(mut s, .Wheel { up: 120.0, x: half + 50.0, y: 50.0 })
+        assert s.camera_of(0) == left && s.camera_of(1).distance < right.distance
+        let above = s.camera_of(1)
+        press(mut s, .Down { x: 20.0, y: 20.0, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Move { x: half + 60.0, y: 60.0, mods: ui.Mods {} })
+        press(mut s, .Up { x: half + 60.0, y: 60.0, left: 0.0, top: 0.0 })
+        assert s.camera_of(0).turn != left.turn && s.camera_of(1) == above
+        // Top goes on from the right half, 3D from the left one.
+        let was = picture_stamp(s, 100, 100)
+        press(mut s, .Half(1))
+        assert s.half == 1 && picture_stamp(s, 100, 100) != was
+        press(mut s, .Run("view.top"))
+        assert !s.split && s.half == 0 && s.camera == above
+        assert s.size().width == half * 2.0
+    }
+    let out: Vec<u8> = []
+    join_halves([1, 1, 1, 1, 2, 2, 2, 2], [3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6], 3, 2, mut out)
+    assert out == [1, 1, 1, 1, 3, 3, 3, 3, 4, 4, 4, 4, 2, 2, 2, 2, 5, 5, 5, 5, 6, 6, 6, 6]
+}
+
+test "typed places, the slide and the tree of joints work in the properties" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let laser = named(s, "Laser (ECDL, 780 nm)")
+        press(mut s, .Pick(laser))
+        press(mut s, .Type(.X, "123.4"))
+        press(mut s, .Commit)
+        assert saved_text(s, .X) == "123.4" && s.project.doc.node(laser).get()?.attach == .Free
+        press(mut s, .Run("edit.undo"))
+        assert saved_text(s, .X) != "123.4" && !s.is_changed()
+        press(mut s, .Run("edit.redo"))
+        assert saved_text(s, .X) == "123.4"
+        // A joint shows the tree; its menu switches it off and takes it away.
+        let m1 = named(s, "M1")
+        for i in 0..s.project.doc.nodes.len() { if s.project.doc.nodes[i].id == m1 { s.project.doc.nodes[i].parent = .Node(laser); s.project.doc.nodes[i].attach = .Joint { joint: lab_core.Joint { kind: .Revolute } } } }
+        press(mut s, .Pick(m1))
+        assert spoken(s).any({ x => x.contains("M1, Revolute") })
+        press(mut s, .Relation { node: m1, x: 5.0, y: 5.0 })
+        assert layer_rows(s) == ["relation.suppress", "relation.delete"] && label_of(s, "relation.suppress") == "Suppress"
+        press(mut s, .Run("relation.suppress"))
+        assert label_of(s, "relation.suppress") == "Unsuppress"
+        press(mut s, .Run("relation.delete"))
+        assert lab_mates.relations(s.project.doc, m1).len() == 0
+        press(mut s, .Run("edit.undo"))
+        assert lab_mates.relations(s.project.doc, m1).len() == 2
+        press(mut s, .Relation { node: laser, x: 5.0, y: 5.0 })
+        assert s.selected() == laser && s.layer == .None
+    }
+}
+
+test "a press on a row of the scene list selects it, and a double click shows it" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        // The rows are 28 points high; the laser is the second one, M1 base the third.
+        for y in [234.0f32, 262.0] {
+            for e in [ui.Input.Move { x: 100.0, y }, .Down { x: 100.0, y }, .Up { x: 100.0, y }] {
+                w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+                w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            }
+            assert s.selected() == named(s, if y < 240.0 { "Laser (ECDL, 780 nm)" } else { "M1 · base" })
+        }
+        // The eye at the end of the row under the pointer hides that part and selects nothing else.
+        for e in [ui.Input.Move { x: 100.0, y: 234.0 }, .Move { x: 184.0, y: 234.0 }, .Down { x: 184.0, y: 234.0 }, .Up { x: 184.0, y: 234.0 }] {
+            w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+            w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+        assert s.veil.hidden == [named(s, "Laser (ECDL, 780 nm)")] && s.selected() == named(s, "M1 · base")
+    }
+}
+
+test "a click or a drag on a row of the library takes the part to the picture" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        show_tab(mut s, "library")
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let count = s.project.doc.nodes.len()
+        let feed: Vec<ui.Input> = [.Move { x: 100.0, y: 306.0 }, .Down { x: 100.0, y: 306.0 }, .Up { x: 100.0, y: 306.0 }]
+        for e in feed { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.placing == "thorlabs:BA1"
+        // A second click puts it away; a drag puts it on the table.
+        for e in feed { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.placing == ""
+        let pull: Vec<ui.Input> = [.Down { x: 100.0, y: 306.0 }, .Move { x: 200.0, y: 320.0 }, .Move { x: 660.0, y: 420.0 }, .Move { x: 670.0, y: 420.0 }, .Up { x: 670.0, y: 420.0 }]
+        for e in pull { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.project.doc.nodes.len() == count + 1 && s.placing == ""
+    }
+}
+
+test "focus mode clears a window that is open" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.window_w = 1440.0
+        s.window_h = 860.0
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        for full in [false, true, false] {
+            s.focus = full
+            w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let words: Vec<str> = [w.a11y.speak(n.id) for n in w.a11y.update.nodes]
+            assert words.any({ x => x.starts_with("Exit focus") }) == full
+            w.input_with(mut s, ui.Input.Key { key: .F { n: 11 }, mods: ui.Mods {} }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+            assert s.focus != full
+        }
+    }
+}
+
+test "after Enter in a field the keys work on the project again" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.window_w = 1440.0
+        s.window_h = 860.0
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        select(mut s, named(s, "Laser (ECDL, 780 nm)"))
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let was = saved_text(s, .X)
+        let ctrl = ui.Mods { cmd: true }
+        let feed: Vec<ui.Input> = [.Move { x: 1390.0, y: 285.0 }, .Down { x: 1390.0, y: 285.0 }, .Up { x: 1390.0, y: 285.0 }, .Key { key: .Char { ch: 'a' }, mods: ctrl }, .Commit { text: "33.5", composed: false }, .Key { key: .Enter, mods: ui.Mods {} }]
+        for e in feed { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert saved_text(s, .X) == "33.5" && s.is_changed()
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'z' }, mods: ctrl }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+        assert saved_text(s, .X) == was && !s.is_changed()
+    }
+}
+
+test "a slow picture gets coarser while it moves, but not below half" {
+    let k: f32 = 1.0
+    for i in 0..20u64 { k = lab_render.next_fine(k, 20000000) }
+    assert k == 0.5 && lab_render.next_fine(k, 8000000) == 0.5
+    for i in 0..20u64 { k = lab_render.next_fine(k, 1000000) }
+    assert k == 1.0
+}
+
+test "a click on a tile of the large library takes the part, and a click in the picture puts it down" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.window_w = 1440.0
+        s.window_h = 860.0
+        press(mut s, .Run("library.open"))
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let count = s.project.doc.nodes.len()
+        for at in [(224.0f32, 266.0f32), (640.0, 480.0)] {
+            for e in [ui.Input.Move { x: at.0, y: at.1 }, .Down { x: at.0, y: at.1 }, .Up { x: at.0, y: at.1 }] {
+                w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+                w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            }
+        }
+        assert s.project.doc.nodes.len() == count + 1 && s.placing == ""
+    }
+}
+
+test "every action has a button that works, and the 2D symbol of a part is chosen from a list" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        for a in s.actions { assert has_button(a.id) }
+        for f in lab_live.features() { if f.area.starts_with("App action") { assert has_button(f.id) } }
+        let m1 = named(s, "M1")
+        press(mut s, .Row(m1, ui.Mods {}))
+        press(mut s, .Run("node.symbols"))
+        let rows = layer_rows(s)
+        assert rows.len() == s.all.len() + 2 && rows[1] == "node.symbol2d.None" && label_of(s, rows[0]) == "Auto"
+        assert s.menu.highlighted is .Some(0) && s.slid[4] == 0.0 && spoken(s).any { x => x.starts_with("Auto") }
+        // The last one is far below: the list moves with the keys.
+        press(mut s, .Go(.Last))
+        assert s.slid[4] > 28.0 && spoken(s).any { x => x.starts_with(s.all[s.all.len() - 1].name) }
+        press(mut s, .Run("node.symbol2d.${s.all[3].name}"))
+        assert s.layer == .None && s.project.doc.node(m1) is .Some(n) && n.symbol_2d == .Some(s.all[3].id.clone()) && s.history.undo_label() == "Set 2D symbol"
+        press(mut s, .Run("node.symbols"))
+        assert s.menu.highlighted is .Some(5)
+        press(mut s, .Run("node.symbol2d.Auto"))
+        assert s.project.doc.node(m1) is .Some(q) && q.symbol_2d.is_none()
+    }
+}
+
+test "a long scene list makes the rows that are seen only, and the keys keep the selected one in sight" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let first = demo()
+        let s = State.new(lab_view.big_room(first.parts, 200), first.parts.clone())
+        s.resized(1440.0, 700.0)
+        let lines = scene_lines(s)
+        let last = lines[lines.len() - 1].node
+        let seen: u64 = 0
+        for x in spoken(s) { if x.contains("list item") { seen += 1 } }
+        assert lines.len() > 40 && seen > 10 && seen < lines.len()
+        for l in lines { if l.node != 0 { press(mut s, .Row(l.node, ui.Mods {})); break } }
+        assert s.slid[3] == 0.0
+        for i in 0..60 { s.walk(true) }
+        let name = s.name_of(s.selected())
+        assert s.slid[3] > 600.0 && spoken(s).any { x => x.starts_with(name) && x.contains("list item, selected") }
+        for i in 0..60 { s.walk(false) }
+        assert s.slid[3] < 60.0 && last != s.selected()
+        press(mut s, .Filter("detector"))
+        assert s.slid[3] == 0.0
+    }
+}

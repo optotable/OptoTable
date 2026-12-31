@@ -1,0 +1,77 @@
+/// Walls that follow the pointer: with the room selected, a drag moves one wall along its own direction.
+/// LabSetup v0.0.27 has only the numbers of the corners for this.
+namespace lab_app
+
+/// Walls move in steps of this, in mm; Alt leaves them free.
+priv const WALL_STEP: f64 = 10.0
+
+/// A wall in the hand: where it was taken, the way it faces, how far it is now and the room that this makes.
+pub struct WallDrag { wall: u64, from: math.DVec3, look: math.DVec2, by: f64 = 0.0, room: Option<lab_core.Room> = .None, told: bool = false }
+
+/// A press on a wall of the selected room.
+fn State.wall_down(mut s: State, x: f64, y: f64) -> bool {
+    if !s.room_on() || s.shown != .Space || s.placing != "" || s.wizard.is_some() || !(s.tool is .Select | .Move) { return false }
+    let at = math.DVec2.new(x, y)
+    if s.hit(x, y) != .Some(.Room) { return false }
+    let .Some(w) = lab_render.pick_wall(s.scene.view, s.camera, s.size(), at) else { return false }
+    let r = s.ray(x, y)
+    s.walling = .Some(WallDrag { wall: w.0, from: r.from.add(r.dir.scale(w.1)), look: lab_geom.outward_normal(s.project.doc.room.outline, w.0) })
+    true
+}
+
+/// How far along a line the point is that is nearest to the ray; none when the ray runs along the line.
+fn along_line(from: math.DVec3, dir: math.DVec3, r: lab_mates.Ray) -> Option<f64> {
+    let d = r.dir.normalize_or_zero()
+    let b = d.dot(dir)
+    let den = 1.0 - b * b
+    if den < 0.01 { return .None }
+    let w = from.sub(r.from)
+    .Some((b * d.dot(w) - dir.dot(w)) / den)
+}
+
+fn State.wall_move(mut s: State, x: f64, y: f64, free: bool) {
+    let .Some(g) = std.mem.replace(mut s.walling, .None) else { return }
+    let far = along_line(g.from, g.look.extend(0.0), s.ray(x, y)) ?? g.by
+    let by = if free { far } else { (far / WALL_STEP).round() * WALL_STEP }
+    if by != g.by {
+        let old = s.project.doc.room.clone()
+        // A room that cannot be leaves the last one.
+        if (try old.with_wall_moved(g.wall, by)).ok() is .Some(n) {
+            g.by = by
+            s.project.doc.room = n.0.clone()
+            g.room = .Some(n.0)
+            s.build()
+            s.project.doc.room = move old
+        }
+    }
+    s.walling = .Some(move g)
+}
+
+/// One step of a wall that goes to and fro without a pointer, for measurements.
+pub fn State.wall_round(mut s: State, n: u64) {
+    let size = s.size()
+    if s.walling.is_none() { s.walling = .Some(WallDrag { wall: 2, from: math.DVec3.new(0.0, s.project.doc.room.outline[2].y, 1500.0), look: lab_geom.outward_normal(s.project.doc.room.outline, 2) }) }
+    s.wall_move(size.width * (0.5 + 0.1 * std.f64.sin_cos(n.to_f64() * 0.1).0), size.height * 0.2, true)
+}
+
+/// The pointer lets go: one edit, one undo step.
+fn State.wall_up(mut s: State) {
+    let .Some(g) = std.mem.replace(mut s.walling, .None) else { return }
+    if g.room.is_none() { return }
+    if g.by == 0.0 { s.build(); return }
+    try { let c = lab_core.move_wall(s.project.doc, g.wall, g.by)?; if !s.change(move c) { s.build() } } catch { lab_core.CommandError { text } => { s.trouble(text); s.build() } }
+}
+
+/// Puts the wall back. False when none was in the hand.
+fn State.wall_back(mut s: State) -> bool {
+    let .Some(g) = std.mem.replace(mut s.walling, .None) else { return false }
+    if g.room.is_some() { s.build(); s.message = "Not moved." }
+    true
+}
+
+fn State.wall_hint(s: State) -> str {
+    let .Some(g) = s.walling else { return "" }
+    let .Some(r) = g.room else { return "" }
+    let b = lab_geom.bounds(r.outline)
+    "Wall ${g.wall + 1}  ${if g.by > 0.0 { "+" } else { "" }}${s.long(g.by)}  ·  room ${s.long(b.1.x - b.0.x)} × ${s.long(b.1.y - b.0.y)}  (Alt: no snap · Esc: back)"
+}

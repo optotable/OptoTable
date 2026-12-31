@@ -1,0 +1,288 @@
+/// The library over the window: tiles or rows with pictures, the user's lists and the filters; the menu of a part;
+/// and bundles, which are saved from the selection.
+namespace lab_app
+
+/// What can be done in the library.
+pub enum LibraryStep {
+    Grid(bool)
+    /// To the next list, group or vendor, or with `true` to the one before.
+    List(bool)
+    Group(bool)
+    Vendor(bool)
+    Units(u64)
+    Hidden
+    /// Asks for the name of a new list, which gets this part, or of a bundle.
+    New(str)
+    Rename(str)
+    Name(str)
+    Named
+    NoName
+    DeleteList
+    /// The right-click menu of a part or bundle at a place in the window.
+    Menu(str, f32, f32)
+    /// Hides a part, or shows it again.
+    Hide(str)
+    /// Puts a part in a list, or takes it out of the one that is shown.
+    Add(str, str)
+    Remove(str)
+    Connectors(str)
+    AskDelete(str)
+    DeleteBundle
+}
+
+/// What the name field in the library is for.
+@derive(Eq)
+pub enum Naming { None, List(str), SaveBundle, RenameBundle(str) }
+
+pub fn next_of(all: Vec<str>, now: str, back: bool) -> str {
+    let i = all.find_index({ x => x == now }) ?? 0
+    all[(i + (if back { all.len() - 1 } else { 1 })) % all.len()].clone()
+}
+
+pub fn library_step(mut s: State, move m: LibraryStep) needs { std.sys.Fs } {
+    let save = true
+    match move m {
+        .Grid(on) => { s.own.rows = !on; s.slid[1] = 0.0 }
+        .List(back) => { let all: Vec<str> = [""]; for l in s.own.libraries { all.push(l.name.clone()) }; s.own.active = next_of(all, s.own.active, back); s.slid = [0.0, 0.0, s.slid[2], s.slid[3], s.slid[4]] }
+        .Group(back) => { let all: Vec<str> = [""]; for g in GROUPS { all.push(g.0.clone()) }; s.lib.group = next_of(all, s.lib.group, back); s.slid[1] = 0.0; save = false }
+        .Vendor(back) => {
+            // "*" stands for every vendor.
+            let all: Vec<str> = ["*"]
+            all.append_move(vendors(s.catalog, s.own, s.lib))
+            let next = next_of(all, s.lib.vendor ?? "*", back)
+            s.lib.vendor = if next == "*" { .None } else { .Some(next) }
+            s.slid[1] = 0.0
+            save = false
+        }
+        .Units(u) => { s.lib.units = u; s.slid[1] = 0.0; save = false }
+        .Hidden => { s.lib.hidden = !s.lib.hidden; save = false }
+        .New(part) => { s.naming = .List(part); s.name_text = ""; s.part_menu = .None; s.layer = .Library; save = false }
+        .Rename(name) => { s.naming = .RenameBundle(name.clone()); s.name_text = name; s.part_menu = .None; s.layer = .Library; save = false }
+        .Name(text) => { s.name_text = text; save = false }
+        .NoName => { s.naming = .None; save = false }
+        .Named => { s.give_name() }
+        .DeleteList => { s.own.libraries.retain({ l => l.name != s.own.active }); s.own.active = "" }
+        .Menu(id, x, y) => { s.part_menu = .Some((id, x, y)); save = false }
+        .Hide(id) => { s.part_menu = .None; if s.own.hidden.contains(id) { s.own.hidden.retain({ h => h != id }) } else { s.own.hidden.push(id) } }
+        .Add(list, id) => { s.part_menu = .None; s.own.add_to(list, [id.clone()]) }
+        .Remove(id) => { s.part_menu = .None; for i in 0..s.own.libraries.len() { if s.own.libraries[i].name == s.own.active { s.own.libraries[i].parts.retain({ p => p != id }) } } }
+        .Connectors(id) => { s.part_menu = .None; s.define_connectors(id); save = false }
+        .AskDelete(name) => { s.part_menu = .None; s.layer = .DropBundle(name); save = false }
+        .DeleteBundle => { if s.layer is .DropBundle(b) { let name = b.clone(); s.own.bundles.retain({ x => x.name != name }); s.forget_picture("$BUNDLE$name") }; s.layer = .Library }
+    }
+    if save { s.save_lists() }
+}
+
+/// Writes the user's lists and bundles.
+pub fn State.save_lists(mut s: State) needs { std.sys.Fs } {
+    if s.folders.library == "" { return }
+    try { lab_catalog.save_own(s.folders.library, s.own)? } catch { lab_catalog.StoreError { text } => s.trouble(text) }
+}
+
+/// The name in the field is taken, with a number behind it when there is one like it.
+fn State.give_name(mut s: State) needs { std.sys.Fs } {
+    let what = std.mem.replace(mut s.naming, .None)
+    match move what {
+        .List(part) => {
+            let name = lab_catalog.free_name([l.name.clone() for l in s.own.libraries], s.name_text)
+            if name == "" { return }
+            s.own.add_to(name, [])
+            if part != "" { s.own.add_to(name, [part.clone()]) }
+            s.own.active = name
+        }
+        .SaveBundle => { let name = s.name_text.clone(); keep_bundle(mut s, name) }
+        .RenameBundle(old) => {
+            let name = lab_catalog.free_name([b.name.clone() for b in s.own.bundles if b.name != old], s.name_text)
+            if name == "" { return }
+            for i in 0..s.own.bundles.len() { if s.own.bundles[i].name == old { s.own.bundles[i].name = name.clone() } }
+            s.forget_picture("$BUNDLE$old")
+            s.forget_picture("$BUNDLE$name")
+        }
+        .None => {}
+    }
+}
+
+/// "Save Selection as Bundle…": opens the library at the field for its name.
+pub fn name_bundle(mut s: State) {
+    if s.selected() == 0 { s.say("Select a part to save as a bundle"); return }
+    s.name_text = lab_catalog.bundle_name(s.project.doc, s.picked)
+    s.naming = .SaveBundle
+    s.layer = .Library
+}
+
+/// Keeps the selected stacks as a bundle with this name.
+pub fn keep_bundle(mut s: State, wish: str) needs { std.sys.Fs } {
+    let name = lab_catalog.free_name([b.name.clone() for b in s.own.bundles], wish)
+    if name == "" { return }
+    let .Some(b) = lab_catalog.save_bundle(s.project.doc, s.picked, name) else { return }
+    s.own.bundles.push(b)
+    s.forget_picture("$BUNDLE$name")
+    s.save_lists()
+    s.say("Saved bundle $name")
+}
+
+/// The field for the name of a list or bundle.
+pub fn name_field() -> ui.Id { ui.key("root").child("library layer").child("place").child("library").child("bar").child("name") }
+
+// ---- the window ----
+
+/// The tiles stand in lines of so many, each group on a new line: the first row of each line, and the one after its last.
+pub fn tile_lines(rows: [LibraryRow], columns: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < rows.len {
+        let end = i + 1
+        if !rows[i].title { while end < rows.len && end - i < columns && !rows[end].title { end += 1 } }
+        out.push((i, end))
+        i = end
+    }
+    move out
+}
+
+pub fn small_step(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, text: str, w: f32, size: f32, move back: Msg, move next: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+        lab_widgets.round_button(mut v, "back", "chevron-left", "Previous", t, 22.0, 12.0, true, move back)
+        v.row("words", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, text, ui.Font.sized(size, lab_widgets.REGULAR), w), size, lab_widgets.REGULAR, if size > 12.0 { t.text } else { t.soft }) }
+        lab_widgets.round_button(mut v, "next", "chevron-right", "Next", t, 22.0, 12.0, true, move next)
+    }
+}
+
+/// A flat button of the library: its words on a soft plate, blue when it is on.
+pub fn flat_button(mut v: ui.View<Msg>, key: str, label: str, t: lab_widgets.Look, on: bool, ready: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { t.accent } else { t.control }), hover_bg: if !ready || on { .None } else { .Some(t.control_hover) }, radius: 6.0 })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(24.0), align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "label", label, 11.0, lab_widgets.SEMIBOLD, if on { t.on_accent } else if ready { t.text } else { t.faint }) }
+    v.describe_label(label)
+    lab_widgets.act(mut v, ready, on, "", move msg)
+}
+
+pub fn library_menu(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let w = s.window_w * 0.8
+    let h = s.window_h * 0.8
+    // While a part follows the pointer the library stands beside the window, so that the pointer stays its own.
+    let away = s.placing != ""
+    let look = if away { v.style(ui.Style { overlay: true, blocks_input: false }) } else { v.style(ui.Style { overlay: true, blocks_input: true }) }
+    v.stack("library layer", ui.Box { style: look, w: .Fill, h: .Fill }) { mut v =>
+        if !away { v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()) }), w: .Fill, h: .Fill }); v.on_click(.Dismiss); v.decorative() }
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: s.window_w * (if away { 1.5 } else { 0.1 }), top: s.window_h * 0.1 } }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 6.0, border_w: t.line, border: .Some(t.panel_border), pad: ui.Insets.all(12.0), shadow_blur: 24.0, shadow_alpha: 0.5 })
+            v.col("library", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                if !away { v.key(.Escape, ui.Mods {}, .Dismiss) }
+                let list = s.library_rows()
+                v.row("top", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                    lab_widgets.search_box(mut v, "search", "Search…  ( , = or   + = and )", s.lib.search, t, .Fill, 32.0, false) { move x => .LibraryFilter(move x) }
+                    v.on_key(.Escape, ui.Mods {}, .Dismiss)
+                    lab_widgets.choice(mut v, "view", t, [("set.library.grid", "Grid"), ("set.library.list", "List")], if s.own.rows { "set.library.list" } else { "set.library.grid" }, 48.0) { x => .Run(x.clone()) }
+                    lab_widgets.ink_text(mut v, "count", list.1, 11.0, lab_widgets.REGULAR, t.soft)
+                }
+                library_bar(s, mut v, t)
+                if list.0.len() == 0 { lab_widgets.ink_text(mut v, "none", if s.lib.group != "" || s.lib.vendor.is_some() || s.lib.units != 0 { "No parts match the filters." } else if s.lib.search == "" { "No imported parts yet. Use Import STEP… (or drop .step files here)." } else { "No imported parts match." }, 11.0, lab_widgets.REGULAR, t.faint) }
+                let room = w - 24.0
+                let high = h - 24.0 - 32.0 - 28.0 - 16.0
+                if s.own.rows { lab_widgets.long_list(mut v, "list", t, room, high, [if r.title { 28.0 } else { 44.0 } for r in list.0], s.slid[1], { y => .Slid(1, y) }) { mut v, i => wide_row(s, mut v, t, list.0[i], room - 8.0) } } else {
+                    let lines = tile_lines(list.0, columns_of(room))
+                    lab_widgets.long_list(mut v, "list", t, room, high, [if list.0[l.0].title { 28.0 } else { 148.0 } for l in lines], s.slid[1], { y => .Slid(1, y) }) { mut v, i =>
+                        let l = lines[i]
+                        if list.0[l.0].title { group_row(mut v, t, list.0[l.0], room - 16.0) } else { v.row("line ${list.0[l.0].id}", ui.Box { w: .Fixed(room), h: .Fixed(148.0), gap: 8.0, pad: ui.Insets { left: 8.0 } }) { mut v => for k in l.0..l.1 { tile(s, mut v, t, list.0[k]) } } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The lists and the filters, or the field for a name.
+priv fn library_bar(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    v.row("bar", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+        if s.naming != .None {
+            lab_widgets.search_box(mut v, "name", if s.naming is .List(_) { "Library name, then Enter" } else { "Bundle name, then Enter" }, s.name_text, t, .Fixed(240.0), 28.0, false) { move x => .Lib(.Name(move x)) }
+            v.on_key(.Enter, ui.Mods {}, .Lib(.Named))
+            v.on_key(.Escape, ui.Mods {}, .Lib(.NoName))
+            flat_button(mut v, "named", "Save", t, true, s.name_text.trim() != "", .Lib(.Named))
+        } else {
+            small_step(mut v, "lists", t, "Library: ${if s.own.active == "" { "Default" } else { s.own.active.clone() }}", 160.0, 13.0, .Lib(.List(true)), .Lib(.List(false)))
+            flat_button(mut v, "new", "New library…", t, false, true, .Lib(.New("")))
+            flat_button(mut v, "catalog", "Catalog…", t, false, true, .Run("catalog.open"))
+            if s.own.active != "" { flat_button(mut v, "delete", "Delete", t, false, true, .Lib(.DeleteList)) }
+        }
+        v.spacer("free", .Fill, .Fixed(1.0))
+        let group = "All"
+        for g in GROUPS { if g.0 == s.lib.group { group = g.1.clone() } }
+        small_step(mut v, "group", t, "Type: $group", 110.0, 11.0, .Lib(.Group(true)), .Lib(.Group(false)))
+        small_step(mut v, "vendor", t, "Vendor: ${if s.lib.vendor is .Some(x) { if x == "" { "Generic" } else { x } } else { "All" }}", 110.0, 11.0, .Lib(.Vendor(true)), .Lib(.Vendor(false)))
+        lab_widgets.choice(mut v, "units", t, [("set.library.units.0", "All"), ("set.library.units.1", "Metric"), ("set.library.units.2", "Inch")], "set.library.units.${s.lib.units}", 48.0) { x => .Run(x.clone()) }
+        flat_button(mut v, "hidden", "Hidden", t, s.lib.hidden, true, .Lib(.Hidden))
+    }
+}
+
+/// How many tiles stand side by side.
+pub fn columns_of(room: f32) -> u64 { let n = ((room - 8.0) / 128.0).to_u64(); if n == 0 { 1 } else { n } }
+
+priv fn tile(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, r: LibraryRow) {
+    let st = v.style(ui.Style { bg: .Some(t.control), hover_bg: .Some(t.control_hover), radius: 6.0 })
+    v.col("t ${r.id}", ui.Box { style: st, w: .Fixed(120.0), h: .Fixed(140.0), align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        small_picture(s, mut v, t, r, 100.0, 90.0, 28.0)
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        let main = if r.detail == "" { r.label.clone() } else { r.detail.clone() }
+        lab_widgets.ink_text(mut v, "number", lab_widgets.cut(mut v, main, ui.Font.sized(11.0, lab_widgets.SEMIBOLD), 108.0), 11.0, lab_widgets.SEMIBOLD, if r.hidden { t.faint } else { t.text })
+        if r.detail != "" && r.label != r.detail { lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.label, ui.Font.sized(10.0, lab_widgets.REGULAR), 108.0), 10.0, lab_widgets.REGULAR, t.soft) }
+    }
+    carry_out(s, mut v, r)
+}
+
+priv fn wide_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, r: LibraryRow, w: f32) {
+    if r.title { group_row(mut v, t, r, w); return }
+    v.row("w ${r.id}", ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.control_hover), radius: 6.0 }), w: .Fixed(w), h: .Fixed(44.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+        small_picture(s, mut v, t, r, 40.0, 40.0, 16.0)
+        lab_widgets.ink_text(mut v, "number", if r.detail == "" { r.label } else { r.detail }, 13.0, lab_widgets.SEMIBOLD, if r.hidden { t.faint } else { t.text })
+        if r.detail != "" { lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.label, lab_widgets.caption(), w * 0.4), 11.0, lab_widgets.REGULAR, t.soft) }
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "info", lab_widgets.cut(mut v, r.info, lab_widgets.caption(), w * 0.4), 11.0, lab_widgets.REGULAR, t.faint)
+    }
+    carry_out(s, mut v, r)
+}
+
+/// The rows of the menu of a part or bundle; an empty text is a line.
+pub fn part_rows(s: State, id: str) -> Vec<(str, LibraryStep)> {
+    if id.starts_with(BUNDLE) { let b = id[BUNDLE.len()..].clone(); return [("Rename…", LibraryStep.Rename(b.clone())), ("Delete Bundle", .AskDelete(b))] }
+    let out: Vec<(str, LibraryStep)> = [(if s.own.hidden.contains(id) { "Show in library" } else { "Hide from library" }, .Hide(id.clone()))]
+    for l in s.own.libraries { if !l.parts.contains(id) { out.push(("Add to \"${l.name}\"", .Add(l.name.clone(), id.clone()))) } }
+    out.push(("Add to new library…", .New(id.clone())))
+    if s.own.active != "" { out.push(("Remove from \"${s.own.active}\"", .Remove(id.clone()))) }
+    out.push(("", .Hidden))
+    out.push(("Edit connectors…", .Connectors(id.clone())))
+    move out
+}
+
+pub fn part_menu(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Some(m) = s.part_menu else { return }
+    let rows = part_rows(s, m.0)
+    let h: f32 = 8.0
+    for r in rows { h += if r.0 == "" { 9.0 } else { 28.0 } }
+    v.stack("part menu layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: m.1.min(s.window_w - 204.0).max(0.0), top: m.2.min(s.window_h - h - 4.0).max(0.0) } }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 8.0, border_w: t.line, border: .Some(t.panel_border), pad: ui.Insets.all(4.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.35 })
+            v.col("menu", ui.Box { style: st, w: .Fixed(200.0), h: .Hug }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                for i in 0..rows.len() {
+                    if rows[i].0 == "" { v.col("r$i", ui.Box { h: .Fixed(9.0), pad: ui.Insets.xy(8.0, 4.0) }) { mut v => lab_widgets.line_h(mut v, "line", t) }; continue }
+                    v.row("r$i", ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.accent_soft), radius: 5.0 }), w: .Fixed(192.0), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "label", lab_widgets.cut(mut v, rows[i].0, ui.Font.sized(13.0, lab_widgets.REGULAR), 172.0), 13.0, lab_widgets.REGULAR, t.text) }
+                    v.describe_label(rows[i].0)
+                    v.on_click(.Lib(rows[i].1.clone()))
+                }
+            }
+        }
+    }
+}
+
+pub fn drop_bundle_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .DropBundle(name) = s.layer else { return }
+    sheet(mut v, t, 420.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Delete bundle?", 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.wrapped(mut v, "why", "\"$name\" is removed from the library. Placed copies stay in their projects.", 376.0, t.soft)
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }) { mut v => lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Run("set.library.show")); lab_widgets.pill(mut v, "delete", "Delete", t, true, 2, .Lib(.DeleteBundle)) }
+    }
+}

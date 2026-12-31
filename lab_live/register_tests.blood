@@ -1,0 +1,27 @@
+namespace lab_live
+
+test "the register is sound" {
+    let all = features()
+    let ids: Vec<str> = [f.id.clone() for f in all]
+    ids.sort()
+    for i in 1..ids.len() { assert ids[i] != ids[i - 1] }
+    for f in all {
+        assert f.title != "" && f.area != "" && f.source.starts_with("crates/") && f.function.starts_with("lab_")
+        // A working function names its test; a planned one has none.
+        assert (f.state == .Working) == f.proof.contains(": ")
+    }
+    let actions: Vec<str> = [f.id.clone() for f in all if f.area.starts_with("App action: ")]
+    let commands: Vec<str> = [f.id.clone() for f in all if f.area == "Edit command"]
+    let tools: Vec<str> = [f.id.clone() for f in all if f.area.starts_with("Live command: ")]
+    assert actions.len() == 86 && commands.len() == 26 && tools.len() == 55
+    assert feature("command.add_node").is_some() && feature("no.such.id").is_none()
+}
+
+test "search ranks titles as LabSetup does" {
+    assert search("").len() == 86
+    assert search("top")[0].id == "view.top"
+    assert search("save")[0].id == "file.save"
+    let hits = search("sel")
+    assert hits[0].id == "tool.select" && hits[1].id == "selection.delete"
+    assert search("zzzq").len() == 0
+}

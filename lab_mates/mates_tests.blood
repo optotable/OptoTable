@@ -1,0 +1,86 @@
+namespace lab_mates
+
+priv fn up(z: f64, dir: f64) -> lab_core.Frame { lab_core.Frame { origin: math.DVec3.new(0.0, 0.0, z), z: math.DVec3.new(0.0, 0.0, dir), x: math.DVec3.new(1.0, 0.0, 0.0) } }
+priv fn conn(name: str, move kind: lab_core.ConnectorKind, z: f64, dir: f64) -> lab_core.ConnectorDef { lab_core.ConnectorDef { name: name.clone(), kind: move kind, frame: up(z, dir) } }
+priv fn part(id: str, category: str, move connectors: Vec<lab_core.ConnectorDef>) -> lab_core.PartDef {
+    lab_core.PartDef { id: id.clone(), name: id.clone(), category: category.clone(), geometry: .Mesh { asset: "" }, connectors: move connectors }
+}
+priv fn thread(spec: str, gender: lab_core.Gender) -> lab_core.ConnectorKind { .Thread { spec: spec.clone(), gender } }
+priv fn hole(lo: f64, hi: f64) -> lab_core.ConnectorKind { .Bore { diameter: 12.0, gender: .Female, lo, hi, has_range: true } }
+priv fn post(id: str, spec: str, length: f64) -> lab_core.PartDef {
+    part(id, "posts/posts", [conn("bottom", .Bore { diameter: 12.0, gender: .Male, lo: 0.0, hi: 0.0, has_range: false }, 0.0, -1.0), conn("top", thread(spec, .Male), length, 1.0)])
+}
+priv fn mount(spec: str) -> lab_core.PartDef {
+    part("thorlabs:KM100", "mounts/kinematic", [conn("base_tap", thread(spec, .Female), 0.0, -1.0), conn("optic_seat", .OpticBore { diameter: 25.4, gender: .Female }, 20.3, 1.0)])
+}
+priv fn holder(id: str) -> lab_core.PartDef { part(id, "posts/holders", [conn("bottom", thread("M6", .Female), 0.0, -1.0), conn("bore", hole(-28.0, -2.0), 30.0, 1.0)]) }
+
+test "only opposite genders of the same thread fit" {
+    assert compatible(thread("8-32", .Male), thread("8-32", .Female))
+    assert !compatible(thread("8-32", .Male), thread("8-32", .Male))
+    assert !compatible(thread("8-32", .Male), thread("M4", .Female))
+    assert !compatible(.HoleGridSeat, .HoleGridSeat)
+    assert compatible_pairs(post("p", "M4", 50.0), holder("h")) == [(0, 1)]
+}
+
+test "a slide range is ordered and finite" {
+    assert slide_range(hole(-30.0, 10.0)) == (-30.0, 10.0)
+    assert slide_range(hole(50.0, 10.0)) == (10.0, 50.0)
+    assert slide_range(hole(std.f64.NAN, 10.0)) == (0.0, 0.0)
+}
+
+test "a post stands upright in its holder" {
+    let pose = mate_pose(up(50.0, 1.0), up(0.0, -1.0), -10.0, 0.0)
+    assert pose.0.distance(math.DVec3.new(0.0, 0.0, 40.0)) < 1e-9
+    assert pose.1.mul_vec3(math.DVec3.new(0.0, 0.0, 1.0)).distance(math.DVec3.new(0.0, 0.0, 1.0)) < 1e-9
+    assert pose.1.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0)).distance(math.DVec3.new(1.0, 0.0, 0.0)) < 1e-9
+}
+
+test "the top of a post follows its length" {
+    let def = post("thorlabs:TR2", "8-32", 50.8)
+    let normal = lab_core.Params {}
+    normal.set("length", .Number(50.8))
+    def.geometry = .Parametric { generator: "post", params: move normal }
+    let longer = lab_core.Params {}
+    longer.set("length", .Number(75.8))
+    let .Some(top) = connector_frame(def, "top", longer) else { assert false; return }
+    assert (top.origin.z - 75.8).abs() < 1e-9
+    assert connector_frame(def, "bottom", longer) == .Some(up(0.0, -1.0))
+}
+
+test "a part snaps to the nearest hole outside a hole-free area" {
+    let d = lab_core.default_document()
+    if d.platforms[0].hole_grid.clone() is .Some(g) {
+        let zoned = g.clone()
+        zoned.exclusions.push(lab_core.ExclusionZone { name: "Zone 1", shape: .Circle { center: math.DVec2.ZERO, radius: 50.0 } })
+        d.platforms[0].hole_grid = .Some(move zoned)
+    }
+    let holes = lab_core.compute_holes(d.platforms[0])?
+    for p in [math.DVec2.ZERO, math.DVec2.new(12.5, 12.5), math.DVec2.new(-20.0, 30.0)] {
+        let .Some(hit) = snap(holes, p, 100.0) else { assert false; return }
+        assert hit.position.length() > 50.0
+    }
+    assert snap(holes, math.DVec2.ZERO, 10.0).is_none()
+}
+
+test "a KM100 at 75 mm gets LabSetup's stack" {
+    let base = part("thorlabs:BA1/M", "posts/bases", [conn("top", thread("M6", .Male), 9.5, 1.0)])
+    let parts = lab_core.Parts { defs: [post("thorlabs:TR75/M", "M4", 75.0), post("thorlabs:TR50/M", "M4", 50.0), holder("thorlabs:PH50/M"), move base] }
+    let s = solve_stack(mount("M4"), 75.0, parts)?
+    assert s.base.is_none() && s.holder == "thorlabs:PH50/M" && s.post == "thorlabs:TR50/M"
+    assert (s.slide + 25.3).abs() < 1e-9 && (s.margin - 2.7).abs() < 1e-9
+    try {
+        let _ = solve_stack(mount("M4"), 500.0, parts)?
+        assert false
+    } catch { NoFit { text, closest } => {
+        assert ((closest ?? 0.0) - 132.8).abs() < 1e-9
+        assert text == "No post stack reaches this beam height; the closest is 132.8 mm."
+    } }
+}
+
+test "an imperial mount never gets a metric post" {
+    let metric = lab_core.Parts { defs: [post("thorlabs:TR50/M", "M4", 50.0), holder("thorlabs:PH50")] }
+    assert (try solve_stack(mount("8-32"), 75.0, metric)).ok().is_none()
+    metric.defs.push(post("thorlabs:TR2", "8-32", 50.8))
+    assert solve_stack(mount("8-32"), 75.0, metric)?.post == "thorlabs:TR2"
+}

@@ -1,0 +1,396 @@
+/// The Constrain panel, constraints and joints under the pointer, typed numbers, and Aim Mirror in the window.
+namespace lab_app
+
+/// A pixel of the picture that shows a part, looked for around its middle; (0, 0) for none.
+priv fn pixel_of(s: State, id: u64) -> (f64, f64) {
+    let b = s.scene.view.bounds_of([id])
+    let .Some(c) = s.camera.place(b.0.lerp(b.1, 0.5), s.size()) else { return (0.0, 0.0) }
+    for r in 0..60u64 { for k in 0..8u64 {
+        let a = std.f64.sin_cos(k.to_f64() * std.f64.PI / 4.0)
+        let x = c.x + 5.0 * r.to_f64() * a.1
+        let y = c.y + 5.0 * r.to_f64() * a.0
+        if s.under(x, y) == id { return (x, y) }
+    } }
+    (0.0, 0.0)
+}
+
+/// A pixel of the part box where a click picks an axis, or a face.
+priv fn box_pixel(mut s: State, axis: bool) -> (f32, f32) {
+    for j in 0..40u64 { for i in 0..40u64 {
+        let x = i.to_f32() * 8.0 + 2.0
+        let y = j.to_f32() * 8.0 + 2.0
+        let .Some(t) = s.box_touch(x, y) else { continue }
+        if s.feature_of(t) is .Some(f) { if f is .Axis { .. } && axis || f is .Plane { .. } && !axis { return (x, y) } }
+    } }
+    (-1.0, -1.0)
+}
+
+/// The demo with M1 and M2 large in the picture.
+priv fn two_mirrors() -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = demo()
+    s.resized(1440.0, 860.0)
+    s.picked = lab_core.Selection.of_nodes([named(s, "M1"), named(s, "M2")])
+    run_action(mut s, "view.frame_selection")
+    // Both mirrors face this side.
+    s.look_from(2.4, 0.4)
+    select(mut s, 0)
+    move s
+}
+
+priv fn click_at(mut s: State, p: (f64, f64)) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    press(mut s, .Down { x: p.0, y: p.1, button: .Left, mods: ui.Mods {} })
+    press(mut s, .Up { x: p.0, y: p.1, left: 0.0, top: 0.0 })
+}
+
+priv fn click_box(mut s: State, axis: bool) -> bool needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let p = box_pixel(mut s, axis)
+    if p.0 < 0.0 { return false }
+    press(mut s, .BoxHover(p.0, p.1))
+    if s.sign.is_none() { return false }
+    press(mut s, .BoxAt(.Some(p)))
+    press(mut s, .BoxUp(p.0, p.1))
+    true
+}
+
+/// The next step of the panel: the component in the picture, then its face or axis in the box.
+priv fn pick_pair(mut s: State, a: u64, b: u64, axis: bool) -> bool needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    click_at(mut s, pixel_of(s, a))
+    if !click_box(mut s, axis) { return false }
+    click_at(mut s, pixel_of(s, b))
+    click_box(mut s, axis)
+}
+
+priv fn kinds_of(s: State, id: u64) -> str { if s.project.doc.node(id) is .Some(n) && n.attach is .Constrained { constraints } { std.text.join([c.kind.name() for c in constraints], " ") } else { "" } }
+
+test "the Constrain panel picks two components, edits, adds and deletes constraints" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = two_mirrors()
+        let first = s.project.doc.to_json()
+        let a = named(s, "M1")
+        let b = named(s, "M2")
+        press(mut s, .Run("tool.constrain"))
+        assert s.tool == .Constrain && hint(s) == "Click Component 1 in the view (Esc: back to Select)"
+        assert spoken(s).any({ x => x.contains("CONSTRAIN COMPONENTS") })
+        assert pick_pair(mut s, a, b, true)
+        assert kinds_of(s, a) == "Concentric" && s.selected() == a && s.history.undo_label() == "Constrain"
+        // Another type of the same pair is still the same undo step; a type for faces is refused.
+        press(mut s, .Run("cpanel.kind.Angle"))
+        assert kinds_of(s, a) == "Angle"
+        press(mut s, .Run("cpanel.kind.Mate"))
+        assert s.message == "Mate needs two faces" && kinds_of(s, a) == "Angle"
+        press(mut s, .Run("cpanel.kind.Concentric"))
+        // One more, with the faces of the same parts.
+        press(mut s, .Run("cpanel.add"))
+        press(mut s, .Run("cpanel.select.0"))
+        assert click_box(mut s, false)
+        click_at(mut s, pixel_of(s, b))
+        assert click_box(mut s, false)
+        assert kinds_of(s, a) == "Concentric Mate"
+        press(mut s, .Type(.Offset(1), "12.5"))
+        press(mut s, .Commit)
+        press(mut s, .Run("constraint.1.flip"))
+        press(mut s, .Run("constraint.1.kind"))
+        let .Some(n) = s.project.doc.node(a) else { return }
+        let .Constrained { constraints } = n.attach else { return }
+        assert constraints[1].offset == 12.5 && constraints[1].flip && constraints[1].kind == .Flush && spoken(s).len() > 60
+        press(mut s, .Run("cpanel.ok"))
+        assert s.joining.is_none() && s.tool == .Select && s.box.is_none() && s.message == "Constrained"
+        // Two undo steps: one for each constraint.
+        press(mut s, .Run("edit.undo"))
+        assert kinds_of(s, a) == "Concentric"
+        press(mut s, .Run("edit.undo"))
+        assert !s.is_changed()
+        press(mut s, .Run("edit.redo"))
+        press(mut s, .Run("edit.redo"))
+        // The properties have the same constraints.
+        assert says(spoken(s), "Type of constraint 1", "")
+        press(mut s, .Run("constraint.0.kinds"))
+        assert layer_rows(s) == ["constraint.0.kind.Concentric", "constraint.0.kind.Angle"] && label_of(s, "constraint.0.kind.Angle") == "Angle"
+        press(mut s, .Run("constraint.0.lock"))
+        press(mut s, .Type(.Angle(0), "30"))
+        press(mut s, .Commit)
+        press(mut s, .Run("constraint.1.delete"))
+        assert kinds_of(s, a) == "Concentric"
+        press(mut s, .Run("constraint.0.delete"))
+        assert s.project.doc.node(a) is .Some(x) && x.attach == .Free
+        assert there_and_back(mut s, first)
+    }
+}
+
+test "Cancel and Escape take a constraint back, and wrong picks say why" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = two_mirrors()
+        let a = named(s, "M1")
+        let b = named(s, "M2")
+        select(mut s, a)
+        press(mut s, .Run("tool.constrain"))
+        // The selected part is Component 1 already.
+        assert s.box is .Some(x) && x.node == a && hint(s).starts_with("Pick a face or axis for Component 1 in the box")
+        assert click_box(mut s, true)
+        click_at(mut s, pixel_of(s, b))
+        assert click_box(mut s, false) && s.message == "Pick two faces or two axes" && !s.is_changed()
+        assert click_box(mut s, true) && kinds_of(s, a) == "Concentric"
+        press(mut s, .Back)
+        assert !s.is_changed() && s.tool == .Constrain && s.box.is_none() && hint(s).ends_with("(Esc: back to Select)")
+        press(mut s, .Back)
+        assert s.tool == .Select && s.joining.is_none()
+        press(mut s, .Run("tool.constrain"))
+        assert click_box(mut s, true)
+        click_at(mut s, pixel_of(s, b))
+        assert click_box(mut s, true) && s.is_changed()
+        press(mut s, .Box(.Close))
+        assert !s.is_changed() && s.joining.is_none()
+        // A locked part cannot be moved to another one, and another tool closes the panel.
+        press(mut s, .Run("tool.ground"))
+        select(mut s, 0)
+        press(mut s, .Run("tool.constrain"))
+        click_at(mut s, pixel_of(s, a))
+        assert s.message == "Part is locked"
+        press(mut s, .Run("tool.move"))
+        assert s.joining.is_none() && s.tool == .Move
+    }
+}
+
+test "faces, axes and holes are picked in the picture and in the part box" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = two_mirrors()
+        let table = s.project.doc.platforms[0]
+        let holes = lab_core.compute_holes(table)?
+        let hole = holes.position(lab_core.LatticeIndex { i: 3, j: 2 })
+        let on = lab_view.Touch { target: .Platform(table.id), point: hole.extend(0.0), normal: math.DVec3.Z }
+        assert s.feature_of(on) == .Some(.Axis { origin: hole.extend(0.0), dir: math.DVec3.Z, radius: holes.thread_radius, hole: true })
+        let beside = hole.add(math.DVec2.new(12.5, 12.5)).extend(0.0)
+        assert s.feature_of(lab_view.Touch { point: beside, ..on }) == .Some(.Plane { origin: beside, normal: math.DVec3.Z })
+        // LabSetup's own values for features that were found at the import.
+        let known: Vec<lab_core.Feature> = [.Plane { origin: math.DVec3.new(0.0, 0.0, 10.0), normal: math.DVec3.Z }, .Axis { origin: math.DVec3.ZERO, dir: math.DVec3.Z, radius: 3.0, hole: true }]
+        assert lab_view.near_feature(known, math.DVec3.new(3.5, 0.0, 5.0), math.DVec3.new(-1.0, 0.0, 0.0)) == .Some(known[1])
+        assert lab_view.near_feature(known, math.DVec3.new(8.0, 8.0, 10.5), math.DVec3.Z) == .Some(known[0])
+        assert lab_view.near_feature(known, math.DVec3.new(20.0, 0.0, 5.0), math.DVec3.X).is_none()
+        // The pointer over a table shows the sign; over a part only when it is a component.
+        press(mut s, .Run("tool.constrain"))
+        let m = pixel_of(s, named(s, "M1"))
+        press(mut s, .Aim { x: m.0, y: m.1, mods: ui.Mods {} })
+        assert s.sign.is_none() && s.hover == named(s, "M1")
+        click_at(mut s, m)
+        press(mut s, .Aim { x: m.0, y: m.1, mods: ui.Mods {} })
+        assert s.sign.is_some()
+    }
+}
+
+priv fn part_now(s: State, id: u64) -> lab_core.Node { s.project.doc.nodes[s.project.doc.node_index(id) ?? 0].clone() }
+
+/// Holds a part upright at the place where it is: it can turn, and it slides up and down when `loose`.
+priv fn pin(mut s: State, id: u64, loose: bool) -> bool {
+    let .Some(n) = s.project.doc.node(id) else { return false }
+    let at = n.position
+    let up = n.rotation.inverse().mul_vec3(math.DVec3.Z)
+    let all: Vec<lab_core.Constraint> = [lab_core.Constraint { kind: .Concentric, child: .Axis { origin: math.DVec3.ZERO, dir: up, radius: 3.0, hole: false }, parent: .Axis { origin: at, dir: math.DVec3.Z, radius: 3.0, hole: true } }]
+    if !loose { all.push(lab_core.Constraint { kind: .Flush, child: .Plane { origin: math.DVec3.ZERO, normal: up }, parent: .Plane { origin: at, normal: math.DVec3.Z } }) }
+    let c = lab_mates.with_constraints(n, move all)
+    s.edit_as(move c, "Pin")
+}
+
+/// Takes hold of a handle of the selected part and moves the pointer by some pixels.
+priv fn pull(mut s: State, h: lab_mates.Handle, dx: f64, dy: f64) -> bool needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let size = s.size()
+    let spots: Vec<math.DVec2> = []
+    if s.gizmo() is .Some(g) {
+        for l in g.lines() { if s.camera.place(l.0.lerp(l.1, 0.5), size) is .Some(q) { spots.push(q) } }
+        let n = spots.len() / 2
+        // Between the two circles of a ring.
+        for i in 0..n { spots.push(spots[i].lerp(spots[(i + n) % spots.len()], 0.5)) }
+    }
+    let p = pixel_of(s, s.selected())
+    spots.push(math.DVec2.new(p.0, p.1))
+    for q in spots {
+        if !(s.grab(q.x, q.y) is .Some(g) && g.handle == h) { continue }
+        press(mut s, .Down { x: q.x, y: q.y, button: .Left, mods: ui.Mods {} })
+        for k in 1..5u64 { press(mut s, .Move { x: q.x + dx * k.to_f64() / 4.0, y: q.y + dy * k.to_f64() / 4.0, mods: ui.Mods {} }) }
+        return s.carried.is_some()
+    }
+    false
+}
+
+test "Move, Rotate and the keys respect constraints and joints" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let id = s.project.doc.mate_root(named(s, "M1"))
+        assert pin(mut s, id, true)
+        let was = part_now(s, id)
+        let from = was.position
+        select(mut s, id)
+        press(mut s, .Run("tool.move"))
+        assert pull(mut s, .Slide, 0.0, -60.0) && hint(s).starts_with("Moved ")
+        press(mut s, .Up { x: 0.0, y: 0.0, left: 0.0, top: 0.0 })
+        let up = part_now(s, id)
+        assert up.position.truncate().distance(from.truncate()) < 1e-9 && up.position.z > from.z + 1.0 && up.attach is .Constrained { .. }
+        press(mut s, .Run("tool.rotate"))
+        let turned = up.rotation
+        assert pull(mut s, .Ring, 200.0, 100.0)
+        press(mut s, .Up { x: 0.0, y: 0.0, left: 0.0, top: 0.0 })
+        let round = part_now(s, id)
+        assert lab_core.turn_between(round.rotation, turned) > 0.2 && round.position.truncate().distance(from.truncate()) < 1e-6
+        // The arrow keys cannot push it away; turning by the button works.
+        press(mut s, .Run("tool.select"))
+        press(mut s, .Arrow { x: 1, y: 0, mods: ui.Mods {} })
+        press(mut s, .Run("tool.rotate_right"))
+        let n = part_now(s, id)
+        assert n.position.distance(round.position) < 1e-6 && (lab_core.turn_between(n.rotation, round.rotation) - lab_core.to_radians(15.0)).abs() < 1e-6
+        // A mirror that a hinge holds in its mount turns about it when it is pulled, and the keys do not move it.
+        let m = named(s, "M1")
+        let k = part_now(s, m)
+        let f = lab_core.Frame { origin: math.DVec3.ZERO, z: math.DVec3.Z, x: math.DVec3.X }
+        let hinge = lab_core.Joint { kind: .Revolute, child: f, parent: lab_core.Frame { origin: k.position, z: k.rotation.mul_vec3(f.z), x: k.rotation.mul_vec3(f.x) } }
+        let .Some(c) = lab_mates.join(s.project.doc, m, k.parent, hinge) else { return }
+        assert s.edit_as(c.clone(), "Join")
+        select(mut s, m)
+        assert lab_view.free_signs(s.project.doc, m).len() > 20
+        press(mut s, .Run("view.frame_selection"))
+        s.look_from(2.4, 0.4)
+        assert pixel_of(s, m).0 > 0.0
+        assert pull(mut s, .Joint, 40.0, 10.0) && s.gizmo().is_some()
+        press(mut s, .Up { x: 0.0, y: 0.0, left: 0.0, top: 0.0 })
+        assert s.project.doc.node(m) is .Some(x) && x.attach is .Joint { joint } && joint.values[0] != 0.0
+        press(mut s, .Arrow { x: 1, y: 0, mods: ui.Mods {} })
+        assert s.message == "\"M1\" is held by a joint; it moves through its joint."
+    }
+}
+
+test "a number typed during a drag moves the part by exactly that" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let id = s.project.doc.mate_root(named(s, "M1"))
+        select(mut s, id)
+        press(mut s, .Run("tool.move"))
+        let was = part_now(s, id)
+        let from = was.position
+        assert pull(mut s, .Plane, 80.0, 20.0) && spoken(s).any({ x => x.contains("Type a value mm") })
+        for k in ["5", "0", "7", "back"] { press(mut s, .Digit(k.clone())) }
+        assert s.typed == "50" && spoken(s).any({ x => x.contains("50 mm") })
+        // The first Escape only empties the box.
+        press(mut s, .Back)
+        assert s.typed == "" && s.carried.is_some()
+        for k in ["5", "0", "enter"] { press(mut s, .Digit(k.clone())) }
+        assert s.carried.is_none() && s.history.can_undo()
+        let n = part_now(s, id)
+        assert (n.position.distance(from) - 50.0).abs() < 1e-9
+        // The pointer goes on, but nothing follows it any more.
+        let at = n.position
+        press(mut s, .Move { x: 700.0, y: 300.0, mods: ui.Mods {} })
+        press(mut s, .Up { x: 700.0, y: 300.0, left: 0.0, top: 0.0 })
+        assert s.project.doc.node(id) is .Some(x) && x.position == at
+        press(mut s, .Run("edit.undo"))
+        assert !s.is_changed()
+        press(mut s, .Run("tool.rotate"))
+        let r = part_now(s, id)
+        let turn = r.rotation
+        assert pull(mut s, .Ring, 60.0, 30.0)
+        for k in ["-", "7", ".", "5", "enter"] { press(mut s, .Digit(k.clone())) }
+        assert s.project.doc.node(id) is .Some(x) && (lab_core.turn_between(x.rotation, turn) - lab_core.to_radians(7.5)).abs() < 1e-9
+    }
+}
+
+test "a mirror is turned to a part, a hole or a point as one undo step" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = two_mirrors()
+        press(mut s, .Run("edit.aim_mirror"))
+        assert s.message == "Select a mirror first, then pick Aim Mirror."
+        let m1 = named(s, "M1")
+        let m2 = named(s, "M2")
+        select(mut s, m1)
+        assert layer_rows(s).len() == 0
+        press(mut s, .Run("tool.rotate_left"))
+        press(mut s, .Run("view.beams_recalc"))
+        let shown = s.trace.segments.len()
+        press(mut s, .Run("edit.aim_mirror"))
+        assert s.tool == .Aim && hint(s) == "Click an optic or table hole to aim M1 (Esc to cancel)"
+        press(mut s, .Back)
+        assert s.tool == .Select && s.aiming == 0
+        press(mut s, .Run("edit.aim_mirror"))
+        click_at(mut s, pixel_of(s, m2))
+        assert s.message.starts_with("Turned M1 by ") && s.tool == .Select
+        press(mut s, .Run("view.beams_recalc"))
+        assert s.trace.segments.len() > shown
+        assert seen(s, "Undo this step", "")
+        press(mut s, .Run("edit.undo"))
+        assert !seen(s, "Undo this step", "")
+        // Two selected parts need no click.
+        s.picked = lab_core.Selection.of_nodes([m1, m2])
+        press(mut s, .Run("edit.aim_mirror"))
+        assert s.message.starts_with("Turned M1 by ")
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("edit.undo"))
+        assert !s.is_changed()
+        // A hole of the table, clicked from above.
+        select(mut s, m1)
+        press(mut s, .Run("view.top"))
+        press(mut s, .Run("edit.aim_mirror"))
+        let table = s.project.doc.platforms[0].id
+        let to = lab_view.hole_near(s.project.doc, table, lab_view.table_point(s.project.doc, table, math.DVec2.new(140.0, 210.0))) ?? math.DVec3.ZERO
+        let .Some(p) = s.camera.place(to, s.size()) else { return }
+        assert s.under(p.x, p.y) == 0
+        click_at(mut s, (p.x, p.y))
+        press(mut s, .Run("view.beams_recalc"))
+        let i = s.trace.segments.find_index({ g => g.hit is .Some(h) && h.node == m1 }) ?? 0
+        let out = s.trace.segments[i + 1]
+        let way = out.end.sub(out.start).truncate().normalize_or_zero()
+        let q = to.sub(out.start).truncate()
+        assert (way.x * q.y - way.y * q.x).abs() < 0.015
+    }
+}
+
+test "a part that slides on an axis is dragged by its body" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        open_path(mut s, "testdata/bench.labsetup")
+        s.resized(1440.0, 860.0)
+        select(mut s, 14)
+        run_action(mut s, "view.frame_selection")
+        run_action(mut s, "tool.move")
+        let p = pixel_of(s, 14)
+        let was = part_now(s, 14)
+        press(mut s, .Down { x: p.0, y: p.1, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Move { x: p.0, y: p.1 - 6.0, mods: ui.Mods {} })
+        press(mut s, .Move { x: p.0, y: p.1 - 80.0, mods: ui.Mods {} })
+        assert s.carried.is_some() && hint(s).starts_with("Moved ")
+        press(mut s, .Up { x: p.0, y: p.1 - 80.0, left: 0.0, top: 0.0 })
+        let now = part_now(s, 14)
+        // Only along its axis, by whole millimetres.
+        let up = now.position.z - was.position.z
+        assert up > 3.0 && (up - std.f64.round(up)).abs() < 1e-9 && now.position.truncate().distance(was.position.truncate()) < 1e-9
+        assert counts(s) == "1 table, 1 custom platform · 34 parts · offline"
+    }
+}
+
+test "a locked part is not taken by Constrain, and tools say why a held part stays" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = two_mirrors()
+        let m = named(s, "M1")
+        select(mut s, m)
+        toggle_lock(mut s)
+        press(mut s, .Run("tool.constrain"))
+        assert s.message == "Part is locked" && s.joining is .Some(j) && j.one.target.is_none()
+        press(mut s, .Run("tool.rotate"))
+        assert s.message.starts_with("Locked.")
+        press(mut s, .Run("tool.select"))
+        toggle_lock(mut s)
+        assert pin(mut s, m, false)
+        let before = part_now(s, m).position
+        // A locked part keeps its constraints and its place.
+        toggle_lock(mut s)
+        let did = s.refit(1, .Offset(5.0))
+        assert s.message == "Part is locked"
+        assert !did
+        assert "${part_now(s, m).position.x} ${part_now(s, m).position.y} ${part_now(s, m).position.z}" == "${before.x} ${before.y} ${before.z}"
+        toggle_lock(mut s)
+        run_action(mut s, "edit.duplicate")
+        assert s.message.starts_with("Duplicate: the copy is free of")
+        // The stand of a mirror is no target for it.
+        let up = named(s, "M2")
+        for n in mut s.project.doc.nodes { if n.id == m { n.parent = .Node(up) } }
+        s.aim(m, .Node(up))
+        assert s.message.contains("carries the mirror")
+    }
+}

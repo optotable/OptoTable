@@ -1,0 +1,5 @@
+title:        Mixed optics
+format:       3
+platforms:    1
+parts:        12
+constraints:  0

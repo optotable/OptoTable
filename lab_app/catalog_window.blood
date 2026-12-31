@@ -1,0 +1,249 @@
+/// The catalog window: books of vendors, search, details of a part, and the list of parts to download and import.
+namespace lab_app
+
+/// The list shows so many parts at most.
+const MOST_SHOWN: u64 = 500
+
+pub enum BookStep {
+    Search(str)
+    /// To the next category, or with `true` to the one before.
+    Category(bool)
+    Rows(bool)
+    Pick(str)
+    Add(str)
+    Remove(str)
+    Clear
+    Import
+    Update
+    Open(str)
+    Folder
+}
+
+/// What the catalog window shows. The parts themselves are in `State.books`.
+pub struct Shelves {
+    ready: bool = false
+    asked: bool = false
+    search: str = ""
+    category: str = ""
+    rows: bool = true
+    /// The parts that fit, by their place in the books, and how many there are in all.
+    found: Vec<u64> = []
+    total: u64 = 0
+    picked: str = ""
+    hint: str = ""
+    /// The number of the update that runs, and what it says.
+    ticket: u64 = 0
+    words: str = ""
+}
+
+pub fn open_catalog(mut s: State) {
+    s.layer = .Catalog
+    if !s.shelves.asked { s.shelves.asked = true; s.jobs.push(.Books(s.folders.clone())) }
+}
+
+/// Looks for the parts again.
+pub fn State.find_items(mut s: State) {
+    let got = s.books.search(s.shelves.search, s.shelves.category, MOST_SHOWN)
+    s.shelves.found = got.0.clone()
+    s.shelves.total = got.1
+    s.slid[2] = 0.0
+}
+
+/// Whether the library has a part of the catalog: its own, or that of LabSetup.
+pub fn State.has_item(s: State, i: lab_catalog.BookItem) -> bool {
+    let id = lab_import.Named { vendor: i.vendor.clone(), part: i.part.clone(), name: "", category: "" }.id()
+    let from = s.catalog.origin(id)
+    from == .Some(.User) || from == .Some(.LabSetup)
+}
+
+/// The list of parts to import: those of the books, in the order they were added.
+pub fn State.picked_items(s: State) -> Vec<lab_catalog.BookItem> {
+    let out: Vec<lab_catalog.BookItem> = []
+    for p in s.own.picks { if s.books.find(p) is .Some(i) { out.push(i.to_owned()) } }
+    move out
+}
+
+pub fn book_step(mut s: State, move m: BookStep) needs { std.sys.Fs, lab_dialogs.Host } {
+    match move m {
+        .Search(text) => { s.shelves.search = move text; s.find_items() }
+        .Category(back) => {
+            let all: Vec<str> = [""]
+            for c in s.books.categories { all.push(c.clone()) }
+            s.shelves.category = next_of(all, s.shelves.category, back)
+            s.find_items()
+        }
+        .Rows(on) => { s.shelves.rows = on; s.slid[2] = 0.0 }
+        .Pick(part) => {
+            s.shelves.picked = part.clone()
+            let key = "shot:$part"
+            if s.books.find(part) is .Some(i) && i.image != "" && s.folders.cache != "" && !s.pics_asked.contains(key) {
+                let job: Job = .Shot { part: part.clone(), url: i.image.clone(), file: "${s.folders.cache}/pictures/${lab_catalog.safe_name(part)}" }
+                s.pics_asked.push(key)
+                s.jobs.push(move job)
+            }
+        }
+        .Add(part) => {
+            let .Some(i) = s.books.find(part) else { return }
+            if i.step == "" { s.shelves.hint = "$part has no STEP file to download."; return }
+            s.shelves.hint = ""
+            if !s.own.picks.contains(part) { s.own.picks.push(part); s.save_lists() }
+        }
+        .Remove(part) => { s.own.picks.retain({ p => p != part }); s.save_lists() }
+        .Clear => { s.own.picks.clear(); s.save_lists() }
+        .Import => { let all = s.picked_items(); s.import_items(all) }
+        .Update => {
+            if s.shelves.ticket != 0 { s.dead[2] = s.shelves.ticket; s.shelves.words = "Cancelling…"; return }
+            s.shelves.ticket = s.next_ticket()
+            s.shelves.words = "Updating…"
+            s.jobs.push(.Update { ticket: s.shelves.ticket, folders: s.folders.clone(), known: s.books.counts() })
+        }
+        .Open(url) => { if (try lab_dialogs.open_url(url)).ok().is_none() { s.trouble("The page could not be opened.") } }
+        .Folder => { let _ = try std.sys.Fs.make_dir_all(s.folders.catalogs); s.jobs.push(.Folder(s.folders.catalogs.clone())) }
+    }
+}
+
+/// The date of a moment in seconds since 1970, as YYYY-MM-DD.
+pub fn day_text(seconds: i64) -> str {
+    // Howard Hinnant's rule for the days of the Gregorian calendar.
+    let z = seconds / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$y-${if m < 10 { "0" } else { "" }}$m-${if d < 10 { "0" } else { "" }}$d"
+}
+
+priv fn status_of(s: State) -> str {
+    if s.shelves.words != "" { return s.shelves.words.clone() }
+    if s.books.updated == 0 { "Thorlabs parts never updated" } else { "Thorlabs parts updated ${day_text(s.books.updated)} · A full update takes about 20 min." }
+}
+
+pub fn catalog_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let w = (s.window_w - 80.0).min(980.0)
+    let h = (s.window_h - 80.0).min(660.0)
+    let k = s.shelves
+    sheet(mut v, t, w) { mut v =>
+        let room = w - 40.0
+        v.row("head", ui.Box { h: .Fixed(28.0), gap: 10.0, align: .Center }) { mut v =>
+            lab_widgets.ink_text(mut v, "title", "Catalog", 15.0, lab_widgets.SEMIBOLD, t.text)
+            lab_widgets.ink_text(mut v, "count", if !k.ready { "" } else if k.total > k.found.len() { "showing ${k.found.len()} of ${lab_core.format_count(k.total)}" } else { "${lab_core.format_count(k.total)} parts" }, 11.0, lab_widgets.REGULAR, t.soft)
+            v.spacer("free", .Fill, .Fixed(1.0))
+            lab_widgets.ink_text(mut v, "status", lab_widgets.cut(mut v, status_of(s), lab_widgets.caption(), room - 330.0), 11.0, lab_widgets.REGULAR, t.faint)
+            lab_widgets.pill(mut v, "update", if k.ticket != 0 { "Cancel" } else { "Update" }, t, k.ready && s.folders.cache != "", 0, .Book(.Update))
+            lab_widgets.round_button(mut v, "close", "x", "Close the catalog", t, 24.0, 14.0, true, .Dismiss)
+        }
+        v.row("filters", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            lab_widgets.search_box(mut v, "search", "Search parts…", k.search, t, .Fill, 28.0, false) { move x => .Book(.Search(move x)) }
+            v.on_key(.Escape, ui.Mods {}, .Dismiss)
+            small_step(mut v, "category", t, if k.category == "" { "All" } else { k.category }, 190.0, 13.0, .Book(.Category(true)), .Book(.Category(false)))
+            lab_widgets.choice(mut v, "view", t, [("set.catalog.list", "List"), ("set.catalog.grid", "Grid")], if k.rows { "set.catalog.list" } else { "set.catalog.grid" }, 48.0) { x => .Run(x.clone()) }
+        }
+        if k.hint != "" { lab_widgets.ink_text(mut v, "hint", k.hint, 11.0, lab_widgets.REGULAR, t.warning) }
+        let high = h - 40.0 - 28.0 - 28.0 - 24.0 - (if k.hint != "" { 26.0 } else { 0.0 })
+        let wide = room - 312.0
+        v.row("body", ui.Box { h: .Fixed(high), gap: 12.0 }) { mut v =>
+            v.col("parts", ui.Box { w: .Fixed(wide), h: .Fill, gap: 8.0 }) { mut v =>
+                if !k.ready { lab_widgets.ink_text(mut v, "loading", "Loading catalog…", 13.0, lab_widgets.REGULAR, t.soft) }
+                else if s.books.items.len() == 0 {
+                    lab_widgets.wrapped(mut v, "empty", "No catalogs yet. Put a catalog .json file in the catalogs folder.", wide, t.soft)
+                    if s.folders.catalogs != "" { flat_button(mut v, "folder", "Open catalogs folder", t, false, true, .Book(.Folder)) }
+                } else if k.found.len() == 0 {
+                    lab_widgets.ink_text(mut v, "nothing", "No parts match", 13.0, lab_widgets.REGULAR, t.soft)
+                    lab_widgets.ink_text(mut v, "tip", "Tip: a comma means “or”, a plus means “and”.", 11.0, lab_widgets.REGULAR, t.faint)
+                } else if k.rows { lab_widgets.long_list(mut v, "rows", t, wide, high, Vec.filled(k.found.len(), 44.0f32), s.slid[2], { y => .Slid(2, y) }) { mut v, i => book_row(s, mut v, t, s.books.items[k.found[i]], wide - 8.0) } } else {
+                    let n = columns_of(wide)
+                    lab_widgets.long_list(mut v, "tiles", t, wide, high, Vec.filled((k.found.len() + n - 1) / n, 104.0f32), s.slid[2], { y => .Slid(2, y) }) { mut v, i =>
+                        v.row("line $i", ui.Box { w: .Fixed(wide), h: .Fixed(104.0), gap: 8.0 }) { mut v => for j in i * n..least((i + 1) * n, k.found.len()) { book_tile(s, mut v, t, s.books.items[k.found[j]]) } }
+                    }
+                }
+            }
+            v.rect("seam", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.hairline) }) })
+            v.col("side", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0 }) { mut v => details(s, mut v, t, 290.0); basket(s, mut v, t, 290.0) }
+        }
+    }
+}
+
+priv fn badge_of(s: State, i: lab_catalog.BookItem) -> str { if s.has_item(i) { "In library" } else if i.step == "" { "No STEP" } else { "" } }
+
+priv fn chip_of(mut v: ui.View<Msg>, t: lab_widgets.Look, text: str) {
+    v.row("badge", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), radius: 8.0 }), w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "text", text, 10.0, lab_widgets.REGULAR, t.soft) }
+}
+
+priv fn book_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem, w: f32) {
+    let on = s.shelves.picked == i.part
+    v.row("b ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(w), h: .Fixed(44.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        product(s, mut v, t, i, 32.0)
+        v.col("words", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            lab_widgets.ink_text(mut v, "part", i.part, 13.0, lab_widgets.SEMIBOLD, t.text)
+            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, i.name, lab_widgets.caption(), w - 190.0), 11.0, lab_widgets.REGULAR, t.soft)
+        }
+        let badge = badge_of(s, i)
+        if badge != "" { chip_of(mut v, t, badge) }
+        if i.step != "" { let has = s.own.picks.contains(i.part); lab_widgets.round_button(mut v, "add", if has { "check" } else { "plus" }, if has { "Remove from the list" } else { "Add to the list" }, t, 24.0, 12.0, true, if has { .Book(.Remove(i.part.clone())) } else { .Book(.Add(i.part.clone())) }) }
+    }
+    v.describe_label("${i.part}, ${i.name}")
+    v.on_click(.Book(.Pick(i.part.clone())))
+}
+
+priv fn book_tile(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem) {
+    let on = s.shelves.picked == i.part
+    v.col("t ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { t.control }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(120.0), h: .Fixed(96.0), align: .Center, gap: 2.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        product(s, mut v, t, i, 48.0)
+        lab_widgets.ink_text(mut v, "part", lab_widgets.cut(mut v, i.part, ui.Font.sized(11.0, lab_widgets.SEMIBOLD), 108.0), 11.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, i.name, ui.Font.sized(10.0, lab_widgets.REGULAR), 108.0), 10.0, lab_widgets.REGULAR, t.soft)
+    }
+    v.describe_label("${i.part}, ${i.name}")
+    v.on_click(.Book(.Pick(i.part.clone())))
+}
+
+/// The picture of a product when it was fetched, else a sign.
+priv fn product(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem, size: f32) {
+    if s.picture_of("shot:${i.part}") is .Some(pic) { v.image("picture", ui.Size { w: size, h: size }, pic); return }
+    v.row("picture", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), radius: 6.0 }), w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => lab_widgets.icon(mut v, "sign", "catalog", size * 0.5, t.faint) }
+}
+
+priv fn link(mut v: ui.View<Msg>, key: str, label: str, url: str, t: lab_widgets.Look) {
+    if url == "" { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", label, 11.0, lab_widgets.REGULAR, t.accent_text) }
+    v.describe_label(label)
+    v.on_click(.Book(.Open(url.clone())))
+}
+
+priv fn details(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let .Some(i) = s.books.find(s.shelves.picked) else { lab_widgets.ink_text(mut v, "none", "Select a part to see details", 11.0, lab_widgets.REGULAR, t.faint); return }
+    v.row("picture", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center }) { mut v => product(s, mut v, t, i, 120.0) }
+    lab_widgets.ink_text(mut v, "part", i.part, 15.0, lab_widgets.SEMIBOLD, t.text)
+    lab_widgets.wrapped(mut v, "name", i.name, w, t.text)
+    let path: Vec<str> = [i.vendor.clone()]
+    for c in i.category { path.push(c.clone()) }
+    lab_widgets.wrapped(mut v, "path", std.text.join(path, " › "), w, t.faint)
+    if i.description != "" && i.description != i.name { lab_widgets.wrapped(mut v, "description", i.description, w, t.soft) }
+    v.row("links", ui.Box { h: .Fixed(20.0), gap: 12.0, align: .Center }) { mut v => link(mut v, "page", "Product page", i.url, t); link(mut v, "pdf", "CAD PDF", i.cad_pdf, t); link(mut v, "step", "STEP", i.step, t) }
+    let listed = s.own.picks.contains(i.part)
+    lab_widgets.pill(mut v, "add", if listed { "In list ✓   Remove" } else if i.step == "" { "No STEP file" } else { "Add to list" }, t, listed || i.step != "", if listed { 0 } else { 1 }, if listed { .Book(.Remove(i.part.clone())) } else { .Book(.Add(i.part.clone())) })
+}
+
+/// The parts to import.
+priv fn basket(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let all = s.picked_items()
+    lab_widgets.line_h(mut v, "line", t)
+    lab_widgets.ink_text(mut v, "to import", "To import (${all.len()})", 13.0, lab_widgets.SEMIBOLD, t.text)
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        if all.len() == 0 { lab_widgets.ink_text(mut v, "none", "Parts you add appear here", 11.0, lab_widgets.REGULAR, t.faint) }
+        for i in all {
+            v.row("l ${i.part}", ui.Box { w: .Fixed(w), h: .Fixed(26.0), align: .Center }) { mut v =>
+                lab_widgets.ink_text(mut v, "part", i.part, 12.0, lab_widgets.REGULAR, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.round_button(mut v, "x", "x", "Remove ${i.part} from the list", t, 20.0, 12.0, true, .Book(.Remove(i.part.clone())))
+            }
+        }
+    }
+    v.row("end", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        lab_widgets.pill(mut v, "clear", "Clear list", t, all.len() > 0, 0, .Book(.Clear))
+        lab_widgets.pill(mut v, "go", "Download & import (${all.len()})", t, all.len() > 0, 1, .Book(.Import))
+    }
+}

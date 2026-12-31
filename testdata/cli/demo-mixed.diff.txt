@@ -1,0 +1,54 @@
+Removed (22):
+  14 L1 (f = 100 mm) · post holder (thorlabs:PH40/M)
+  15 L1 (f = 100 mm) · post (generic:post-12.7-36)
+  16 L1 (f = 100 mm) · mount (generic:ring-mount-1in)
+  17 L1 (f = 100 mm) (generic:lens-1in)
+  18 HWP · base (thorlabs:BA1/M)
+  19 HWP · post holder (thorlabs:PH40/M)
+  20 HWP · post (generic:post-12.7-33)
+  21 HWP · mount (generic:ring-mount-1in)
+  22 HWP (generic:hwp-1in)
+  23 PBS · base (thorlabs:BA1/M)
+  24 PBS · post holder (thorlabs:PH40/M)
+  25 PBS · post (generic:post-12.7-37)
+  26 PBS · platform (generic:prism-platform)
+  27 PBS (generic:pbs-cube-1in)
+  28 D1 (transmitted) · base (thorlabs:BA1/M)
+  29 D1 (transmitted) · post holder (thorlabs:PH40/M)
+  30 D1 (transmitted) · post (generic:post-12.7-30)
+  31 D1 (transmitted) (thorlabs:PDA36A/M)
+  32 D2 (reflected) · base (thorlabs:BA1/M)
+  33 D2 (reflected) · post holder (thorlabs:PH40/M)
+  34 D2 (reflected) · post (generic:post-12.7-30)
+  35 D2 (reflected) (thorlabs:PDA36A/M)
+Moved (12):
+  2 generic:laser-head row: moved 46.12 mm, (-437.50, -237.50, 800.00) → (-402.44, -207.54, 800.00); turned 17.19°
+  3 generic:isolator row: moved 120.37 mm, (-137.50, -237.50, 800.00) → (-163.60, -133.66, 855.00); turned 62.19°
+  4 generic:hwp-1in row: moved 146.27 mm, (-137.50, -237.50, 810.00) → (-96.73, -112.97, 875.00); turned 71.81°
+  5 generic:lens-1in row: moved 161.86 mm, (-137.50, -237.50, 838.00) → (-58.51, -101.15, 875.00); turned 72.81°
+  6 generic:pbs-cube-1in row: moved 214.89 mm, (-130.78, -244.22, 875.00) → (8.36, -80.46, 875.00); turned 160.43°
+  7 generic:qwp-1in row: moved 268.00 mm, (-137.50, -237.50, 875.00) → (65.68, -62.73, 875.00); turned 115.81°
+  8 generic:aom row: moved 337.55 mm, (-137.50, 162.50, 800.00) → (123.00, -45.00, 855.00); turned 117.81°
+  9 generic:dichroic-1in row: moved 410.49 mm, (-137.50, 162.50, 810.00) → (228.09, -12.49, 875.00); turned 27.81°
+  10 generic:polarizer-1in row: moved 460.65 mm, (-137.50, 162.50, 838.00) → (294.96, 8.19, 875.00); turned 72.81°
+  11 generic:bs-cube-1in row: moved 508.43 mm, (-144.22, 169.22, 875.00) → (342.73, 22.97, 875.00); turned 93.31°
+  12 generic:mirror-2in row: moved 586.17 mm, (-137.50, 162.50, 875.00) → (438.26, 52.52, 875.00); turned 67.19°
+  13 thorlabs:PDA36A/M row: moved 471.87 mm, (62.50, 162.50, 800.00) → (524.24, 79.12, 850.00); turned 107.19°
+Changed (12):
+  2 generic:laser-head row: name Laser (ECDL, 780 nm) → generic:laser-head row; finish Painted { rgb: [58, 64, 74] } → Painted { rgb: [44, 48, 56] }; beam_m2 (default) → 1.3; beam_pol_angle_deg (default) → 12; beam_waist_mm (default) → 0.35; beam_wavelength_nm (default) → 852
+  3 generic:isolator row: name M1 · base → generic:isolator row; part thorlabs:BA1/M → generic:isolator; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }; iso_angle_deg (default) → 10
+  4 generic:hwp-1in row: name M1 · post holder → generic:hwp-1in row; part thorlabs:PH40/M → generic:hwp-1in; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }; wp_angle_deg (default) → 17
+  5 generic:lens-1in row: name M1 · post → generic:lens-1in row; part generic:post-12.7-36 → generic:lens-1in; finish Stainless → Painted { rgb: [44, 48, 56] }; focal_length_mm (default) → -150
+  6 generic:pbs-cube-1in row: name M1 · mount → generic:pbs-cube-1in row; part generic:kinematic-mount-1in → generic:pbs-cube-1in; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }
+  7 generic:qwp-1in row: name M1 → generic:qwp-1in row; part generic:mirror-1in → generic:qwp-1in; finish Mirror → Painted { rgb: [44, 48, 56] }; wp_angle_deg (default) → 30
+  8 generic:aom row: name M2 · base → generic:aom row; part thorlabs:BA1/M → generic:aom; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }
+  9 generic:dichroic-1in row: name M2 · post holder → generic:dichroic-1in row; part thorlabs:PH40/M → generic:dichroic-1in; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }; dichroic_cutoff_nm (default) → 800
+  10 generic:polarizer-1in row: name M2 · post → generic:polarizer-1in row; part generic:post-12.7-36 → generic:polarizer-1in; finish Stainless → Painted { rgb: [44, 48, 56] }; pol_angle_deg (default) → 25
+  11 generic:bs-cube-1in row: name M2 · mount → generic:bs-cube-1in row; part generic:kinematic-mount-1in → generic:bs-cube-1in; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }; bs_reflect (default) → 0.3
+  12 generic:mirror-2in row: name M2 → generic:mirror-2in row; part generic:mirror-1in → generic:mirror-2in; finish Mirror → Painted { rgb: [44, 48, 56] }
+  13 thorlabs:PDA36A/M row: name L1 (f = 100 mm) · base → thorlabs:PDA36A/M row; part thorlabs:BA1/M → thorlabs:PDA36A/M; finish AnodizedBlack → Painted { rgb: [44, 48, 56] }
+Platforms (2):
+  1 Table A moved: moved 130.97 mm, height +0.00 mm, turned 17.19°
+  1 Table A changed: Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 120.0 } → Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 150.0 }
+Beam sources (1):
+  2 generic:laser-head row changed: wavelength_nm 780 → 852; waist_mm 0.5 → 0.35; m2 1 → 1.3; polarization_deg 0 → 12; moved 66.92 mm; turned 17.19°

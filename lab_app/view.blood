@@ -1,0 +1,130 @@
+/// Where everything lies in the window, and what the pointer does in the two pictures.
+namespace lab_app
+
+/// The places of the main areas, in points from the top left corner of the window.
+@derive(Copy)
+pub struct Areas {
+    left: f32, right: f32
+    /// The column in the middle.
+    wide: f32
+    /// The bar over the picture, and where the columns end.
+    top: f32, bottom: f32
+    /// The bottom panel; 0 when it is closed.
+    dock: f32
+    /// The 3D view.
+    view_w: f32, view_h: f32
+    /// The 2D page.
+    page_w: f32, page_h: f32
+}
+
+pub fn State.areas(s: State) -> Areas {
+    let w = s.window_w
+    let top = if s.focus { 0.0 } else { MENU_H + TABS_H + RIBBON_H }
+    let bottom = (s.window_h - (if s.focus { 0.0 } else { STATUS_H })).max(top + 160.0)
+    // The picture always keeps some room.
+    let most = ((w - 360.0) / 2.0).max(180.0)
+    let set = s.docks[s.dock_ix()].clone()
+    let left = if s.focus || set.tabs[0].len() == 0 { 0.0 } else { set.size[0].clamp(180.0, most) }
+    let right = if s.focus || set.tabs[2].len() == 0 { 0.0 } else { set.size[2].clamp(180.0, most) }
+    let wide = (w - left - right).max(100.0)
+    let high = bottom - top - BAR_H
+    let dock = if s.focus || !s.dock_open || set.tabs[1].len() == 0 { 0.0 } else { set.size[1].clamp(120.0, (high - 120.0).max(120.0)) }
+    let free = high - dock
+    Areas { left, right, wide, top, bottom, dock, view_w: wide, view_h: free, page_w: (wide - 2.0 * PAPER_GAP).max(50.0), page_h: (free - 1.0 - 2.0 * PAPER_GAP).max(50.0) }
+}
+
+/// The picture that is shown now: its place and size in the window.
+pub fn State.picture_place(s: State) -> (f32, f32, f32, f32) {
+    let a = s.areas()
+    if s.shown == .Space { (a.left, a.top + BAR_H, a.view_w, a.view_h) } else { (a.left + PAPER_GAP, a.top + BAR_H + 1.0 + PAPER_GAP, a.page_w, a.page_h) }
+}
+
+/// How far the window's colour reaches under its neighbours, so that no gap shows between them at any scale.
+const JOINT: f32 = 2.0
+
+/// Where the window's own colour is painted: left, top, width and height. Until there is a picture that is everywhere.
+/// After that only round the picture and where two areas meet, because the rest is covered. Each layer over the whole
+/// window costs a small graphics chip about 4 ms for each frame: docs/PLAN.md, "How a picture reaches the screen".
+pub fn State.backs(s: State) -> Vec<(f32, f32, f32, f32)> {
+    let w = s.window_w
+    let h = s.window_h
+    if !s.painted { return [(0.0, 0.0, w, h)] }
+    let a = s.areas()
+    let j = JOINT
+    let p = s.picture_place()
+    // The middle between the bar over the picture and the bottom panel, with a hole where the picture is.
+    let x0 = a.left - j
+    let x1 = a.left + a.wide + j
+    let y0 = a.top + BAR_H - j
+    let y1 = a.bottom - a.dock + j
+    let hole = (p.0 + j, p.1 + j, p.0 + p.2 - j, p.1 + p.3 - j)
+    let out: Vec<(f32, f32, f32, f32)> = [(x0, y0, x1 - x0, hole.1 - y0), (x0, hole.3, x1 - x0, y1 - hole.3), (x0, hole.1, hole.0 - x0, hole.3 - hole.1), (hole.2, hole.1, x1 - hole.2, hole.3 - hole.1)]
+    // The lines between the bars, the columns and the edges of the window.
+    for y in [MENU_H, a.top, a.bottom, h] { out.push((0.0, y - j, w, 2.0 * j)) }
+    for x in [a.left, a.left + a.wide, w] { out.push((x - j, 0.0, 2.0 * j, h)) }
+    move out
+}
+
+/// Whether words lie on this half of the picture without a solid plate. The toolkit draws words sharply only where
+/// something solid was painted, so these places keep the window's colour under the picture.
+pub fn State.words_on(s: State, half: u64) -> bool { s.project.doc.nodes.len() == 0 || s.names_on && s.camera_of(half).flat }
+
+/// The size of the picture, or of one half of it.
+pub fn State.size(s: State) -> lab_render.PageSize { let p = s.picture_place(); lab_render.PageSize { width: p.2.to_f64() / (if s.halves() { 2.0 } else { 1.0 }), height: p.3.to_f64() } }
+
+/// The part under a point of the picture; 0 for none.
+pub fn State.under(s: State, x: f64, y: f64) -> u64 {
+    match lab_render.pick(s.scene.view, s.camera, s.size(), math.DVec2.new(x, y)).0 { .Part(id) => id, _ => 0 }
+}
+
+/// What lies under a point of the picture: a part or, in 3D, a table.
+pub fn State.hit(s: State, x: f64, y: f64) -> Option<lab_core.SelectionTarget> {
+    let at = math.DVec2.new(x, y)
+    let near = lab_render.pick(s.scene.view, s.camera, s.size(), at)
+    if lab_render.pick_wall(s.scene.view, s.camera, s.size(), at) is .Some(w) && w.1 < near.1 { return .Some(.Room) }
+    match near.0 { .Part(id) => .Some(.Node(id)), .Table(id) => .Some(.Platform(id)), .Nothing => .None }
+}
+
+/// The point of the room under a point of the picture, for the Measure tool.
+pub fn State.point_at(s: State, x: f64, y: f64) -> Option<math.DVec3> { lab_view.measure_point(s.scene, s.project.doc, s.camera, s.size(), math.DVec2.new(x, y)) }
+
+/// Selects what lies under a point of the picture, by the rules for clicks and held keys.
+pub fn State.click(mut s: State, x: f64, y: f64) {
+    let hit = s.hit(x, y)
+    let d = s.project.doc
+    s.picked = if s.by == .Right { s.picked.right_click(d, hit) } else { s.picked.click_view(d, hit, s.held.cmd, s.held.opt) }
+}
+
+/// The point the camera turns around: the selected parts, else the first table, else the middle of everything.
+fn State.pivot(s: State) -> math.DVec3 {
+    if s.selected() != 0 { let b = s.scene.view.bounds_of(s.picked.nodes()); if b.1.x >= b.0.x { return b.0.lerp(b.1, 0.5) } }
+    if s.scene.view.tops.len() > 0 { return s.scene.view.tops[0] }
+    if s.scene.view.hi.x < s.scene.view.lo.x { s.camera.target } else { s.scene.view.lo.lerp(s.scene.view.hi, 0.5) }
+}
+
+/// Looks from a direction at what the camera looks at now.
+pub fn State.look_from(mut s: State, turn: f64, tilt: f64) {
+    s.camera.flat = false
+    s.camera.turn = turn
+    s.camera.tilt = tilt
+}
+
+/// Shows everything between two corners.
+pub fn State.frame(mut s: State, lo: math.DVec3, hi: math.DVec3) { let size = s.size(); s.camera.frame(lo, hi, size); if s.split { s.other.frame(lo, hi, size) } }
+
+/// Turns the 3D view by a move of the pointer.
+pub fn State.orbit(mut s: State, dx: f64, dy: f64) { let around = s.pivot(); s.camera.orbit(-dx * 0.006, dy * 0.006, around) }
+
+/// Moves the picture. In 3D the middle button slides it, and with Shift turns it, as in LabSetup; here the
+/// left button turns it too and the right button slides it. The Top view only slides.
+pub fn State.drag(mut s: State, dx: f64, dy: f64) {
+    let p = s.size()
+    let turns = !s.camera.flat && (if s.by == .Middle { s.held.shift } else { s.by == .Left && !s.held.shift })
+    if turns { s.orbit(dx, dy) } else { s.camera.pan(dx / p.height, -dy / p.height) }
+}
+
+/// Zooms at the pointer.
+pub fn State.wheel(mut s: State, up: f64, x: f64, y: f64) {
+    let p = s.size()
+    s.camera.zoom(std.f64.exp(up.clamp(-400.0, 400.0) * 0.0025), (x - p.width / 2.0) / p.height, (p.height / 2.0 - y) / p.height)
+}

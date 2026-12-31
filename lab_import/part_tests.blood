@@ -1,0 +1,115 @@
+namespace lab_import
+
+test "names of files become vendor, part number and category" {
+    for c in [("TR50/M", "posts/posts"), ("PH50/M", "posts/holders"), ("RA90/M", "posts/clamps"), ("KM100", "mounts/kinematic"), ("polaris-K1", "mounts/kinematic"), ("LMR1/M", "mounts/fixed"), ("DTS25", "stages"), ("ThorLabs - LA1234-Step", "optics/lenses"), ("F6MSS12", "hardware"), ("ADAFC2", "fiber"), ("SM05L03", "mounts/fixed"), ("ZZ9", "imported"), ("", "imported")] { assert category_of(c.0) == c.1 }
+    let n = names_from_stems(["ThorLabs - F6MSS12 (M6 x 0.25 Fine Hex Adjusters)", "BE1-Step", "ThorLabs - X (one)", "ThorLabs - X (two)", " thorlabs - KM100 "])
+    assert n[0] == Named { vendor: "Thorlabs", part: "F6MSS12", name: "M6 x 0.25 Fine Hex Adjusters", category: "hardware" }
+    assert n[1].vendor == "Thorlabs" && n[1].part == "BE1-Step"
+    assert n[2].part == "X (one)" && n[3].part == "X (two)" && n[2].name == "one"
+    assert n[4].id() == "thorlabs:KM100" && n[4].name == "KM100"
+    assert names_from_stems(["my part"])[0] == Named { vendor: "Other", part: "my part", name: "my part", category: "imported" }
+    assert names_from_file(lab_system.shown("C:/x/KM100_M-Step.step")) == ("Thorlabs", "KM100/M") && names_from_file("/y/box.stp") == ("Imported", "box")
+}
+
+test "a link is an item page or a STEP file, and nothing else" {
+    assert step_from_url("https://www.thorlabs.com/item/PBS122")? == .Item("PBS122")
+    assert step_from_url(" thorlabs.com/item/KM100/?tab=x ")? == .Item("KM100")
+    assert step_from_url("http://www.thorlabs.com/item/SM1L%2F05")? == .Item("SM1L/05")
+    let direct = "https://media.example.com/a/24812-E0W.STEP?v=0116015956"
+    assert step_from_url(direct)? == .File(direct.clone()) && link_file(direct) == "24812-E0W.STEP" && link_file("https://x.y/a%2F..%2Fb.step") == "a_._b.step"
+    for bad in ["https://example.com/page", "ftp://x/y.step", "x/y.step", "", "thorlabs.com/item/", "https://thorlabs.com/item/a\"b", "https://thorlabs.com/item/%3Cb%3E"] { assert (try step_from_url(bad)).ok().is_none() }
+    for bad in ["http://x/y.step", "ftp://x/y.step", "-o evil", "file:///c:/x", "", "https:/x"] { assert (try need_https(bad)).ok().is_none() }
+    assert (try need_https("HTTPS://x/y.step")).ok().is_some()
+    let head: Vec<u8> = Vec.filled(2000, ' ')
+    assert !is_step(head)
+    for i in 0..12u64 { head[i] = "ISO-10303-21".byte(i) }
+    assert is_step(head) && !is_step(head[0..500])
+}
+
+/// A plate with a hole of 3.5 mm at (2, 1), open below and above.
+priv fn holes(r: f64, z: f64, way: f64) -> lab_core.Feature { .Axis { origin: math.DVec3.new(2.0, 1.0, z), dir: math.DVec3.new(0.0, 0.0, way), radius: r, hole: true } }
+
+test "an imported part gets its seat, its holes and its origin" {
+    assert suggest(3.52) == ("thread", "8-32") && suggest(4.0) == ("thread", "M4") && suggest(5.05).0 == "thread" && suggest(6.0) == ("bore", "") && suggest(25.4) == ("optic_bore", "")
+    assert seat_frame([]).origin == math.DVec3.ZERO && seat_frame([holes(2.0, 0.0, 1.0)]).origin == math.DVec3.ZERO
+    // Only a hole that opens at the foot counts, and it is taken at height 0.
+    assert seat_frame([holes(2.0, 0.4, -1.0), holes(20.0, 0.0, -1.0)]).origin == math.DVec3.new(2.0, 1.0, 0.0)
+    let spec = Spec { vendor: "Thorlabs", part: "KM100", name: "Mount", more: [("source", "thorlabs-book"), ("url", "https://example.com")] }
+    let d = define_part(spec, "blake3:00", "KM100-Step.step", "abc", [holes(1.75, 0.0, -1.0), holes(4.0, 10.0, 1.0), holes(12.7, 5.0, 1.0)])
+    assert d.id == "thorlabs:KM100" && d.category == "imported" && d.meta_text("step_hash") == "abc" && d.meta_text("source") == "thorlabs-book" && d.meta_text("finish") == "anodized_black"
+    assert d.connectors.len() == 4 && d.connectors[0].kind == .HoleGridSeat && d.connectors[1].name == "hole_1" && d.connectors[1].kind == .Thread { spec: "8-32", gender: .Female }
+    assert d.connectors[2].kind == .Bore { diameter: 8.0, gender: .Female, lo: 0.0, hi: 0.0, has_range: false } && d.connectors[3].kind == .OpticBore { diameter: 25.4, gender: .Female }
+    assert known_part(lab_core.Parts { defs: [d.clone()] }, "abc") == d.id && known_part(lab_core.Parts {}, "abc") == ""
+    // The text of the file gives the same part.
+    assert lab_catalog.parse_part(lab_catalog.part_text(d))? == d
+}
+
+priv fn whole_way(dir: str) needs { std.sys.Env, std.sys.Fs } fails { ImportError, std.sys.IoError } {
+    let steps: Vec<f64> = []
+    let spec = Spec { vendor: "Test", part: "PLATE/1", name: "Plate", y_up: false }
+    let made = import_part("testdata/step/plate_inch.step", dir, spec, { x => { steps.push(x); true } })?
+    assert steps[steps.len() - 1] == 1.0 && made.1.skipped.len() == 0
+    assert made.0.connectors.len() > 1 && made.0.features.any({ f => f is .Plane { .. } })
+    let l = lab_catalog.load([lab_catalog.LibraryDir { path: dir.clone(), origin: .User }])
+    assert l.catalog.len() == 1 && l.catalog.get("test:PLATE/1") is .Some(d) && d == made.0
+    // Stopping leaves no part behind.
+    assert try { let _ = import_part("testdata/step/box.step", dir, Spec { vendor: "T", part: "b", name: "b" }, { x => x < 0.5 })?; "" } catch { ImportError { text } => text } == "Cancelled."
+    assert lab_catalog.load([lab_catalog.LibraryDir { path: dir.clone(), origin: .User }]).catalog.len() == 1
+    std.sys.Fs.write("$dir/b.STP", [])?
+    std.sys.Fs.write("$dir/a.step", [])?
+    std.sys.Fs.write("$dir/c.txt", [])?
+    assert step_files(dir) == ["$dir/a.step", "$dir/b.STP"] && step_files("$dir/none").len() == 0
+}
+
+test "a part is imported with its definition, or not at all" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        let why = try { whole_way(dir.path().replace("\\", "/"))?; "" } catch { ImportError { text } => text, _ => "the file system" }
+        dir.close_quiet()
+        assert why == ""
+    }
+}
+
+test "the wizard finds a hole, takes a face and makes a laser head" {
+    let m = provide { std.sys.Host } { whole("plate_inch")? }
+    let f = detect_features(m)
+    let .Some(k) = f.find_index({ x => x is .Axis { hole: true, .. } }) else { assert false; return }
+    let .Axis { origin, dir, radius, .. } = f[k] else { return }
+    let w = connector_wizard(lab_core.PartDef { id: "test:P", name: "P", category: "imported", geometry: .Mesh { asset: "x" }, features: [f[k]] }, move m)
+    // A click beside the hole.
+    w.click(origin.add(across(dir).0.scale(radius + 1.0)), dir)
+    assert w.stage == .Ask
+    w.find_hole()
+    assert w.stage == .Hole && (w.diameter - 2.0 * radius).abs() < 0.05
+    w.add()
+    w.click(origin.add(across(dir).0.scale(radius + 1.0)), dir)
+    w.find_hole()
+    w.fit = .Bore
+    w.male = true
+    w.add()
+    assert w.def.connectors.len() == 2 && w.def.connectors[1].name == "bore_1" && w.def.connectors[1].frame.origin.distance(origin) < 0.1 && w.stage == .Wait
+    // Far away there is no hole.
+    w.click(math.DVec3.new(1000.0, 0.0, 0.0), math.DVec3.Z)
+    w.find_hole()
+    assert w.message == "No round hole found here." && w.stage == .Wait
+    w.click(math.DVec3.ZERO, math.DVec3.X)
+    w.ask_optic()
+    w.optic = 3
+    w.aperture = .Some(20.0)
+    w.add()
+    assert w.def.optical_ports[0].name == "pbs_1" && w.def.optical_ports[0].frame.z.distance(math.DVec3.new(1.0, 1.0, 0.0).normalize_or_zero()) < 1e-12 && w.marks().len() == 3
+    assert port_normal("mirror", math.DVec3.X) == math.DVec3.X && port_normal("hwp", math.DVec3.ZERO) == math.DVec3.Z && optic_note("isolator").contains("leaves from") && optic_note("mirror") == ""
+    assert w.rows().len() == 4 && w.rows()[1].ends_with("mm male") && w.rows()[1].starts_with("bore_1 · bore Ø") && w.rows()[2] == "pbs_1 · pbs port" && w.rows()[3].starts_with("axis · hole Ø")
+    w.remove(3)
+    w.remove(2)
+    w.remove(0)
+    assert w.rows().len() == 1 && w.def.connectors[0].name == "bore_1"
+    w.set_head(true)
+    w.click(math.DVec3.new(0.0, 5.0, 10.0), math.DVec3.Y)
+    w.add()
+    assert w.message == "Enter the wavelength first." && w.stage == .Head
+    w.wave = .Some(780.0)
+    w.way = 2
+    w.add()
+    assert w.def.category == "lasers/heads" && w.def.meta_text("wavelength_nm") == "780" && w.def.connectors[0].name == "seat" && w.def.optical_ports[0].frame.z == math.DVec3.new(-1.0, 0.0, 0.0)
+}

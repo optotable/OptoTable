@@ -1,0 +1,48 @@
+/// Drawings as pixels, drawn in bands at the same time: a page with hundreds of items has to follow the pointer.
+namespace lab_app
+
+/// How many bands a picture has.
+const BANDS: u64 = 16
+
+/// One band: what it was drawn from, and its pixels. A band that is drawn from the same again keeps them.
+priv struct Band { from: u64 = 0, own: str = "", key: str = "", pixels: Vec<u8> = [] }
+
+/// The last picture of the window, so that a drag draws only the bands that it touches.
+pub struct Bands { kept: Vec<Band> = [] }
+
+/// One band of the picture. The drawing is moved up by its place, so that the bands fit together to the pixel.
+priv fn Band.draw(mut b: Band, text: str, places: [(u64, u64, f64, f64)], v: svg.Viewport, from: u64, high: u64) {
+    let t = v.root_tf
+    // The page is never turned on its picture, so a row of points is a height of the page.
+    let own = if t.d > 0.0 && t.b == 0.0 { lab_draw.rows_between(text, places, (from.to_f64() - 2.0 - t.f) / t.d, ((from + high).to_f64() + 2.0 - t.f) / t.d) } else { text.clone() }
+    let key = "$from $high ${v.width} ${v.ref_w} ${v.ref_h} ${t.a} ${t.b} ${t.c} ${t.d} ${t.e} ${t.f}"
+    if key == b.key && own == b.own && b.pixels.len() == 4 * v.width * high { return }
+    b.key = ""
+    let part = svg.Viewport { width: v.width, height: high, root_tf: svg.Transform { a: t.a, b: t.b, c: t.c, d: t.d, e: t.e, f: t.f - from.to_f64() }, ref_w: v.ref_w, ref_h: v.ref_h }
+    let .Some(canvas) = (try svg.canvas_try_new(part.width, high)).ok() else { b.pixels = []; return }
+    let ctx = svg.svg_context_new()
+    svg.render_svg_into(std.bytes.of_str(own), part, 0, false, mut canvas, mut ctx)
+    let done = svg.canvas_into_surface(move canvas)
+    b.pixels = std.mem.replace(mut done.pixels, [])
+    b.own = move own
+    b.key = move key
+}
+
+/// The same pixels as `svg.render` gives, or none for a drawing that cannot be read.
+pub fn svg_pixels(text: str, wide: u64, high: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } { let b = Bands {}; b.pixels(text, wide, high) }
+
+/// The same, with the bands of the picture before.
+pub fn Bands.pixels(mut b: Bands, text: str, wide: u64, high: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let data = std.bytes.of_str(text)
+    // A small drawing is done sooner than its bands are handed out.
+    if data.len() < 20000 || high < 64 { return if (try svg.render(data, wide, high)).ok() is .Some(p) { .Some(p.pixels.clone()) } else { .None } }
+    let .Some(v) = (try svg.probe_svg_viewport(data, wide, high)).ok() else { return .None }
+    let places = lab_draw.row_places(text)
+    let rows = high / BANDS + 1
+    let n = (high + rows - 1) / rows
+    if b.kept.len() != n { b.kept = [Band {} for _ in 0..n] }
+    std.tasks.par_for_chunks_mut(mut b.kept.view_of_mut(), 1, { i, mut part => part[0].draw(text, places, v, i * rows, least(rows, high - i * rows)) })
+    let out: Vec<u8> = Vec.with_capacity_u8(4 * wide * high)
+    for k in b.kept { out.push_bytes(k.pixels.view_of()) }
+    if out.len() == 4 * wide * high { .Some(move out) } else { .None }
+}

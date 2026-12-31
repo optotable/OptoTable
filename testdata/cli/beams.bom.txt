@@ -1,0 +1,16 @@
+﻿Vendor,Part number,Name,Labels,Spec,Quantity
+Generic,,Table 1500×900,,1500×900×210 mm,1
+Generic,bs-cube-1in,"Non-Polarizing Beamsplitter Cube, 1""",BS1,bs_reflect=0.3,1
+Generic,fiber-output,"Fiber Output Collimator, FC/PC",Fiber out,,1
+Generic,hwp-1in,"Half-Wave Plate, Ø1""",HWP1,wp_angle_deg=11,1
+Generic,hwp-1in,"Half-Wave Plate, Ø1""",HWP2,wp_angle_deg=22.5,1
+Generic,laser-head,Laser Head (generic),Laser B,beam_m2=1.2; beam_pol_ellipticity_deg=15; beam_waist_mm=0.25; beam_wavelength_nm=633,1
+Generic,laser-head,Laser Head (generic),Laser A,beam_pol_angle_deg=20; beam_waist_mm=0.4; beam_wavelength_nm=780,1
+Generic,lens-1in,"Plano-Convex Lens, Ø1"", f = 100 mm",L2,focal_length_mm=-80,1
+Generic,lens-1in,"Plano-Convex Lens, Ø1"", f = 100 mm",L1,focal_length_mm=120,1
+Generic,mirror-1in,"Mirror, Ø1""",M1,,1
+Generic,pbs-cube-1in,"Polarizing Beamsplitter Cube, 1""",PBS1,,1
+Generic,qwp-1in,"Quarter-Wave Plate, Ø1""",QWP1,wp_angle_deg=30,1
+Thorlabs,PAF2/M,"Fiber Coupler, FC/PC, f = 7 mm",Coupler B,fiber_mfd_mm=0.8,1
+Thorlabs,PAF2/M,"Fiber Coupler, FC/PC, f = 7 mm",Coupler,linked_to=9,1
+Thorlabs,PDA36A/M,Switchable Gain Si Detector,"D fiber, D side, D top",,3

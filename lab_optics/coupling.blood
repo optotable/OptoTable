@@ -1,0 +1,120 @@
+/// Beam chains, how well a beam fits a fiber, and the lens that would fit it best.
+namespace lab_optics
+
+/// How near a probe must be to a beam, in mm.
+pub const PROBE_TOL_MM: f64 = 2.0
+
+/// The lens that would send most light into the fiber, when only its focal length changes.
+@derive(Copy, Eq)
+pub struct LensMatch { node: u64, focal_mm: f64, coupling: f64 }
+
+/// The place of a port in the list.
+pub fn find_port(ports: [Port], node: u64, name: str) -> Option<u64> { ports.find_index { p => p.node == node && p.port == name } }
+
+/// 1/q for q = re + i im.
+priv fn inverse(re: f64, im: f64) -> (f64, f64) {
+    let n = re * re + im * im
+    (re / n, -im / n)
+}
+
+/// Share of the light, 0 to 1, that a beam q = (re, im) in mm sends into a fiber whose mode is flat and
+/// `mfd_mm` wide at its face.
+pub fn fiber_overlap(re: f64, im: f64, wavelength_nm: f64, mfd_mm: f64) -> f64 {
+    if !(mfd_mm > 0.0 && mfd_mm.is_finite() && wavelength_nm > 0.0 && wavelength_nm.is_finite() && im > 0.0 && re.is_finite() && im.is_finite()) { return 0.0 }
+    let w0 = mfd_mm / 2.0
+    let c = wavelength_nm * 1e-6 / (std.f64.PI * w0 * w0)
+    let u = inverse(re, im)
+    let d = u.0 * u.0 + (u.1 - c) * (u.1 - c)
+    if d > 0.0 && d.is_finite() { (4.0 * u.1 * -c / d).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+priv fn Trace.length_of(t: Trace, i: u64) -> f64 { t.segments[i].start.distance(t.segments[i].end) }
+
+/// Whether piece `b` goes on where piece `a` ends.
+pub fn Trace.joins(t: Trace, a: u64, b: u64) -> bool {
+    t.segments[a].source == t.segments[b].source && t.segments[a].hit.is_some() && t.segments[a].end.distance(t.segments[b].start) < EPS
+        && (t.segments[a].path_start + t.length_of(a) - t.segments[b].path_start).abs() < EPS
+}
+
+/// The pieces from the laser to piece `i`.
+pub fn Trace.chain_to(t: Trace, i: u64) -> Vec<u64> {
+    let chain: Vec<u64> = [i]
+    let j = i
+    let k = i
+    while k > 0 {
+        k -= 1
+        if t.joins(k, j) { chain.push(k); j = k }
+    }
+    chain.reverse()
+    move chain
+}
+
+/// Piece `i` and those after it, along the stronger beam at each splitter.
+pub fn Trace.chain_from(t: Trace, i: u64) -> Vec<u64> {
+    let chain: Vec<u64> = [i]
+    let j = i
+    loop {
+        let best: Option<u64> = .None
+        for m in j + 1..t.segments.len() {
+            if !t.joins(j, m) { continue }
+            // Of two equal halves the later one; rounding must not decide it.
+            if best is .Some(b) && t.segments[m].power < t.segments[b].power * (1.0 - 1e-9) { continue }
+            best = .Some(m)
+        }
+        let .Some(m) = best else { return move chain }
+        chain.push(m)
+        j = m
+    }
+}
+
+/// Share of the light at the end of piece `i` that goes into a fiber mode `mfd_mm` wide.
+pub fn Trace.coupling(t: Trace, i: u64, wavelength_nm: f64, mfd_mm: f64) -> f64 { fiber_overlap(t.segments[i].q_re + t.length_of(i), t.segments[i].q_im, wavelength_nm, mfd_mm) }
+
+/// The beam at a lens, the way from there to the fiber, and the fiber.
+@derive(Copy)
+struct LensWay { re: f64, im: f64, far: f64, wavelength_nm: f64, mfd_mm: f64 }
+
+priv fn LensWay.at(w: LensWay, f: f64) -> f64 {
+    let u = inverse(w.re, w.im)
+    let q = inverse(u.0 - 1.0 / f, u.1)
+    fiber_overlap(q.0 + w.far, q.1, w.wavelength_nm, w.mfd_mm)
+}
+
+priv const LENS_STEPS: u64 = 200
+priv fn lens_step(sign: f64, n: u64) -> f64 { sign * 2.0 * std.f64.pow(20000.0 / 2.0, n.to_f64() / LENS_STEPS.to_f64()) }
+
+/// Looks at focal lengths from 2 mm to 20 m, then closer around the best one.
+priv fn LensWay.search(w: LensWay, sign: f64) -> Option<(f64, f64)> {
+    let best: u64 = 0
+    for n in 1..LENS_STEPS + 1 { if w.at(lens_step(sign, n)) >= w.at(lens_step(sign, best)) { best = n } }
+    let p = lens_step(sign, if best > 0 { best - 1 } else { 0 })
+    let q = lens_step(sign, std.num.min(best + 1, LENS_STEPS))
+    let a = p.min(q)
+    let b = p.max(q)
+    let g = (std.f64.sqrt(5.0) - 1.0) / 2.0
+    for _ in 0..60 {
+        let c = b - g * (b - a)
+        let e = a + g * (b - a)
+        if w.at(c) > w.at(e) { b = e } else { a = c }
+    }
+    let f = (a + b) / 2.0
+    if f.is_finite() && f.abs() > EPS { .Some((f, w.at(f))) } else { .None }
+}
+
+/// The focal length that the last lens before the end of piece `i` should have; none without a lens.
+pub fn Trace.best_lens(t: Trace, i: u64, ports: [Port], wavelength_nm: f64, mfd_mm: f64) -> Option<LensMatch> {
+    let chain = t.chain_to(i)
+    let n = chain.len() - 1
+    while n > 0 {
+        n -= 1
+        let k = chain[n]
+        let .Some(h) = t.segments[k].hit else { continue }
+        if !(find_port(ports, h.node, h.port) is .Some(p) && ports[p].kind == .Lens) { continue }
+        let way = LensWay { re: t.segments[k].q_re + t.length_of(k), im: t.segments[k].q_im, far: t.path_length(i) - t.path_length(k), wavelength_nm, mfd_mm }
+        let plus = way.search(1.0)
+        let minus = way.search(-1.0)
+        let best = if plus is .Some(a) && minus is .Some(b) { if a.1 >= b.1 { a } else { b } } else if plus is .Some(a) { a } else if minus is .Some(b) { b } else { return .None }
+        return .Some(LensMatch { node: h.node, focal_mm: best.0, coupling: best.1 })
+    }
+    .None
+}

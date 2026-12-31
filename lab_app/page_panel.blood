@@ -1,0 +1,303 @@
+/// The panels of the 2D page: its properties or those of what is selected, its check, and its symbols, layers and
+/// pages.
+namespace lab_app
+
+/// A row with a small name on the left.
+priv fn line(mut v: ui.View<Msg>, label: str, t: lab_widgets.Look, body: |mut ui.View<Msg>| -> ()) {
+    v.row("line $label", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(74.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", label, 13.0, lab_widgets.REGULAR, t.soft) }
+        body(mut v)
+    }
+}
+
+priv fn page_field_at(s: State, mut v: ui.View<Msg>, key: str, label: str, f: PageField, unit: str, t: lab_widgets.Look) { edit_field(s, mut v, key, label, .Page(f), t, .Fill, 26.0, lab_widgets.body(), unit, "") }
+
+/// A switch at the right end of a row.
+priv fn at_end(mut v: ui.View<Msg>, key: str, label: str, t: lab_widgets.Look, on: bool, action: str) { v.spacer("free", .Fill, .Fixed(1.0)); lab_widgets.pill(mut v, key, label, t, true, if on { 1 } else { 0 }, .Run("2d:$action")) }
+
+/// A button that runs an action of the page.
+priv fn page_pill(s: State, mut v: ui.View<Msg>, label: str, t: lab_widgets.Look, tone: u64, action: str, ready: bool) { lab_widgets.pill_w(mut v, action, label, t, ready && page_can(s, action), tone, .Hug, "", .Run("2d:$action")) }
+
+/// The same buttons over the whole width: each gets as much of the free room.
+priv fn page_pills(s: State, mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, room: f32, all: [(str, str)]) {
+    let wide = lab_widgets.shared_widths(mut v, [a.0.clone() for a in all], room, 6.0)
+    button_line(mut v, key) { mut v => for i in 0..all.len() { lab_widgets.pill_w(mut v, all[i].1, all[i].0, t, page_can(s, all[i].1), 0, .Fixed(wide[i]), "", .Run("2d:${all[i].1}")) } }
+}
+
+/// A small switch whose choices are actions of the page.
+priv fn page_choice(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, all: [(str, str)], now: u64, room: f32) {
+    let ids: Vec<(str, str)> = [("2d:${a.0}", a.1.clone()) for a in all]
+    lab_widgets.choice(mut v, key, t, ids.view_of(), if now < ids.len() { ids[now].0 } else { "" }, (room - 4.0) / all.len().to_f32()) { x => .Run(x.clone()) }
+}
+
+priv fn heading(mut v: ui.View<Msg>, text: str, room: f32, t: lab_widgets.Look) { lab_widgets.ink_text(mut v, "heading", lab_widgets.cut(mut v, text, ui.Font.sized(15.0, lab_widgets.SEMIBOLD), room), 15.0, lab_widgets.SEMIBOLD, t.text) }
+priv fn button_line(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) { v.row(key, ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v => body(mut v) } }
+
+pub fn page_properties(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let room = w - 2.0 * SIDE
+    v.scroll("page", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: SIDE, top: 8.0, right: SIDE, bottom: 14.0 } }) { mut v =>
+        if s.ed.sel.len() > 1 { of_several(s, mut v, t, room) } else if s.ed.part() != 0 { of_symbol(s, mut v, t, room) } else if s.ed.note() is .Some(i) { of_note(s, mut v, t, s.ed.draft.notes[i], room) } else { of_page(s, mut v, t, room) }
+    }
+}
+
+priv fn of_page(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, room: f32) {
+    let wide = s.ed.draft.wide
+    heading(mut v, "Page", room, t)
+    line(mut v, "Name", t) { mut v => page_field_at(s, mut v, "name", "Page name", .Name, "", t) }
+    line(mut v, "Scale 1:", t) { mut v => page_field_at(s, mut v, "scale", "Fit", .PrintScale, "", t) }
+    page_pills(s, mut v, "area", t, room, [("Use view as area", "page:area"), ("Fit", "page:fit")])
+    title(mut v, "BEAMS OF THE 3D LAYOUT", t)
+    line(mut v, "Draw as", t) { mut v => page_choice(mut v, "beams", t, [("beam-style:line", "Thin"), ("beam-style:width", "Real width")], if wide { 1 } else { 0 }, room - 78.0) }
+    v.row("ratio place", ui.Box { h: .Fixed(32.0), pad: ui.Insets { top: 2.0 } }) { mut v => beam_ratio(s, mut v, t, room) }
+    lab_widgets.wrapped(mut v, "ratio words", if wide { "Real beam diameter times this ratio, the same for every beam." } else { "Width shows how beams converge and diverge." }, room, t.faint)
+    lab_widgets.wrapped(mut v, "help", tool_help(s.ed.tool), room, if s.ed.tool != "" { t.accent_text } else { t.faint })
+}
+
+/// What the next click on the page does.
+pub fn tool_help(tool: str) -> str {
+    if tool == "text" || tool.starts_with("symbol:") { return "Click on the page where it goes. Esc cancels." }
+    if tool != "" { return lab_system.keys("Drag on the page to draw. Ctrl: equal sides, or 45° steps for a line. Shift: from the centre. Esc cancels.") }
+    "Click a part, note or shape on the page to edit it. Drag a frame around several to select them; right-click for more. Drag with the right button to move a zoomed page. R rotates, F flips, F2 edits the label. Insert adds symbols, beams, text and shapes."
+}
+
+/// The place of an angle among 0°, 90°, 180° and 270°; 4 for another one.
+priv fn quarter(angle: f64) -> u64 {
+    let r = angle - 360.0 * std.f64.floor(angle / 360.0)
+    for i in 0..4 { if (r - 90.0 * i.to_f64()).abs() < 1e-6 { return i } }
+    4
+}
+
+priv fn turns(mut v: ui.View<Msg>, t: lab_widgets.Look, angle: f64, room: f32) { page_choice(mut v, "turns", t, [("rot:0", "0°"), ("rot:90", "90°"), ("rot:180", "180°"), ("rot:270", "270°")], quarter(angle), room - 78.0) }
+
+priv fn of_symbol(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, room: f32) {
+    let id = s.ed.part()
+    let e = lab_core.PartEdit { id }
+    if s.ed.draft.part(id) is .Some(p) { e = p.to_owned() }
+    let tag = if s.sheet.part(id) is .Some(p) { p.tag.clone() } else { "" }
+    heading(mut v, s.sheet.name_of(id), room, t)
+    lab_widgets.ink_text(mut v, "tag", if tag == "" { "Part" } else { "Tag $tag" }, 11.0, lab_widgets.REGULAR, t.faint)
+    title(mut v, "SYMBOL", t)
+    line(mut v, "Rotation", t) { mut v => turns(mut v, t, e.rotation, room) }
+    line(mut v, "Mirror", t) { mut v => at_end(mut v, "flip", if e.flip { "⇋ Flipped" } else { "⇋ Flip" }, t, e.flip, "flip") }
+    line(mut v, "Show", t) { mut v => at_end(mut v, "hide", if e.hidden || s.sheet.is_none(id) { "Hidden" } else { "Shown" }, t, false, "hide") }
+    title(mut v, "LABEL", t)
+    line(mut v, "Text", t) { mut v => page_field_at(s, mut v, "label text", if tag == "" { "Label" } else { tag }, .Label, "", t) }
+    let side: u64 = match e.label_place { .Auto => 0, .Above => 1, .Below => 2, .Left => 3, .Right => 4, .Hidden => 5 }
+    page_choice(mut v, "sides", t, [("labelpos:auto", "Auto"), ("labelpos:above", "Above"), ("labelpos:below", "Below"), ("labelpos:left", "Left"), ("labelpos:right", "Right"), ("labelpos:hidden", "Hidden")], side, room)
+    title(mut v, "POSITION", t)
+    v.col("follows", ui.Box { style: v.style(ui.Style { bg: .Some(t.tile), radius: 6.0 }), w: .Fixed(room), h: .Hug, pad: ui.Insets.all(10.0) }) { mut v => lab_widgets.wrapped(mut v, "text", moved_words(e), room - 20.0, t.soft) }
+    page_pills(s, mut v, "back", t, room, [("Back to 3D position", "back3d")])
+}
+
+/// How a part differs from its place in the 3D layout.
+pub fn moved_words(e: lab_core.PartEdit) -> str {
+    if e.dx == 0.0 && e.dy == 0.0 && e.rotation == 0.0 && !e.flip && e.scale == 1.0 { return "Follows the 3D layout. Drag the symbol to move it in the diagram only." }
+    "Moved ${std.text.fmt_f64_fixed(e.dx, 1)}, ${std.text.fmt_f64_fixed(e.dy, 1)} mm and turned ${std.text.fmt_f64_fixed(e.rotation, 0)}° in the diagram only. The 3D layout is unchanged."
+}
+
+priv fn of_note(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, n: lab_core.PageNote, room: f32) {
+    let styled = !n.is_symbol() && !n.is_beam()
+    heading(mut v, lab_draw.note_title(s.all, n, ""), room, t)
+    line(mut v, "Text", t) { mut v => page_field_at(s, mut v, "note text", if n.shape == .None && n.kind == .Dimension { "Length" } else { "Text" }, .Text, "", t) }
+    if n.is_symbol() {
+        title(mut v, "SYMBOL", t)
+        line(mut v, "Rotation", t) { mut v => turns(mut v, t, n.rotation, room) }
+        line(mut v, "Angle", t) { mut v => page_field_at(s, mut v, "angle", "Angle", .Angle, "°", t) }
+        line(mut v, "Mirror", t) { mut v => at_end(mut v, "flip", if n.flip { "⇋ Flipped" } else { "⇋ Flip" }, t, n.flip, "flip") }
+        line(mut v, "Scale", t) { mut v => page_field_at(s, mut v, "scale", "Scale", .Size, "×", t) }
+    }
+    if n.is_beam() {
+        title(mut v, "BEAM", t)
+        let profile: u64 = if n.focus.is_some() { 3 } else if (n.d1 - n.d2).abs() < 1e-6 { 0 } else if n.d1 > n.d2 { 1 } else { 2 }
+        page_choice(mut v, "profile", t, [("note-style:profile:parallel", "Parallel"), ("note-style:profile:converging", "Converging"), ("note-style:profile:diverging", "Diverging"), ("note-style:profile:focus", "Focus")], profile, room)
+        let rows: Vec<(str, str, PageField)> = [("Wavelength", "nm", .Nm), ("Start width", "mm", .D1), ("End width", "mm", .D2), ("Focus at", "%", .Focus), ("Focus width", "mm", .FocusD)]
+        for i in 0..if profile == 3 { 5u64 } else { 3 } { let r = (rows[i].0.clone(), rows[i].1.clone(), rows[i].2); line(mut v, r.0, t) { mut v => page_field_at(s, mut v, "field", r.0, r.2, r.1, t) } }
+        lab_widgets.wrapped(mut v, "drawn", "An illustration: the widths are drawn as typed, in mm on the page. They are not calculated.", room, t.faint)
+    }
+    title(mut v, "STYLE", t)
+    if styled {
+        line(mut v, "Colour", t) { mut v =>
+            for c in [("", "Ink of the page"), ("#e03131", "Red"), ("#f08c00", "Orange"), ("#2f9e44", "Green"), ("#1971c2", "Blue"), ("#7048e8", "Violet"), ("#868e96", "Grey")] {
+                let on = n.color == c.0
+                let paint = lab_draw.rgb_of(if c.0 == "" { "#111111" } else { c.0 })
+                v.rect("dot ${c.1}", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(paint.r, paint.g, paint.b, 1.0)), radius: 9.0, border_w: if on { 3.0 } else { 1.0 }, border: .Some(if on { t.accent } else { t.field_border }) }) })
+                v.describe_label(c.1)
+                lab_widgets.act(mut v, true, on, "", .Run("2d:note-style:color:${c.0}"))
+            }
+        }
+        line(mut v, "Own colour", t) { mut v => page_field_at(s, mut v, "color", "#1971c2", .Color, "", t) }
+    }
+    if n.is_box() { line(mut v, "Fill", t) { mut v => page_choice(mut v, "fill", t, [("note-style:fill:none", "None"), ("note-style:fill:light", "Light"), ("note-style:fill:solid", "Solid")], match n.fill { .None => 0, .Light => 1, .Solid => 2 }, room - 78.0) } }
+    if styled && !n.is_text() {
+        line(mut v, "Line", t) { mut v => page_choice(mut v, "width", t, [("note-style:width:1", "Thin"), ("note-style:width:2", "Medium"), ("note-style:width:4", "Thick")], if n.width < 1.5 { 0 } else if n.width < 3.0 { 1 } else { 2 }, room - 78.0) }
+        line(mut v, "Dashed", t) { mut v => at_end(mut v, "dash", if n.dash { "On" } else { "Off" }, t, n.dash, "note-style:dash") }
+    }
+    if !n.is_symbol() { line(mut v, "Text size", t) { mut v => page_choice(mut v, "size", t, [("note-style:size:0.75", "S"), ("note-style:size:1", "M"), ("note-style:size:1.6", "L"), ("note-style:size:2.4", "XL")], if n.size < 0.9 { 0 } else if n.size < 1.3 { 1 } else if n.size < 2.0 { 2 } else { 3 }, room - 78.0) } }
+    line(mut v, "Order", t) { mut v => page_choice(mut v, "order", t, [("order:front", "In front"), ("order:behind", "Behind")], if n.behind { 1 } else { 0 }, room - 78.0) }
+    button_line(mut v, "copy") { mut v => page_pill(s, mut v, "Duplicate", t, 0, "note-copy", true); page_pill(s, mut v, "Delete", t, 2, "delete", true) }
+    lab_widgets.wrapped(mut v, "help", note_help(n), room, t.faint)
+}
+
+/// What the pointer and the keys do with a note.
+pub fn note_help(n: lab_core.PageNote) -> str {
+    if n.is_symbol() { return lab_system.keys("Drag it on the page to move it. R rotates, F flips, F2 edits the label, Ctrl+D duplicates.") }
+    if n.is_beam() { return lab_system.keys("Drag a white square to move an end: it snaps to other beams, symbols and 45° steps. Ctrl: only 45° steps. Shift: both ends, around the centre. A new beam started on this one's end goes on from it.") }
+    if n.is_text() { return lab_system.keys("Drag it on the page to move it. Arrow keys nudge it, Ctrl+D duplicates.") }
+    lab_system.keys("Drag its line to move it, or a white square to change its size. Ctrl: equal sides, or 45° steps for a line. Shift: around the centre. Arrow keys nudge it, Ctrl+D duplicates.")
+}
+
+priv fn of_several(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, room: f32) {
+    let parts = s.ed.parts().len()
+    let notes = s.ed.notes().len()
+    let one = s.ed.is_group()
+    heading(mut v, "${if one { "Group of " } else { "" }}${parts + notes}${if one { " objects" } else { " objects selected" }}", room, t)
+    lab_widgets.ink_text(mut v, "which", lab_widgets.cut(mut v, if parts == 0 { "Drawn on this page" } else if notes == 0 { "Parts of the 3D layout" } else { "$parts from the 3D layout, $notes drawn on this page" }, lab_widgets.caption(), room), 11.0, lab_widgets.REGULAR, t.faint)
+    button_line(mut v, "groups") { mut v => page_pill(s, mut v, "Group", t, 0, "group", true); page_pill(s, mut v, "Ungroup", t, 0, "ungroup", true) }
+    button_line(mut v, "turn") { mut v => page_pill(s, mut v, "Rotate 90°", t, 0, "rotate:90", true); page_pill(s, mut v, "⇋ Flip", t, 0, "flip", true) }
+    button_line(mut v, "copy") { mut v => page_pill(s, mut v, "Duplicate", t, 0, "note-copy", true); page_pill(s, mut v, if notes == 0 { "Hide" } else { "Delete" }, t, if notes > 0 { 2 } else { 0 }, "delete", true) }
+    v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+    lab_widgets.wrapped(mut v, "help", "Drag one to move them all; arrow keys nudge them. ${lab_system.keys("Ctrl+click")} adds one or takes it out. Click an object of a selected group to change only that one.${if parts > 0 && notes > 0 { " Delete removes what was drawn and hides the parts. Duplicate copies what was drawn." } else { "" }}", room, t.faint)
+}
+
+/// The findings of the diagram check, each with a button that mends it.
+pub fn check_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    v.scroll("check", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if s.page_issues.len() == 0 { v.row("none", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "No problems in the diagram.", 13.0, lab_widgets.REGULAR, t.soft) } }
+        for i in 0..s.page_issues.len() {
+            let issue = s.page_issues[i].clone()
+            v.row("i$i", ui.Box { w: .Fixed(w - 16.0), h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(if issue.level == 2 { t.danger } else { t.warning }), radius: 3.5 }) })
+                v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, issue.text, lab_widgets.body(), w - 100.0), 13.0, lab_widgets.REGULAR, t.text) }
+                lab_widgets.pill(mut v, "fix", "Fix", t, true, 0, .Run("2d:${issue.fix}"))
+            }
+        }
+    }
+}
+
+// ---- symbols, layers and pages ----
+
+fn symbols_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let one = s.ed.part() != 0
+    let ready = !s.palette_change || one
+    let picking = s.ed.tool.starts_with("symbol:")
+    let say = if !s.palette_change { if picking { "Now click on the page. Esc cancels." } else { "Pick a symbol, then click on the page." } } else if one { "Click a symbol to use it for this part." } else { "Select a part of the 3D layout on the page first." }
+    let ink = if !s.palette_change && picking { t.accent_text } else { t.soft }
+    let now: u64 = if s.palette_change { 1 } else { 0 }
+    if w >= 624.0 {
+        // At the bottom there is room for all of it in one row.
+        v.row("use", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            page_choice(mut v, "how", t, [("palette-add", "Add to page"), ("palette-change", if one { lab_widgets.cut(mut v, "Change ${s.sheet.name_of(s.ed.part())}", ui.Font.sized(11.0, lab_widgets.SEMIBOLD), 146.0) } else { "Change part" })], now, 304.0)
+            lab_widgets.search_box(mut v, "search", "Search symbols…", s.symbol_filter, t, .Fixed(170.0), 26.0, true) { move x => .SymbolFilter(move x) }
+            v.on_key(.Escape, ui.Mods {}, .SymbolFilter(""))
+            if s.palette_change { page_pill(s, mut v, "Auto", t, 0, "symbol:Auto", true); page_pill(s, mut v, "None", t, 0, "symbol:None", true) }
+            lab_widgets.ink_text(mut v, "hint", lab_widgets.cut(mut v, say, lab_widgets.caption(), w - 490.0 - (if s.palette_change { 140.0 } else { 0.0 })), 11.0, lab_widgets.REGULAR, ink)
+        }
+    } else {
+        v.row("use", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center }) { mut v => page_choice(mut v, "how", t, [("palette-add", "Add to page"), ("palette-change", "Change part")], now, w) }
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        lab_widgets.search_box(mut v, "search", "Search symbols…", s.symbol_filter, t, .Fixed(w), 26.0, true) { move x => .SymbolFilter(move x) }
+        v.on_key(.Escape, ui.Mods {}, .SymbolFilter(""))
+        v.spacer("gap 2", .Fixed(1.0), .Fixed(6.0))
+        if s.palette_change { v.row("choice", ui.Box { w: .Fixed(w), h: .Fixed(34.0), gap: 8.0 }) { mut v => page_pill(s, mut v, "Auto", t, 0, "symbol:Auto", true); page_pill(s, mut v, "None", t, 0, "symbol:None", true) } }
+        lab_widgets.ink_text(mut v, "hint", lab_widgets.cut(mut v, say, lab_widgets.caption(), w), 11.0, lab_widgets.REGULAR, ink)
+    }
+    v.spacer("gap 3", .Fixed(1.0), .Fixed(7.0))
+    let groups = symbol_groups(s.all, s.symbol_filter)
+    v.scroll("tiles", ui.Box { h: .Fill }) { mut v =>
+        if groups.len() == 0 { lab_widgets.ink_text(mut v, "none", "No symbol matches the search.", 13.0, lab_widgets.REGULAR, t.soft); return }
+        let placed = tile_places(groups, w)
+        let step = tile_steps(w)
+        v.stack("list", ui.Box { w: .Fixed(w), h: .Fixed(placed.1) }) { mut v =>
+            v.col("all", ui.Box { w: .Fixed(w), h: .Fixed(placed.1) }) { mut v =>
+                for g in groups {
+                    v.row("title ${g.0}", ui.Box { h: .Fixed(22.0), pad: ui.Insets { top: 3.0 } }) { mut v => lab_widgets.spaced(mut v, "text", std.text.upper(g.0), t.faint) }
+                    let k: u64 = 0
+                    while k < g.1.len() {
+                        v.row("line ${g.0} $k", ui.Box { h: .Fixed(90.0) }) { mut v =>
+                            for j in k..least(k + step.0, g.1.len()) {
+                                let i = g.1[j]
+                                let on = s.ed.tool == "symbol:${s.all[i].id}"
+                                v.col("tile ${s.all[i].id}", ui.Box { style: v.style(ui.Style { bg: .Some(t.tile), hover_bg: if ready { .Some(t.control_hover) } else { .None }, radius: 6.0, border_w: if on { 2.0 } else { 0.0 }, border: .Some(t.accent) }), w: .Fixed(step.1 - 6.0), h: .Fixed(84.0), align: .Center, pad: ui.Insets { top: 50.0 } }) { mut v =>
+                                    let lines = two_lines(mut v, s.all[i].name, step.1 - 10.0)
+                                    for n in 0..lines.len() { v.row("l$n", ui.Box { w: .Hug, h: .Fixed(13.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "name", lines[n], 11.0, lab_widgets.REGULAR, if ready { t.text } else { t.faint }) } }
+                                }
+                                v.describe_label(s.all[i].name)
+                                lab_widgets.act(mut v, ready, on, "", .Run(if s.palette_change { "2d:symbol:${s.all[i].id}" } else { "2d:tool:symbol:${s.all[i].id}" }))
+                                v.spacer("after $j", .Fixed(6.0), .Fixed(1.0))
+                            }
+                        }
+                        k += step.0
+                    }
+                }
+            }
+            lab_widgets.slot_image(mut v, "pictures", w, placed.1, TILES_SLOT)
+        }
+    }
+}
+
+priv fn pane_title(mut v: ui.View<Msg>, text: str, t: lab_widgets.Look) {
+    v.row("title $text", ui.Box { h: .Fixed(26.0), align: .End }) { mut v => lab_widgets.spaced(mut v, "text", text, t.faint) }
+}
+
+/// What is on the page: the parts, then what was drawn. Item, tag, name, and whether it is hidden and changed.
+pub fn page_objects(s: State) -> Vec<(lab_draw.Item, str, str, bool, bool)> {
+    let out: Vec<(lab_draw.Item, str, str, bool, bool)> = []
+    for p in s.sheet.parts {
+        if !p.optical { continue }
+        let e = s.ed.draft.part(p.node)
+        out.push((.Part(p.node), p.tag.clone(), p.name.clone(), p.none || (if e is .Some(x) { x.hidden } else { false }), if e is .Some(x) { x.is_edited() } else { false }))
+    }
+    for i in 0..s.ed.draft.notes.len() {
+        let .Some(n) = s.ed.draft.notes.get_view(i) else { continue }
+        out.push((.Note(i), match n.shape { .None => "Note", .Symbol => "Sym", .Beam => "Beam", _ => "Shape" }, lab_draw.note_title(s.all, n, n.text), false, false))
+    }
+    move out
+}
+
+fn layers_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    v.scroll("layers", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        pane_title(mut v, "LAYERS", t)
+        let e = s.ed.draft.clone()
+        for l in [("holes", "Grid holes", e.holes), (if e.symbols { "mode:outline" } else { "mode:symbols" }, "Symbols", e.symbols), ("labels", "Labels", e.labels), ("arrows", "Beam arrows", e.arrows), ("crop", "Crop to optics", e.crop)] {
+            v.row(l.1, ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.control_hover), radius: 4.0 }), w: .Fixed(w), h: .Fixed(26.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                lab_widgets.icon(mut v, "eye", "eye", 14.0, if l.2 { t.text } else { t.faint })
+                lab_widgets.ink_text(mut v, "label", l.1, 13.0, lab_widgets.REGULAR, if l.2 { t.text } else { t.faint })
+            }
+            v.describe_label(l.1)
+            if l.2 { v.describe(ui.SELECTED, "") }
+            v.on_click(.Run("2d:${l.0}"))
+        }
+        pane_title(mut v, "OBJECTS", t)
+        for o in page_objects(s) {
+            let on = s.ed.has(o.0)
+            let which = match o.0 { .Part(id) => "id:$id", .Note(i) => "note:$i" }
+            v.row("o$which", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 4.0 }), w: .Fixed(w), h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.row("tag", ui.Box { w: .Fixed(34.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, o.1, lab_widgets.caption(), 34.0), 11.0, lab_widgets.REGULAR, if on { t.accent_text } else { t.faint }) }
+                v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, o.2, lab_widgets.body(), w - 72.0), 13.0, lab_widgets.REGULAR, if o.3 { t.text.scale_alpha(0.45) } else { t.text }) }
+                if o.4 { v.rect("changed", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(t.warning), radius: 3.0 }) }) }
+            }
+            v.describe_label(o.2)
+            if on { v.describe(ui.SELECTED, "") }
+            v.on_click(.Run("2d:select-$which"))
+            // The press of a button selects, with the held keys; a click is what the keys and a screen reader do.
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button, clicks: _ } && button == .Left { .Send(.Run("2d:${if e.mods.cmd || e.mods.shift { "toggle" } else { "select" }}-$which")) } else { .Pass } }
+        }
+    }
+}
+
+/// The names of the pages, and which one is shown.
+pub fn page_names(s: State) -> Vec<str> { if s.ed.draft.pages.len() == 0 { ["Page 1".clone()] } else { [p.name.clone() for p in s.ed.draft.pages] } }
+
+fn pages_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let names = page_names(s)
+    for i in 0..names.len() {
+        let on = i == s.ed.draft.page
+        v.row("page $i", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 4.0 }), w: .Fixed(w), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, "${i + 1}. ${names[i]}", lab_widgets.body(), w - 16.0), 13.0, lab_widgets.REGULAR, t.text) }
+        v.describe_label("${i + 1}. ${names[i]}")
+        if on { v.describe(ui.SELECTED, "") }
+        v.on_click(.Run("2d:page:select:$i"))
+        v.spacer("after $i", .Fixed(1.0), .Fixed(2.0))
+    }
+    v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+    page_pills(s, mut v, "buttons", t, w, [("New page", "page:add"), ("Delete", "page:delete")])
+}

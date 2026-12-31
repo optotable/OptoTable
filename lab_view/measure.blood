@@ -1,0 +1,48 @@
+/// The Measure tool: which point of the room is under the pointer, and the two points between which it measures.
+namespace lab_view
+
+/// How near the pointer must be to a part or hole, in points of the page.
+const REACH: f64 = 12.0
+
+@derive(Copy, Eq)
+pub struct Measure { a: Option<math.DVec3> = .None, b: Option<math.DVec3> = .None, hover: Option<math.DVec3> = .None }
+
+/// The first click sets one end, the second the other, and the third begins again.
+pub fn Measure.click(mut m: Measure, p: Option<math.DVec3>) {
+    if m.a.is_some() && m.b.is_some() { m = Measure { hover: m.hover } } else if m.a.is_some() { m.b = p } else { m.a = p }
+}
+
+/// The distance between two points.
+pub fn measure(a: math.DVec3, b: math.DVec3) -> f64 { a.distance(b) }
+
+/// The hole of a table that is nearest to a point of the room.
+pub fn hole_near(d: lab_core.Document, table: u64, p: math.DVec3) -> Option<math.DVec3> {
+    let .Some(pose) = d.platform_pose(table) else { return .None }
+    let .Some(plate) = d.platform(table) else { return .None }
+    let .Some(holes) = (try lab_core.compute_holes(plate)).ok() else { return .None }
+    let local = math.DQuat.from_rotation_z(-pose.1).mul_vec3(p.sub(pose.0))
+    let .Some(hit) = lab_mates.snap(holes, local.truncate(), holes.pitch.x.max(holes.pitch.y)) else { return .None }
+    .Some(pose.0.add(math.DQuat.from_rotation_z(pose.1).mul_vec3(hit.position.extend(0.0))))
+}
+
+/// The point under the pointer: the middle of a part when it is near, else a hole, else the surface or the floor.
+pub fn measure_point(s: Scene3, d: lab_core.Document, c: lab_render.Camera, size: lab_render.PageSize, at: math.DVec2) -> Option<math.DVec3> {
+    let best: f64 = REACH
+    let found: Option<math.DVec3> = .None
+    for n in d.nodes {
+        let .Some(p) = d.world_pose(n.id) else { continue }
+        let .Some(q) = c.place(p.0, size) else { continue }
+        if q.distance(at) <= best { best = q.distance(at); found = .Some(p.0) }
+    }
+    if found.is_some() { return found }
+    let ray = c.ray(at, size)
+    let hit = lab_render.pick(s.view, c, size, at)
+    let p = ray.0.add(ray.1.scale(hit.1))
+    let table: Option<u64> = match hit.0 { .Part(id) => d.root_platform(id), .Table(id) => .Some(id), .Nothing => .None }
+    if hit.0 == .Nothing {
+        if ray.1.z >= -1e-9 { return .None }
+        return .Some(ray.0.add(ray.1.scale(-ray.0.z / ray.1.z)))
+    }
+    if table is .Some(t) && hole_near(d, t, p) is .Some(h) && c.place(h, size) is .Some(q) && q.distance(at) <= REACH { return .Some(h) }
+    .Some(p)
+}

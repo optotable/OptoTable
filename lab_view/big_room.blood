@@ -1,0 +1,145 @@
+/// Made-up rooms with thousands of parts, the same as those of LabSetup's speed tests; the window does not use them.
+///
+/// Each table holds cells of about 100 parts: a laser, a folded beam path through real stacks (base, holder, post,
+/// mount, optic) to a detector, and spare stacks beside it. Every second cell has two stacks that run into each other,
+/// every third a stack that stands in its beam.
+namespace lab_view
+
+const CELL_W: f64 = 1200.0
+const CELL_H: f64 = 480.0
+/// Cells of a table along X and along Y.
+const PER_ROW: u64 = 3
+const PER_TABLE: u64 = 9
+const FOOT: str = "thorlabs:BA1/M"
+const QUARTER: f64 = 1.5707963267948966
+
+struct RoomMaker { doc: lab_core.Document, parts: lab_core.Parts, most: u64, table: u64 = 0, holes: lab_core.HoleSet = lab_core.HoleSet {}, stacks: u64 = 0 }
+
+/// One part that stands on the one before it.
+struct StackPart { part: str, attach: lab_core.Attach, position: math.DVec3, rotation: math.DQuat }
+
+priv fn RoomMaker.add(mut b: RoomMaker, name: str, part: str, move p: lab_mates.Placement) -> u64 {
+    let id = b.doc.next_id
+    let .Some(def) = b.parts.get(part) else { return 0 }
+    let n = part_node(def, id, p)
+    n.name = name.clone()
+    b.doc.next_id = id + 1
+    b.doc.nodes.push(move n)
+    id
+}
+
+priv fn spot(parent: lab_core.Parent, move attach: lab_core.Attach, position: math.DVec3, rotation: math.DQuat) -> lab_mates.Placement { lab_mates.Placement { parent, attach: move attach, position, rotation, at: position, turn: rotation } }
+
+/// What stands on the foot: holder, post, mount, and an optic if there is one.
+priv fn stack_on(parts: lab_core.Parts, mount: str, optic: str, slide: f64) -> Vec<StackPart> {
+    let out: Vec<StackPart> = []
+    let below = FOOT.clone()
+    let links: Vec<(str, str, str, f64)> = [("thorlabs:PH30/M", "bottom", "top", 0.0), ("thorlabs:TR30/M", "bottom", "bore", slide), (mount.clone(), "base_tap", "top", 0.0)]
+    if optic != "" { links.push((optic.clone(), "edge", "optic_seat", 0.0)) }
+    for l in links {
+        if parts.get(l.0) is .Some(d) && d.connector(l.1) is .Some(own) && parts.get(below) is .Some(u) && u.connector(l.2) is .Some(hold) {
+            let pose = lab_mates.mate_pose(hold.frame, own.frame, l.3, 0.0)
+            out.push(StackPart { part: l.0.clone(), attach: .Mate { self_conn: l.1.clone(), parent_conn: l.2.clone(), slide: l.3, twist: 0.0 }, position: pose.0, rotation: pose.1 })
+        }
+        below = l.0.clone()
+    }
+    move out
+}
+
+/// Where a point of the top part lies above the foot.
+priv fn port_at(chain: Vec<StackPart>, port: math.DVec3) -> math.DVec3 {
+    let p = math.DVec3.ZERO
+    let q = math.DQuat.IDENTITY
+    for c in chain { p = p.add(q.mul_vec3(c.position)); q = q.mul(c.rotation) }
+    p.add(q.mul_vec3(port))
+}
+
+/// A holder on a foot: on its top face, its axis on the stud.
+priv fn on_foot() -> lab_core.Attach {
+    let up = math.DVec3.new(0.0, 0.0, 1.0)
+    let at = up.scale(10.0)
+    .Constrained { constraints: [
+        lab_core.Constraint { kind: .Concentric, child: .Axis { origin: math.DVec3.ZERO, dir: up, radius: 3.0, hole: true }, parent: .Axis { origin: at, dir: up, radius: 3.0, hole: false } },
+        lab_core.Constraint { kind: .Mate, child: .Plane { origin: math.DVec3.ZERO, normal: up.scale(-1.0) }, parent: .Plane { origin: at, normal: up } },
+    ] }
+}
+
+/// A stack whose optic (or detector) is centred on `at` at beam height and faces `yaw` (0: +Y). With `bolted` it
+/// stands in the nearest hole, so the optic is up to half a pitch off.
+priv fn RoomMaker.stack(mut b: RoomMaker, at: math.DVec2, yaw: f64, mount: str, optic: str, bolted: bool) {
+    if b.doc.nodes.len() + (if optic == "" { 4 } else { 5 }) > b.most { return }
+    b.stacks += 1
+    let port = if b.parts.get(if optic == "" { mount } else { optic }) is .Some(d) && d.optical_ports.len() > 0 { d.optical_ports[0].frame.origin } else { math.DVec3.ZERO }
+    let slide = BEAM_HEIGHT - port_at(stack_on(b.parts, mount, optic, 0.0), port).z
+    let chain = stack_on(b.parts, mount, optic, slide)
+    let turn = math.DQuat.from_rotation_z(yaw)
+    let off = turn.mul_vec3(port_at(chain, port))
+    let position = math.DVec3.new(at.x - off.x, at.y - off.y, 0.0)
+    let attach: lab_core.Attach = .Free
+    if bolted && lab_mates.snap(b.holes, at, b.holes.pitch.x.max(b.holes.pitch.y)) is .Some(hit) { position = hit.position.extend(0.0); attach = .Hole { hole: hit.hole } }
+    let n = b.stacks
+    let below = b.add("S$n base", FOOT, spot(.Platform(b.table), move attach, position, turn))
+    let names = ["holder", "post", "mount", "optic"]
+    for k in 0..chain.len() {
+        // Every fourth holder is held by constraints, not by its thread.
+        let how = if k == 0 && n % 4 == 0 { on_foot() } else { chain[k].attach.clone() }
+        below = b.add("S$n ${names[k]}", chain[k].part, spot(.Node(below), move how, chain[k].position, chain[k].rotation))
+    }
+}
+
+priv fn off(o: math.DVec2, x: f64, y: f64) -> math.DVec2 { math.DVec2.new(o.x + x, o.y + y) }
+
+priv fn RoomMaker.cell(mut b: RoomMaker, number: u64, x0: f64, y0: f64) {
+    let km = "thorlabs:KM100/M"
+    let mirror = "generic:mirror-1in"
+    let lens = "generic:lens-1in"
+    let plate = "generic:hwp-1in"
+    let o = math.DVec2.new(x0, y0)
+    if b.doc.nodes.len() < b.most { let _ = b.add("Laser ${number + 1}", "generic:laser-head", spot(.Platform(b.table), .Free, math.DVec3.new(x0 + 110.0, y0 + 60.0, 0.0), math.DQuat.from_rotation_z(-QUARTER))) }
+    for k in 0..5u64 { b.stack(off(o, 300.0 + 150.0 * k.to_f64(), 60.0), -QUARTER, km, if k % 2 == 0 { plate } else { lens }, false) }
+    // +X to +Y, then to -X.
+    b.stack(off(o, 1100.0, 60.0), QUARTER / 2.0, km, mirror, false)
+    b.stack(off(o, 1100.0, 300.0), 3.0 * (QUARTER / 2.0), km, mirror, false)
+    for k in 0..4u64 { b.stack(off(o, 900.0 - 150.0 * k.to_f64(), 300.0), QUARTER, km, if k % 2 == 0 { plate } else { lens }, false) }
+    // The detector looks along its own +Y at the beam that comes from +X.
+    b.stack(off(o, 300.0, 300.0), -QUARTER, "thorlabs:PDA36A/M", "", false)
+    for k in 0..3u64 {
+        b.stack(off(o, 300.0 + 150.0 * k.to_f64(), 180.0), 0.0, km, mirror, true)
+        b.stack(off(o, 300.0 + 150.0 * k.to_f64(), 420.0), 0.0, km, lens, true)
+    }
+    b.stack(if number % 2 == 0 { off(o, 330.0, 420.0) } else { off(o, 750.0, 420.0) }, 0.4, km, mirror, false)
+    b.stack(if number % 3 == 0 { off(o, 1000.0, 300.0) } else { off(o, 900.0, 420.0) }, 0.0, km, plate, false)
+}
+
+/// A room with exactly `count` parts of the built-in library, the same every time.
+pub fn big_room(parts: lab_core.Parts, count: u64) -> lab_core.Document {
+    let cells = (count + 99) / 100
+    let tables = std.num.max((cells + PER_TABLE - 1) / PER_TABLE, 1u64)
+    let columns: u64 = 1
+    while columns * columns * 2 < tables { columns += 1 }
+    let rows = (tables + columns - 1) / columns
+    let doc = lab_core.Document.new("Test room, $count parts")
+    let size = math.DVec2.new(4400.0 * columns.to_f64(), 2300.0 * rows.to_f64())
+    if (try doc.room.with_rectangle(size)).ok() is .Some(r) { doc.room = r.0.clone() }
+    let b = RoomMaker { doc: move doc, parts: parts.clone(), most: count }
+    for number in 0..cells {
+        let table = number / PER_TABLE
+        let place = number % PER_TABLE
+        if place == 0 && lab_core.preset("table-m-3600x1500") is .Some(q) {
+            let id = b.doc.next_id
+            b.doc.next_id += 1
+            let p = lab_core.platform_from_preset(b.doc, q, id, .None)
+            p.position = math.DVec2.new(((table % columns).to_f64() + 0.5) * 4400.0 - size.x / 2.0, ((table / columns).to_f64() + 0.5) * 2300.0 - size.y / 2.0)
+            b.holes = (try lab_core.compute_holes(p)).ok() ?? lab_core.HoleSet {}
+            b.table = id
+            b.doc.platforms.push(move p)
+        }
+        b.cell(number, (place % PER_ROW).to_f64() * CELL_W - 1800.0, (place / PER_ROW).to_f64() * CELL_H - 720.0)
+    }
+    // What a last stack was too big for: feet along the edge of the table.
+    while b.doc.nodes.len() < count {
+        let k = b.doc.nodes.len()
+        let _ = b.add("Base $k", FOOT, spot(.Platform(b.table), .Free, math.DVec3.new(-1700.0 + (count - k).to_f64() * 100.0, 735.0, 0.0), math.DQuat.IDENTITY))
+    }
+    b.doc.clone()
+}

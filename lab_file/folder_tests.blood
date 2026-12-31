@@ -1,0 +1,275 @@
+/// Saving a project folder: all its files or none.
+namespace lab_file
+
+/// A folder with three parts, as it is after it was opened.
+priv fn bench(root: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let _ = try std.sys.Fs.remove_tree(root)
+    let p = Project { doc: lab_core.demo_document(), path: "$root/bench", format: .Folder }
+    p.extras = [EmbeddedFile { name: "parts/${x.0}.toml", data: [x.1] } for x in [("a", 65u8), ("b", 66), ("c", 67)]]
+    save(p)?
+    open(p.path)?
+}
+
+/// Everything below a folder: the names with what is in the files.
+priv fn all_in(folder: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for f in std.fs_ops.walk_dir(folder)? { out.push((f.path.clone(), if f.is_dir { [] } else { std.sys.Fs.read(f.path)? })) }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    move out
+}
+
+/// The user changes the project, one part, drops another and brings a new one.
+priv fn edit(mut p: Project) {
+    p.doc.name = "Edited"
+    p.extras.retain({ e => e.name != "parts/b.toml" && e.name != "parts/a.toml" })
+    p.extras.push(EmbeddedFile { name: "parts/a.toml", data: [1, 2] })
+    p.extras.push(EmbeddedFile { name: "parts/new.toml", data: [78] })
+}
+
+priv fn part(p: Project, name: str) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read("${p.path}/parts/$name.toml")).ok() ?? [] }
+
+priv fn why_not(p: Project) -> str needs { std.sys.Fs, std.sys.Clock } { try { save(p)?; "" } catch { FileError { text } => text } }
+
+/// The disk refuses to put `project.json` in its place, and can still do everything else.
+layer Fs.NoJson: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with(PROJECT_JSON) { fail std.sys.IoError { kind: .Other { code: 1117 }, path: to.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+/// The program is killed when `project.json` is about to be put in place: from there on nothing is written, put back or taken away.
+layer Fs.KilledBefore: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with(PROJECT_JSON) { fail std.sys.IoError { kind: .Other { code: 1117 }, path: to.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code: 1117 }, path: "" } }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code: 1117 }, path: path.clone() } }
+    ..
+}
+
+/// It is killed when `project.json` is in place and the first file is about to be removed.
+layer Fs.KilledAfter: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code: 1117 }, path: "" } }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code: 1117 }, path: path.clone() } }
+    ..
+}
+
+/// The disk refuses to remove a part, and can still do everything else.
+layer Fs.NoRemoval: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("parts/b.toml") { fail std.sys.IoError { kind: .Other { code: 1117 }, path: path.clone() } }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// The disk refuses to put a new picture in place.
+layer Fs.NoPicture: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with(PICTURE) { fail std.sys.IoError { kind: .Denied, path: to.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "a folder that cannot be saved whole stays as it was, and the next save works" {
+    provide { std.sys.Host } {
+        let root = "build/test-whole"
+        // One part is read-only, held by another program, or `project.json` or the last file fails.
+        for what in ["read-only", "read-only and dropped", "held", "last", "removal"] {
+            let p = bench(root)?
+            let was = all_in(root)?
+            edit(mut p)
+            let file = if what == "read-only and dropped" { "$root/bench/parts/b.toml" } else { "$root/bench/parts/a.toml" }
+            let why = ""
+            if what == "held" {
+                hide(file.clone(), true)?
+                why = why_not(p)
+                hide(file.clone(), false)?
+                assert why.starts_with("$file: access was denied")
+            } else if what == "last" {
+                provide { Fs.NoJson } { why = why_not(p) }
+                assert why == "$root/bench: ${lab_system.here().error_text(1117)}"
+            } else if what == "removal" {
+                // `project.json` is new already when this fails.
+                provide { Fs.NoRemoval } { why = why_not(p) }
+                assert why == "$root/bench/parts/b.toml: ${lab_system.here().error_text(1117)}"
+            } else {
+                protect(file.clone(), true)?
+                why = why_not(p)
+                protect(file.clone(), false)?
+                assert why.starts_with("$file: ") && why.contains("read-only")
+            }
+            assert all_in(root)? == was
+            // Nobody else changed anything, so nobody is blamed.
+            let marks = save_marked(p)?
+            let q = open(p.path)?
+            assert q.doc.name == "Edited" && q.mark == marks.own && q.seen.len() == 3 && marks.parts.len() == 3
+            assert part(p, "a") == [1, 2] && part(p, "b") == [] && part(p, "c") == [67] && part(p, "new") == [78]
+        }
+        // A new folder that cannot be made whole is not made at all.
+        let p = bench(root)?
+        p.path = "$root/other/folder"
+        p.mark = 0
+        p.seen = []
+        let was = all_in(root)?
+        provide { Fs.NoJson } { assert why_not(p) != "" }
+        assert all_in(root)? == was
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a part that another program changed or added is only overwritten when the user says so" {
+    provide { std.sys.Host } {
+        let root = "build/test-others"
+        for what in ["a", "b", "new", "json"] {
+            // A part that is written, one that is dropped, one with a new name, and the project itself.
+            let p = bench(root)?
+            edit(mut p)
+            std.sys.Fs.write(if what == "json" { "$root/bench/project.json" } else { "$root/bench/parts/$what.toml" }, if what == "json" { std.bytes.of_str(lab_core.default_document().to_pretty_json()) } else { [90] })?
+            let was = all_in(root)?
+            assert why_not(p) == "${if what == "json" { "$root/bench" } else { "parts/$what.toml" }}: $CHANGED" && all_in(root)? == was
+            p.mark = 0
+            save(p)?
+            assert open(p.path)?.doc.name == "Edited" && part(p, "a") == [1, 2] && part(p, "b") == [] && part(p, "new") == [78]
+        }
+        // Another's change to a part that this window did not touch counts as well.
+        let p = bench(root)?
+        p.doc.name = "Edited"
+        std.sys.Fs.write("$root/bench/parts/c.toml", [67, 10])?
+        std.sys.Fs.write("$root/bench/parts/a.toml", [9])?
+        assert why_not(p) == "parts/a.toml, parts/c.toml: $CHANGED" && part(p, "c") == [67, 10]
+        // The same content from somebody else is no change, and a foreign part stays where it is.
+        p = bench(root)?
+        edit(mut p)
+        std.sys.Fs.write("$root/bench/parts/a.toml", [1, 2])?
+        std.sys.Fs.write("$root/bench/parts/later.toml", [5])?
+        save(p)?
+        assert part(p, "later") == [5]
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a part that somebody deleted is written again, and one that did not change is not touched" {
+    provide { std.sys.Host } {
+        let root = "build/test-gone"
+        let p = bench(root)?
+        std.sys.Fs.remove("$root/bench/parts/b.toml")?
+        // It is read-only, so writing it would fail.
+        protect("$root/bench/parts/c.toml", true)?
+        let before = std.sys.Fs.stat("$root/bench/parts/a.toml")?.modified
+        p.doc.name = "Edited"
+        let why = why_not(p)
+        protect("$root/bench/parts/c.toml", false)?
+        assert why == "" && part(p, "b") == [66] && std.sys.Fs.stat("$root/bench/parts/a.toml")?.modified == before
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a save that is killed in the middle leaves a folder that opens whole" {
+    provide { std.sys.Host } {
+        let root = "build/test-killed"
+        for after in [false, true] {
+            let p = bench(root)?
+            edit(mut p)
+            if after { provide { Fs.KilledAfter } { assert why_not(p) != "" } } else { provide { Fs.KilledBefore } { assert why_not(p) != "" } }
+            // The new parts are there, and those that the old project uses are too. A spare file is no damage.
+            let q = open(p.path)?
+            assert q.lossless && q.repairs.len() == 0 && q.unread.len() == 0 && q.extras.len() == 4
+            assert q.doc.content_eq(if after { p.doc } else { lab_core.demo_document() })
+            assert part(p, "a") == [1, 2] && part(p, "b") == [66] && part(p, "c") == [67] && part(p, "new") == [78]
+            // Only a project that is not in its place yet leaves a half file.
+            assert std.sys.Fs.list(p.path)?.len() == if after { 2 } else { 3 }
+            // It can be saved, and the spare part goes when the project does not want it. The half file goes when it is old.
+            q.doc.name = "Again"
+            q.extras.retain({ e => e.name != "parts/b.toml" })
+            save(q)?
+            sweep_dir(p.path, { n => n.contains(".blood-tmp-") }, -60000)
+            assert open(p.path)?.doc.name == "Again" && part(p, "b") == [] && std.sys.Fs.list(p.path)?.len() == 2
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a picture that cannot be replaced does not stop the save of a folder, and nothing else may be left out" {
+    provide { std.sys.Host } {
+        let root = "build/test-picture"
+        for gone in [false, true] {
+            for what in ["read-only", "held", "last"] {
+                let p = bench(root)?
+                p.extras.push(EmbeddedFile { name: PICTURE, data: [1] })
+                save(p)?
+                p = open(p.path)?
+                edit(mut p)
+                p.extras.retain({ e => e.name != PICTURE })
+                if !gone { p.extras.push(EmbeddedFile { name: PICTURE, data: [2] }) }
+                let file = "$root/bench/$PICTURE"
+                let why = ""
+                if what == "held" {
+                    hide(file.clone(), true)?
+                    why = why_not(p)
+                    hide(file.clone(), false)?
+                } else if what == "read-only" {
+                    protect(file.clone(), true)?
+                    why = why_not(p)
+                    protect(file.clone(), false)?
+                } else { provide { Fs.NoPicture } { why = why_not(p) } }
+                assert why == ""
+                // The layer only refuses to put a file in place, so there the old picture can go.
+                assert ((try std.sys.Fs.read(file)).ok() ?? []) == if gone && what == "last" { [] } else { [1u8] }
+                assert open(p.path)?.doc.name == "Edited" && part(p, "a") == [1, 2] && part(p, "b") == [] && part(p, "new") == [78]
+                // No half file stays, and the next save brings the picture.
+                p.mark = 0
+                assert !(all_in(root)?.any({ f => f.0.contains("blood-tmp") }))
+                save(p)?
+                assert ((try std.sys.Fs.read(file)).ok() ?? []) == if gone { [] } else { [2u8] }
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a folder whose project.json somebody deleted gets it again only when the user says so" {
+    provide { std.sys.Host } {
+        let root = "build/test-no-json"
+        let p = bench(root)?
+        edit(mut p)
+        std.sys.Fs.remove("$root/bench/project.json")?
+        let was = all_in(root)?
+        assert why_not(p) == "$root/bench: $GONE" && all_in(root)? == was
+        p.mark = 0
+        // Without that word it is a folder like any other that is not empty.
+        assert why_not(p).ends_with("is not an OptoTable project folder") && all_in(root)? == was
+        p.again = true
+        save(p)?
+        assert open(p.path)?.doc.name == "Edited" && part(p, "a") == [1, 2] && part(p, "b") == [] && part(p, "new") == [78]
+        // Nothing can be lost in a folder that is empty or gone.
+        p = bench(root)?
+        std.sys.Fs.remove_tree(p.path)?
+        save(p)?
+        assert open(p.path)?.extras.len() == 3
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a project folder that comes back from an autosave knows its part files" {
+    provide { std.sys.Host } {
+        let root = "build/test-back"
+        let p = bench(root)?
+        edit(mut p)
+        p.unread = ["parts/held.toml"]
+        let s = begin_session("$root/s", 1, 1, "x")?
+        let _ = try autosave(mut s, p, "x", 5)
+        let dir = s.dir.clone()
+        abandon_session(move s)
+        let info = session_from(std.sys.Fs.read_text("$dir/${SESSION}")?)
+        let back = recover(Candidate { dir: dir.clone(), info: move info, saved_ms: 5 })?
+        assert back.seen == p.seen && back.unread == p.unread && back.mark == p.mark
+        save(back)?
+        assert part(p, "a") == [1, 2] && part(p, "b") == [] && part(p, "new") == [78]
+        std.sys.Fs.remove_tree(root)?
+    }
+}

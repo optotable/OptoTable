@@ -1,0 +1,96 @@
+{
+  "added": [],
+  "changed": [],
+  "constraints": [
+    {
+      "detail": "Mate (offset 12.50 mm, angle 0.00°)",
+      "id": 7,
+      "kind": "added",
+      "name": "M1"
+    },
+    {
+      "detail": "Concentric (offset 0.00 mm, angle 30.00°)",
+      "id": 14,
+      "kind": "added",
+      "name": "L1 (f = 100 mm) · post holder"
+    }
+  ],
+  "moved": [
+    {
+      "distance_mm": 59.57558224642039,
+      "from": {
+        "position_mm": [
+          -137.5,
+          -237.5,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          45.000000000000014,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 7,
+      "name": "M1",
+      "to": {
+        "position_mm": [
+          -135.37867965644037,
+          -239.62132034355963,
+          815.5
+        ],
+        "rotation_zyx_deg": [
+          45.00000000000001,
+          6.3611093629270335e-15,
+          90.00000000000001
+        ]
+      },
+      "turn_deg": 90.00000000000001
+    },
+    {
+      "distance_mm": 0.0,
+      "from": {
+        "position_mm": [
+          62.5,
+          162.5,
+          810.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 14,
+      "name": "L1 (f = 100 mm) · post holder",
+      "to": {
+        "position_mm": [
+          62.5,
+          162.5,
+          810.0
+        ],
+        "rotation_zyx_deg": [
+          29.999999999999996,
+          -0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 29.999999999999993
+    }
+  ],
+  "platforms": [
+    {
+      "detail": "Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 120.0 } → Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [ExclusionZone { name: \"Zone 1\", shape: Rect { center: DVec2(200.0, -300.0), size: DVec2(150.0, 100.0) } }, ExclusionZone { name: \"Zone 2\", shape: Circle { center: DVec2(-400.0, 250.0), radius: 60.0 } }] }) Legs { size: 120.0, inset: 120.0 }",
+      "id": 1,
+      "kind": "changed",
+      "name": "Table A"
+    },
+    {
+      "detail": "",
+      "id": 36,
+      "kind": "added",
+      "name": "plate_with_cutout"
+    }
+  ],
+  "removed": [],
+  "sources": []
+}

@@ -1,0 +1,89 @@
+/// LabSetup's own tests for the arrow keys and for moves of several parts, with its expected values.
+namespace lab_mates
+
+priv fn plain(id: u64, parent: lab_core.Parent, attach: lab_core.Attach, at: math.DVec3) -> lab_core.Node {
+    lab_core.Node { id, name: "n$id", part: "p", parent, attach: attach.clone(), position: at, shape: .Box { size: math.DVec3.splat(1.0) } }
+}
+
+priv fn table(id: u64) -> lab_core.Platform {
+    lab_core.Platform { id, name: "T$id", kind: .OpticalTable, surface: .Stainless, outline: .Rectangle { size: math.DVec2.new(1200.0, 900.0) }, thickness: 100.0, top_height: 800.0, position: math.DVec2.ZERO, rotation_z: 0.0, hole_grid: .Some(lab_core.HoleGrid.metric()), support: .Fixed }
+}
+
+priv fn mate(slide: f64) -> lab_core.Attach { .Mate { self_conn: "a", parent_conn: "b", slide, twist: 0.0 } }
+
+const O: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+priv fn nudge_problem(d: lab_core.Document, ids: Vec<u64>, how: Nudge) -> str { try { let _ = nudge(d, ids.clone(), how)?; "" } catch { lab_core.CommandError { text } => text } }
+
+test "the arrow keys move a stack hole by hole" {
+    let d = lab_core.Document.new("t")
+    d.platforms.push(table(1))
+    let holes = lab_core.compute_holes(d.platforms[0])?
+    let at = lab_core.LatticeIndex { i: 5, j: 5 }
+    d.nodes = [plain(2, .Platform(1), .Hole { hole: at }, holes.position(at).extend(0.0)), plain(3, .Node(2), mate(0.0), O), plain(4, .Platform(1), .Free, O)]
+    let h = lab_core.History {}
+    // The mated part moves the bottom of its stack.
+    let _ = h.execute(mut d, nudge(d, [3], .Step { x: 1, y: 0 })?)?
+    assert d.nodes[0].attach == .Hole { hole: lab_core.LatticeIndex { i: 6, j: 5 } } && d.nodes[0].position.x == holes.position(at).x + 25.0
+    // Several parts: each stack once, whatever the order.
+    let _ = h.execute(mut d, nudge(d, [2, 4, 3], .Step { x: 0, y: -5 })?)?
+    assert d.nodes[0].attach == .Hole { hole: lab_core.LatticeIndex { i: 6, j: 0 } } && d.nodes[2].position.y == -125.0
+    let _ = h.execute(mut d, nudge(d, [2], .Fine { x: 1.0, y: 0.0 })?)?
+    assert d.nodes[0].attach == .Free
+    let _ = h.execute(mut d, nudge(d, [4], .Turn { degrees: 15.0 })?)?
+    assert (lab_core.turn_between(d.nodes[2].rotation, math.DQuat.IDENTITY) - lab_core.to_radians(15.0)).abs() < 1e-9
+    for _ in 0..4u64 { let _ = h.undo(mut d)? }
+    assert d.nodes[0].attach == .Hole { hole: at } && d.nodes[2].position == O
+    assert nudge_problem(d, [2], .Step { x: -500, y: 0 }) == "No hole there."
+    d.nodes[0].locked = true
+    assert nudge_problem(d, [3], .Fine { x: 1.0, y: 0.0 }) == "\"n2\" is locked."
+    d.nodes[2].attach = .Joint { joint: lab_core.Joint {} }
+    assert nudge_problem(d, [4], .Turn { degrees: 5.0 }).contains("held by a joint")
+    d.nodes[2] = plain(4, .Room, .Free, O)
+    d.nodes[0].locked = false
+    assert nudge_problem(d, [2, 4], .Step { x: 1, y: 0 }) == "Parts on different tables cannot move together."
+}
+
+priv fn block_problem(d: lab_core.Document, lead: lab_core.Command, others: Vec<u64>) -> str { try { let _ = move_block(d, lead.clone(), others.clone())?; "" } catch { lab_core.CommandError { text } => text } }
+priv fn to(n: lab_core.Node, attach: lab_core.Attach, by: math.DVec3) -> lab_core.Command { .SetAttach { id: n.id, parent: n.parent, attach: attach.clone(), position: n.position.add(by), rotation: n.rotation } }
+
+test "parts move together by whole holes, or not at all" {
+    let d = lab_core.Document.new("t")
+    d.platforms.push(table(1))
+    let holes = lab_core.compute_holes(d.platforms[0])?
+    let at = lab_core.LatticeIndex { i: 10, j: 10 }
+    let p = holes.position(at).extend(0.0)
+    let a = plain(2, .Platform(1), .Hole { hole: at }, p)
+    let b = plain(3, .Platform(1), .Free, p.add(math.DVec3.new(5.0, 5.0, 0.0)))
+    d.nodes = [a.clone(), b.clone()]
+    let was = d.clone()
+    let h = lab_core.History {}
+    // The part that stands free keeps its place beside the other one.
+    let _ = h.execute(mut d, move_block(d, to(a, .Hole { hole: lab_core.LatticeIndex { i: 12, j: 10 } }, math.DVec3.new(50.0, 0.0, 0.0)), [3])?)?
+    assert d.nodes[0].attach == .Hole { hole: lab_core.LatticeIndex { i: 12, j: 10 } } && d.nodes[1].position == b.position.add(math.DVec3.new(50.0, 0.0, 0.0)) && d.nodes[1].attach == .Free
+    let _ = h.undo(mut d)?
+    assert d.content_eq(was)
+    // A free part that is dragged goes by whole holes too, when another one stands in a hole.
+    let _ = h.execute(mut d, move_block(d, to(b, .Free, math.DVec3.new(35.0, 0.0, 0.0)), [2])?)?
+    assert d.nodes[0].attach == .Hole { hole: lab_core.LatticeIndex { i: 11, j: 10 } } && d.nodes[1].position == b.position.add(math.DVec3.new(25.0, 0.0, 0.0))
+    let _ = h.undo(mut d)?
+    // Off the table: nothing moves.
+    let last = lab_core.LatticeIndex { i: holes.first.i + holes.cols.to_i64() - 1, j: 10 }
+    let edge = d.clone()
+    edge.nodes[1] = plain(3, .Platform(1), .Hole { hole: last }, holes.position(last).extend(0.0))
+    assert block_problem(edge, to(a, .Hole { hole: lab_core.LatticeIndex { i: 11, j: 10 } }, math.DVec3.new(25.0, 0.0, 0.0)), [3]) == "A part would leave the table."
+    let shut = d.clone()
+    shut.nodes[1].locked = true
+    assert block_problem(shut, to(a, .Free, math.DVec3.new(25.0, 0.0, 0.0)), [3]) == "\"n3\" is locked."
+    let away = d.clone()
+    away.nodes[1].parent = .Room
+    assert block_problem(away, to(a, .Free, math.DVec3.new(25.0, 0.0, 0.0)), [3]) == "Parts on different tables cannot move together."
+    // Without holes the move is exact, and a turn stays with the dragged part.
+    let free = d.clone()
+    free.nodes[0].attach = .Free
+    let by = math.DVec3.new(12.3, -7.8, 0.0)
+    let _ = h.execute(mut free, move_block(free, to(free.nodes[0], .Free, by), [3])?)?
+    assert free.nodes[1].position == b.position.add(by)
+    let turned: lab_core.Command = .SetAttach { id: 2, parent: .Platform(1), attach: .Free, position: p, rotation: math.DQuat.from_rotation_z(0.5) }
+    assert move_block(d, move turned, [3])? is .SetAttach { .. }
+}

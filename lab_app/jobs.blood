@@ -1,0 +1,175 @@
+/// Work beside the window: reading meshes, converting CAD files, small pictures, downloads and the catalog. A job
+/// goes to one of three workers, and what it brings back is given to `State.take_news`.
+namespace lab_app
+
+/// What an import is for: the form, a batch, or a part that is put in the project at a place of the picture.
+@derive(Copy, Eq)
+pub enum Purpose {
+    Form
+    Batch
+    /// `row`: it goes beside the part that was dropped before it.
+    Insert { x: f64, y: f64, row: bool }
+}
+
+/// A CAD file to take into the user's library.
+pub struct Order {
+    ticket: u64
+    path: str = ""
+    /// The link to download it from first; empty for a file that is there.
+    url: str = ""
+    downloads: str = ""
+    library: str
+    spec: lab_import.Spec
+    purpose: Purpose
+    /// The parts of the library with the marks of their files, to use one again when it is inserted.
+    known: Vec<(str, str)> = []
+}
+
+pub enum Job {
+    Mesh(Errand)
+    /// The small picture of a part: from its file, or drawn new and kept there.
+    Thumb { key: str, parts: Vec<Piece>, file: str, fresh: bool }
+    Import(Order)
+    /// Only the download of a link, for the form.
+    Download { ticket: u64, url: str, folder: str }
+    Books(lab_catalog.Folders)
+    /// The picture of a product in the catalog.
+    Shot { part: str, url: str, file: str }
+    /// Shows a folder in the program of the system for files.
+    Folder(str)
+    /// Asks whether there is a newer LabSetup, and fetches its installer.
+    Release { asked: bool, folder: str, from: Source }
+    Installer { ticket: u64, release: Release, cache: str, from: Source }
+    Update { ticket: u64, folders: lab_catalog.Folders, known: Vec<(str, str, u64)> }
+}
+
+/// How an import ended. `again` is the part that the same file gave before, `lost` the faces that could not be read.
+pub struct Arrived { ticket: u64, purpose: Purpose, def: Option<lab_core.PartDef> = .None, again: str = "", size: math.DVec3 = math.DVec3.ZERO, triangles: u64 = 0, coloured: bool = true, lost: Vec<str> = [], trouble: str = "" }
+
+pub enum News {
+    Mesh(Fetched)
+    Thumb { key: str, pixels: Vec<u8> }
+    /// How far an import is, from 0 to 1.
+    Progress { ticket: u64, words: str, part: f64 }
+    Downloaded { ticket: u64, path: str, trouble: str }
+    Imported(Arrived)
+    Books { books: lab_catalog.Books, warnings: Vec<lab_catalog.Warning> }
+    Updating { ticket: u64, words: str }
+    Updated { ticket: u64, trouble: str }
+    Released { asked: bool, found: Option<Release>, trouble: str }
+    /// How far the installer is, from 0 to 1, and its end.
+    Fetching { ticket: u64, words: str, part: f64 }
+    Installer { ticket: u64, path: str, trouble: str }
+    File(FileNews)
+}
+
+/// Which worker does a job: 0 reads and draws, 1 converts, 2 uses the internet and the catalog, 3 fetches the installer,
+/// which can take hours.
+pub fn Job.worker(j: Job) -> u64 { match j { .Mesh(_) | .Thumb { .. } => 0, .Import(_) | .Download { .. } => 1, .Installer { .. } => 3, _ => 2 } }
+
+/// The number of a job that only the end of the program stops.
+pub const ALWAYS: u64 = 1000000000000
+
+/// The size of the small pictures, in pixels.
+pub const THUMB: u64 = 128
+
+/// A part of a small picture: its definition, its mesh when it is a CAD part, and where it stands.
+pub struct Piece { def: lab_core.PartDef, params: lab_core.Params = lab_core.Params {}, mesh: Option<Errand> = .None, at: math.DVec3 = math.DVec3.ZERO, turn: math.DQuat = math.DQuat.IDENTITY }
+
+/// The file that keeps the small picture of a part or bundle.
+pub fn thumb_file(library: str, key: str) -> str { if library == "" { "" } else { "$library/thumbs/${lab_catalog.safe_name(key)}.png" } }
+
+/// The small picture of a part, `THUMB` pixels wide and high: from its file, or else drawn and kept. Empty when it has no shape.
+pub fn picture_of_part(parts: Vec<Piece>, file: str, fresh: bool) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !fresh && file != "" && (try std.sys.Fs.read(file)).ok() is .Some(b) && (try image.decode(b, image.Caps.default())).ok() is .Some(p) {
+        if p.w.to_u64() == THUMB && p.h.to_u64() == THUMB { return p.pixels.clone() }
+        if (try image.resize(p, THUMB.to_u32(), THUMB.to_u32())).ok() is .Some(q) { return q.pixels.clone() }
+    }
+    let s = lab_view.Scene3 {}
+    for p in parts {
+        if p.mesh is .Some(e) { let got = fetch(e); if got.model is .Some(m) { lab_view.add_part(mut s, p.def, p.params, .Some(m), p.at, p.turn) } } else { lab_view.add_part(mut s, p.def, p.params, .None, p.at, p.turn) }
+    }
+    if s.view.faces.len() == 0 { return [] }
+    let pic = lab_render.thumbnail(s.view, 2 * THUMB)
+    let big = image.Image { w: 2 * THUMB.to_u32(), h: 2 * THUMB.to_u32(), pixels: move pic }
+    let .Some(small) = (try image.resize(big, THUMB.to_u32(), THUMB.to_u32())).ok() else { return [] }
+    if file != "" && (try image.png_encode(big)).ok() is .Some(png) { let _ = try lab_catalog.put_file(file, png) }
+    small.pixels.clone()
+}
+
+/// The words for how far a conversion is.
+priv fn words_at(part: f64) -> str { if part < 0.85 { "Converting…" } else if part < 0.94 { "Simplifying…" } else { "Saving…" } }
+
+/// Does an import. `tell` hears how far it is and says whether to go on.
+pub fn take_in(o: Order, tell: |str, f64| -> bool) -> Arrived needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let path = o.path.clone()
+        if o.url != "" { let _ = tell("Downloading…", 0.0); path = save_step(o.url, o.downloads, "${o.spec.part}.step", { => !tell("Downloading…", 0.0) })? }
+        let spec = o.spec.clone()
+        if o.purpose is .Insert { .. } {
+            // The same file was imported before: its part is used again. A part with the same number but another
+            // file stays, and the new one gets another number.
+            let .Some(b) = (try std.sys.Fs.read(path)).ok() else { fail lab_import.ImportError { text: "$path could not be read." } }
+            let hash = lab_import.step_hash(b)
+            for k in o.known { if k.1 == hash { return Arrived { ticket: o.ticket, purpose: o.purpose, again: k.0.clone() } } }
+            if o.known.any({ k => k.0 == spec.id() }) { spec.part = "${spec.part} (${hash[0..6]})"; spec.name = spec.part.clone() }
+        }
+        let made = lab_import.import_part(path, o.library, spec, { x => tell(words_at(x), x) })?
+        Arrived { ticket: o.ticket, purpose: o.purpose, size: made.1.size, triangles: made.1.triangles[0], coloured: made.1.coloured, lost: made.1.skipped.clone(), def: .Some(move made.0) }
+    } catch { lab_import.ImportError { text } => Arrived { ticket: o.ticket, purpose: o.purpose, trouble: move text } }
+}
+
+priv fn goes(dead: std.sync.Shared<std.sync.Atomic<u64>>, ticket: u64) -> bool { dead.with({ d => d.load(.Acquire) }) < ticket }
+
+/// Stops the jobs of a worker with a number up to this.
+pub fn stop_up_to(dead: std.sync.Shared<std.sync.Atomic<u64>>, ticket: u64) { dead.with({ d => std.sync.Atomic.store(d, ticket, .Release) }) }
+
+/// Does jobs until the list of them is closed. A job with a number up to `dead` is stopped.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<News>, dead: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        let .Some(j) = (try jobs.recv()).ok() else { return }
+                match move j {
+            .Mesh(e) => { let _ = done.try_send(.Mesh(fetch(e))) }
+            .Thumb { key, parts, file, fresh } => { let _ = done.try_send(.Thumb { key: key.clone(), pixels: picture_of_part(parts, file, fresh) }) }
+            .Import(o) => {
+                let said = ""
+                let got = take_in(o, { w, x =>
+                    let now = "$w ${(x * 100.0).to_u64()}"
+                    if now != said { said = now; let _ = done.try_send(.Progress { ticket: o.ticket, words: w.clone(), part: x }) }
+                    goes(dead, o.ticket)
+                })
+                let _ = done.try_send(.Imported(move got))
+            }
+            .Download { ticket, url, folder } => {
+                let trouble = ""
+                let path = try { download_step(url, folder, { => !goes(dead, ticket) })? } catch { lab_import.ImportError { text } => { trouble = text.clone(); "" } }
+                let _ = done.try_send(.Downloaded { ticket, path, trouble })
+            }
+            .Books(f) => { let b = lab_catalog.load_books(f); let _ = done.try_send(.Books { books: move b.0, warnings: move b.1 }) }
+            .Shot { part, url, file } => { let _ = done.try_send(.Thumb { key: "shot:$part", pixels: product_picture(url, file, { => !goes(dead, ALWAYS) }) }) }
+            .Folder(path) => { lab_dialogs.show_folder(path); let _ = done.try_send(.Updating { ticket: 0, words: "" }) }
+            .Release { asked, folder, from } => { let got = ask_release(folder, from, { => !goes(dead, ALWAYS) }); let _ = done.try_send(.Released { asked, found: got.0.clone(), trouble: got.1.clone() }) }
+            .Installer { ticket, release, cache, from } => {
+                let last: (u64, u64) = (0, 0)
+                let speed: f64 = -1.0
+                let trouble = ""
+                let path = try {
+                    fetch_installer(release, cache, from, { => !goes(dead, ticket) }, { done_now =>
+                        let now = std.perf.now_ns()
+                        if last.0 == 0 { last = (now, done_now) } else if now - last.0 >= 1000000000 {
+                            let rate = (if done_now > last.1 { done_now - last.1 } else { 0 }).to_f64() * 1000000000.0 / (now - last.0).to_f64()
+                            speed = if speed < 0.0 { rate } else { 0.7 * speed + 0.3 * rate }
+                            last = (now, done_now)
+                            let _ = done.try_send(.Fetching { ticket, words: fetching_words(done_now, release.size, speed), part: done_now.to_f64() / release.size.to_f64() })
+                        }
+                    })?
+                } catch { lab_import.ImportError { text } => { trouble = text.clone(); "" } }
+                let _ = done.try_send(.Installer { ticket, path, trouble })
+            }
+            .Update { ticket, folders, known } => {
+                let trouble = update_books(folders, known, { b => ask_shop(folders, b, { => !goes(dead, ticket) }) }, { w => if w != "" { let _ = done.try_send(.Updating { ticket, words: w.clone() }) }; goes(dead, ticket) })
+                let _ = done.try_send(.Updated { ticket, trouble })
+            }
+        }
+    }
+}

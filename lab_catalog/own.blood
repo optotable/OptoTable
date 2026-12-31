@@ -1,0 +1,112 @@
+/// What the user made of the library: bundles, lists of parts, hidden parts and the download list. One file of our
+/// own, `library.json`, with the names that LabSetup uses in its settings.
+namespace lab_catalog
+
+/// A list of parts with a name, which can be shown alone.
+@derive(Eq)
+pub struct PartList { name: str, parts: Vec<str> }
+
+pub struct Own {
+    bundles: Vec<Bundle> = []
+    libraries: Vec<PartList> = []
+    /// The list that is shown; empty for the whole library.
+    active: str = ""
+    hidden: Vec<str> = []
+    /// Shows the library as rows, not as tiles.
+    rows: bool = false
+    /// Part numbers to download from the catalog.
+    picks: Vec<str> = []
+}
+
+/// The parts of the list that is shown; none for the whole library.
+pub fn Own.shown(o: Own) -> Option<Vec<str>> {
+    for l in o.libraries { if o.active != "" && l.name == o.active { return .Some(l.parts.clone()) } }
+    .None
+}
+
+pub fn Own.bundle(o: Own, name: str) -> Option<view Bundle> {
+    for i in 0..o.bundles.len() { if o.bundles[i].name == name { return o.bundles.get_view(i) } }
+    .None
+}
+
+/// Adds parts to the list of this name, and makes the list when there is none.
+pub fn Own.add_to(mut o: Own, name: str, ids: [str]) {
+    let at = o.libraries.find_index({ l => l.name == name }) ?? o.libraries.len()
+    if at == o.libraries.len() { o.libraries.push(PartList { name: name.clone(), parts: [] }) }
+    for id in ids { if !o.libraries[at].parts.contains(id) { o.libraries[at].parts.push(id.clone()) } }
+}
+
+priv fn texts(list: [str]) -> str { "[${std.text.join([lab_core.json_text(x) for x in list], ",")}]" }
+
+pub fn Own.to_json(o: Own) -> str {
+    let bundles = ["{\"name\":${lab_core.json_text(b.name)},\"nodes\":${lab_core.nodes_to_json(b.nodes)},\"group\":${if b.group == "" { "null" } else { lab_core.json_text(b.group) }}}" for b in o.bundles]
+    let lists = ["{\"name\":${lab_core.json_text(l.name)},\"parts\":${texts(l.parts)}}" for l in o.libraries]
+    let raw = "{\"bundles\":[${std.text.join(bundles, ",")}],\"libraries\":[${std.text.join(lists, ",")}],\"active_library\":${lab_core.json_text(o.active)},\"hidden_parts\":${texts(o.hidden)},\"library_view\":\"${if o.rows { "list" } else { "grid" }}\",\"catalog_list\":${texts(o.picks)}}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn read_texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(move s) } } }
+    move out
+}
+
+/// Reads the file. A bundle that cannot be read is left out, and its name is told.
+pub fn own_from_json(text: str) -> (Own, Vec<str>) fails { StoreError } {
+    let .Some(v) = (try std.json.Value.parse(text)).ok() else { fail StoreError { text: "The list of your bundles and libraries is damaged. It is kept as library.json.corrupt when your library changes." } }
+    let out = Own { hidden: read_texts(v, "hidden_parts"), picks: read_texts(v, "catalog_list") }
+    let lost: Vec<str> = []
+    if v.get_view("active_library") is .Some(a) { out.active = a.as_str() ?? "" }
+    if v.get_view("library_view") is .Some(a) { out.rows = a.as_str() == .Some("list") }
+    if v.get_view("bundles") is .Some(l) {
+        for i in 0..l.len() {
+            let .Some(b) = l.at_view(i) else { continue }
+            let name = if b.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let .Some(list) = b.get_view("nodes") else { continue }
+            let group = if b.get_view("group") is .Some(g) { g.as_str() ?? "" } else { "" }
+            if (try lab_core.nodes_from_json(list)).ok() is .Some(nodes) && nodes.len() > 0 && name != "" { out.bundles.push(Bundle { name: move name, nodes: nodes.clone(), group: move group }) } else { lost.push(move name) }
+        }
+    }
+    if v.get_view("libraries") is .Some(l) {
+        for i in 0..l.len() {
+            let .Some(b) = l.at_view(i) else { continue }
+            let name = if b.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            if name != "" { out.libraries.push(PartList { name: move name, parts: read_texts(b, "parts") }) }
+        }
+    }
+    if out.shown().is_none() { out.active = "" }
+    (move out, move lost)
+}
+
+/// The user's file, or an empty start when there is none.
+pub fn load_own(library: str) -> (Own, Vec<str>) needs { std.sys.Fs } fails { StoreError } {
+    if library == "" { return (Own {}, []) }
+    let path = "$library/library.json"
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return (Own {}, []) }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { fail StoreError { text: "$path could not be read." } }
+    own_from_json(text)?
+}
+
+/// Moves a file that is damaged aside, so that what is left of it can be saved by hand, as LabSetup does.
+priv fn keep_damaged(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return }
+    let whole = if (try std.sys.Fs.read_text(path)).ok() is .Some(text) && (try own_from_json(text)).ok() is .Some(old) { old.1.len() == 0 } else { false }
+    if whole { return }
+    let _ = keep_copy(path)?
+}
+
+/// Copies a damaged file to NAME.corrupt and tells where.
+pub fn keep_copy(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    // An older one stays: the first copy holds the most.
+    let to = "$path.corrupt"
+    let n: u64 = 1
+    while (try std.sys.Fs.exists(to)).ok() ?? false { n += 1; to = "$path.corrupt-$n" }
+    if (try std.sys.Fs.copy_file(path, to)).ok().is_none() { fail StoreError { text: "$path is damaged and could not be kept, so nothing was written." } }
+    move to
+}
+
+pub fn save_own(library: str, o: Own) needs { std.sys.Fs } fails { StoreError } {
+    if library == "" { return }
+    keep_damaged("$library/library.json")?
+    put_file("$library/library.json", std.bytes.of_str(o.to_json()))?
+}

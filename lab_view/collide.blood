@@ -1,0 +1,384 @@
+/// Parts that run into each other, and parts that stand in a beam, by the rules of LabSetup's 3D view. Boxes
+/// are compared first, then triangles, and only for the parts that changed since the last time.
+namespace lab_view
+
+/// Parts that overlap by less than this many millimetres only touch.
+const TOUCH: f32 = 0.5
+/// World triangles kept during one check, at most; about 60 bytes each.
+const KEPT: u64 = 2000000
+
+/// One mesh of a part in the part's own frame, with its box.
+struct Body { lo: math.Vec3, hi: math.Vec3, points: Vec<math.Vec3> }
+
+/// The meshes of one kind of part.
+struct Form { part: str, params: lab_core.Params, bodies: Vec<Body> }
+
+/// A mesh at its place in the room. `lo` and `hi` are its whole box along the axes of the room; `half`, `low`
+/// and `high` are half a millimetre smaller.
+@derive(Copy)
+struct Solid { node: u64, body: u64, mid: math.Vec3, axes: [math.Vec3; 3], half: math.Vec3, low: math.Vec3, high: math.Vec3, lo: math.Vec3, hi: math.Vec3 }
+
+/// A part as the last check saw it.
+struct Stand { node: u64, form: u64, position: math.DVec3, rotation: math.DQuat, lo: math.Vec3, hi: math.Vec3, solids: Vec<Solid> }
+
+@derive(Copy)
+struct Tri { a: math.Vec3, b: math.Vec3, c: math.Vec3, lo: math.Vec3, hi: math.Vec3 }
+
+/// What stands where, and which parts overlap: each pair once, the lower number first, in order.
+pub struct Nearby {
+    forms: Vec<Form> = []
+    stands: Vec<Stand> = []
+    pub pairs: Vec<(u64, u64)> = []
+    /// How many parts the last check looked at anew.
+    pub looked: u64 = 0
+}
+
+const FAR: math.Vec3 = math.Vec3 { x: 1e9, y: 1e9, z: 1e9 }
+
+priv fn box_of(points: Vec<math.Vec3>) -> (math.Vec3, math.Vec3) {
+    let lo = FAR
+    let hi = FAR.scale(-1.0)
+    for p in points { lo = lo.min(p); hi = hi.max(p) }
+    (lo, hi)
+}
+
+priv fn body_of(move points: Vec<math.Vec3>) -> Body { let b = box_of(points); Body { lo: b.0, hi: b.1, points: move points } }
+
+/// The meshes of a part; none while its CAD model is not there.
+priv fn bodies_of(def: lab_core.PartDef, params: lab_core.Params, shelf: Shelf) -> Vec<Body> {
+    let out: Vec<Body> = []
+    if def.geometry is .Mesh { asset } {
+        let .Some(i) = shelf.models.find_index({ m => m.0 == asset }) else { return move out }
+        if shelf.models[i].1.levels.len() == 0 { return move out }
+        for k in shelf.models[i].1.levels[0] {
+            let points: Vec<math.Vec3> = []
+            for c in k.1.corners { points.push(lab_render.v3(k.1.points[c.to_u64()])) }
+            out.push(body_of(move points))
+        }
+    } else if (try lab_parts.build(def, params)).ok() is .Some(look) {
+        for p in look.pieces { out.push(body_of([lab_render.v3(q) for q in p.mesh.points])) }
+    }
+    move out
+}
+
+priv fn solid_of(node: u64, body: u64, b: Body, turn: lab_render.Turn, at: math.Vec3) -> Solid {
+    let half = b.hi.sub(b.lo).scale(0.5)
+    let mid = at.add(turn.of(b.lo.add(b.hi).scale(0.5)))
+    let axes = [turn.of(math.Vec3.new(1.0, 0.0, 0.0)), turn.of(math.Vec3.new(0.0, 1.0, 0.0)), turn.of(math.Vec3.new(0.0, 0.0, 1.0))]
+    let small = half.sub(math.Vec3.splat(TOUCH)).max(lab_render.NONE)
+    let whole = reach_of(axes, half).add(math.Vec3.splat(0.1))
+    let less = reach_of(axes, small)
+    Solid { node, body, mid, axes, half: small, low: mid.sub(less), high: mid.add(less), lo: mid.sub(whole), hi: mid.add(whole) }
+}
+
+priv fn reach_of(axes: [math.Vec3; 3], h: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(h.x * axes[0].x.abs() + h.y * axes[1].x.abs() + h.z * axes[2].x.abs(), h.x * axes[0].y.abs() + h.y * axes[1].y.abs() + h.z * axes[2].y.abs(), h.x * axes[0].z.abs() + h.y * axes[1].z.abs() + h.z * axes[2].z.abs())
+}
+
+@inline
+fn boxes_meet(lo: math.Vec3, hi: math.Vec3, lo2: math.Vec3, hi2: math.Vec3) -> bool { !(hi.x < lo2.x || hi2.x < lo.x || hi.y < lo2.y || hi2.y < lo.y || hi.z < lo2.z || hi2.z < lo.z) }
+
+/// Whether two turned boxes overlap: no direction shows a gap between them.
+priv fn turned_boxes_meet(a: Solid, b: Solid) -> bool {
+    let t = b.mid.sub(a.mid)
+    let ways: Vec<math.Vec3> = [a.axes[0], a.axes[1], a.axes[2], b.axes[0], b.axes[1], b.axes[2]]
+    for i in 0..3 { for j in 0..3 { ways.push(a.axes[i].cross(b.axes[j])) } }
+    for w in ways {
+        if w.dot(w) < 1e-10 { continue }
+        let ra = a.half.x * a.axes[0].dot(w).abs() + a.half.y * a.axes[1].dot(w).abs() + a.half.z * a.axes[2].dot(w).abs()
+        let rb = b.half.x * b.axes[0].dot(w).abs() + b.half.y * b.axes[1].dot(w).abs() + b.half.z * b.axes[2].dot(w).abs()
+        if t.dot(w).abs() >= ra + rb { return false }
+    }
+    true
+}
+
+@inline
+fn unit(v: math.Vec3) -> math.Vec3 { let l = v.dot(v).sqrt(); if l > 1e-12 { v.scale(1.0 / l) } else { lab_render.NONE } }
+
+/// Whether a direction shows a gap between two triangles. Triangles that only touch count as apart.
+@inline
+fn apart(w: math.Vec3, p: Tri, q: Tri) -> bool {
+    let l = w.dot(w)
+    if l < 1e-10 { return false }
+    let u = w.scale(1.0 / l.sqrt())
+    let a = p.a.dot(u)
+    let b = p.b.dot(u)
+    let c = p.c.dot(u)
+    let d = q.a.dot(u)
+    let e = q.b.dot(u)
+    let f = q.c.dot(u)
+    d.min(e).min(f) >= a.max(b).max(c) || a.min(b).min(c) >= d.max(e).max(f)
+}
+
+fn triangles_cross(p: Tri, q: Tri) -> bool {
+    let u = [unit(p.b.sub(p.a)), unit(p.c.sub(p.b)), unit(p.a.sub(p.c))]
+    let v = [unit(q.b.sub(q.a)), unit(q.c.sub(q.b)), unit(q.a.sub(q.c))]
+    let n = u[0].cross(u[1])
+    let m = v[0].cross(v[1])
+    if n.dot(n) < 1e-10 || m.dot(m) < 1e-10 || apart(n, p, q) || apart(m, p, q) { return false }
+    for i in 0..3 { for j in 0..3 { if apart(u[i].cross(v[j]), p, q) { return false } } }
+    let un = unit(n)
+    let um = unit(m)
+    for i in 0..3 { if apart(un.cross(u[i]), p, q) || apart(um.cross(v[i]), p, q) { return false } }
+    true
+}
+
+/// A triangle moved a quarter of a millimetre into its part, so that parts which only touch stay apart.
+fn sunk(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Tri {
+    let d = unit(b.sub(a).cross(c.sub(a))).scale(TOUCH / 2.0)
+    let p = a.sub(d)
+    let q = b.sub(d)
+    let r = c.sub(d)
+    Tri { a: p, b: q, c: r, lo: p.min(q).min(r), hi: p.max(q).max(r) }
+}
+
+priv fn world_triangles(b: Body, turn: lab_render.Turn, at: math.Vec3) -> Vec<Tri> {
+    let out: Vec<Tri> = Vec.with_capacity(b.points.len() / 3)
+    for t in 0..b.points.len() / 3 { out.push(sunk(at.add(turn.of(b.points[3 * t])), at.add(turn.of(b.points[3 * t + 1])), at.add(turn.of(b.points[3 * t + 2])))) }
+    move out
+}
+
+@inline
+fn side(v: math.Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+/// The triangles that reach into a box, in order along one of its sides.
+priv fn inside_box(tris: [Tri], lo: math.Vec3, hi: math.Vec3, k: u64) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    for t in tris { if boxes_meet(t.lo, t.hi, lo, hi) { out.push(t) } }
+    out.sort_by { a, b => let x = side(a.lo, k); let y = side(b.lo, k); if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal } }
+    move out
+}
+
+/// Whether two meshes cross. Only triangles where their boxes overlap are looked at.
+fn meshes_cross(p: [Tri], plo: math.Vec3, phi: math.Vec3, q: [Tri], qlo: math.Vec3, qhi: math.Vec3) -> bool {
+    // The outer faces of a part lie a quarter of a millimetre inside its box. LabSetup 0.0.27 pads by exactly
+    // that much, so there rounding decides whether they count, and some deep overlaps stay unseen.
+    let pad = math.Vec3.splat(TOUCH / 2.0 + 0.01)
+    let lo = plo.max(qlo).sub(pad)
+    let hi = phi.min(qhi).add(pad)
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return false }
+    let e = hi.sub(lo)
+    let k: u64 = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 }
+    let a = inside_box(p, lo, hi, k)
+    let b = inside_box(q, lo, hi, k)
+    let long: f32 = 0.0
+    for t in b { long = long.max(side(t.hi, k) - side(t.lo, k)) }
+    let from: u64 = 0
+    for t in a {
+        // The first one that may reach this far never moves back, because both lists are in order.
+        while from < b.len() && side(b[from].lo, k) < side(t.lo, k) - long { from += 1 }
+        let i = from
+        while i < b.len() && side(b[i].lo, k) <= side(t.hi, k) {
+            if boxes_meet(t.lo, t.hi, b[i].lo, b[i].hi) && triangles_cross(t, b[i]) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Whether a point lies inside a closed mesh: every way out of it crosses the surface an odd number of times.
+priv fn encloses(tris: [Tri], p: math.Vec3) -> bool {
+    // Three slanted ways, so that no edge of a part made of boxes is hit, and a small hole in one side does no harm.
+    for w in [math.Vec3.new(0.83, 0.36, 0.42), math.Vec3.new(-0.31, 0.79, -0.53), math.Vec3.new(0.27, -0.47, 0.84)] {
+        let n: u64 = 0
+        for t in tris {
+            let e = t.b.sub(t.a)
+            let f = t.c.sub(t.a)
+            let q = w.cross(f)
+            let det = e.dot(q)
+            if det.abs() < 1e-9 { continue }
+            let o = p.sub(t.a)
+            let u = o.dot(q) / det
+            if u < 0.0 || u > 1.0 { continue }
+            let r = o.cross(e)
+            let k = w.dot(r) / det
+            if k >= 0.0 && u + k <= 1.0 && f.dot(r) / det > 0.0 { n += 1 }
+        }
+        if n % 2 == 0 { return false }
+    }
+    true
+}
+
+/// Whether the first box lies wholly in the second one.
+@inline
+fn box_within(lo: math.Vec3, hi: math.Vec3, lo2: math.Vec3, hi2: math.Vec3) -> bool { lo.x >= lo2.x && lo.y >= lo2.y && lo.z >= lo2.z && hi.x <= hi2.x && hi.y <= hi2.y && hi.z <= hi2.z }
+
+/// Whether one mesh is swallowed by the other, so that no faces cross. LabSetup 0.0.27 does not see this.
+priv fn swallowed(p: [Tri], a: Solid, q: [Tri], b: Solid) -> bool {
+    (p.len() > 0 && box_within(a.low, a.high, b.low, b.high) && encloses(q, p[0].a)) || (q.len() > 0 && box_within(b.low, b.high, a.low, a.high) && encloses(p, q[0].a))
+}
+
+/// Whether one part carries the other.
+fn carries(d: lab_core.Document, below: u64, id: u64) -> bool {
+    let at = id
+    for _ in 0..d.nodes.len() {
+        let .Some(n) = d.node(at) else { return false }
+        let .Node(up) = n.parent else { return false }
+        if up == below { return true }
+        at = up
+    }
+    false
+}
+
+/// Forgets everything, for another library or other CAD models.
+pub fn Nearby.clear(mut b: Nearby) { b.forms.clear(); b.stands.clear(); b.pairs.clear() }
+
+priv fn Nearby.form(mut b: Nearby, n: lab_core.Node, parts: lab_core.Parts, shelf: Shelf) -> Option<u64> {
+    let .Some(def) = parts.get(n.part) else { return .None }
+    let cad = def.geometry is .Mesh { .. }
+    for i in 0..b.forms.len() { if b.forms[i].part == n.part && (cad || b.forms[i].params == n.params) { return .Some(i) } }
+    let bodies = bodies_of(def, n.params, shelf)
+    // A model that is still being read comes with a later check.
+    if bodies.len() == 0 { return .None }
+    b.forms.push(Form { part: n.part.clone(), params: n.params.clone(), bodies: move bodies })
+    .Some(b.forms.len() - 1)
+}
+
+/// Brings the places and the pairs up to date with the project.
+pub fn Nearby.update(mut b: Nearby, d: lab_core.Document, parts: lab_core.Parts, shelf: Shelf) {
+    let old = std.mem.replace(mut b.stands, [])
+    let changed: Vec<u64> = []
+    let fresh: Vec<u64> = []
+    let kept: Vec<bool> = Vec.filled(old.len(), false)
+    for n in d.nodes {
+        if n.shape != .Part { continue }
+        let .Some(form) = b.form(n, parts, shelf) else { continue }
+        let .Some(pose) = d.world_pose(n.id) else { continue }
+        // Parts mostly keep their order, so the search begins where the last one ended.
+        let from = b.stands.len()
+        let was: Option<u64> = .None
+        for j in 0..old.len() { let i = (from + j) % old.len(); if old[i].node == n.id { was = .Some(i); break } }
+        if was is .Some(i) {
+            if old[i].form == form && old[i].position == pose.0 && old[i].rotation == pose.1 {
+                kept[i] = true
+                b.stands.push(Stand { node: n.id, form, position: pose.0, rotation: pose.1, lo: old[i].lo, hi: old[i].hi, solids: old[i].solids.clone() })
+                continue
+            }
+        }
+        let turn = lab_render.turn_of(pose.1)
+        let at = lab_render.v3(pose.0)
+        let solids: Vec<Solid> = []
+        let lo = FAR
+        let hi = FAR.scale(-1.0)
+        for i in 0..b.forms[form].bodies.len() {
+            let s = solid_of(n.id, i, b.forms[form].bodies[i], turn, at)
+            lo = lo.min(s.lo)
+            hi = hi.max(s.hi)
+            solids.push(s)
+        }
+        fresh.push(b.stands.len())
+        changed.push(n.id)
+        b.stands.push(Stand { node: n.id, form, position: pose.0, rotation: pose.1, lo, hi, solids: move solids })
+    }
+    for i in 0..old.len() { if !kept[i] && !changed.contains(old[i].node) { changed.push(old[i].node) } }
+    b.looked = fresh.len()
+    // Who carries whom may change without a move, so this is asked again for the old pairs.
+    let pairs: Vec<(u64, u64)> = [p for p in b.pairs if !changed.contains(p.0) && !changed.contains(p.1) && !carries(d, p.0, p.1) && !carries(d, p.1, p.0)]
+    let cache: Vec<((u64, u64), Vec<Tri>)> = []
+    let held: u64 = 0
+    let is_new: Vec<bool> = Vec.filled(b.stands.len(), false)
+    for i in fresh { is_new[i] = true }
+    for i in fresh {
+        for j in 0..b.stands.len() {
+            // Two changed parts are compared once.
+            if i == j || (is_new[j] && j < i) || !boxes_meet(b.stands[i].lo, b.stands[i].hi, b.stands[j].lo, b.stands[j].hi) { continue }
+            let x = b.stands[i].node
+            let y = b.stands[j].node
+            if carries(d, x, y) || carries(d, y, x) { continue }
+            let hit = false
+            for p in b.stands[i].solids {
+                for q in b.stands[j].solids {
+                    if hit || !boxes_meet(p.low, p.high, q.low, q.high) || !turned_boxes_meet(p, q) { continue }
+                    if held > KEPT { cache.clear(); held = 0 }
+                    let at = [0u64, 0]
+                    for k in 0..2u64 {
+                        let own = if k == 0 { (i, p.body) } else { (j, q.body) }
+                        if cache.find_index({ c => c.0 == own }) is .Some(f) { at[k] = f; continue }
+                        let s = b.stands.view_of()
+                        let tris = world_triangles(b.forms[s[own.0].form].bodies[own.1], lab_render.turn_of(s[own.0].rotation), lab_render.v3(s[own.0].position))
+                        held += tris.len()
+                        at[k] = cache.len()
+                        cache.push((own, move tris))
+                    }
+                    if meshes_cross(cache[at[0]].1, p.low, p.high, cache[at[1]].1, q.low, q.high) || swallowed(cache[at[0]].1, p, cache[at[1]].1, q) { hit = true }
+                }
+            }
+            if hit { pairs.push(if x < y { (x, y) } else { (y, x) }) }
+        }
+    }
+    pairs.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else if a == b { std.Ordering.Equal } else { std.Ordering.Greater } }
+    b.pairs = move pairs
+}
+
+/// Where a ray first meets a face of a mesh that looks towards it.
+priv fn face_hit(b: Body, from: math.Vec3, way: math.Vec3) -> f32 {
+    let best: f32 = 1e18
+    for t in 0..b.points.len() / 3 {
+        let a = b.points[3 * t]
+        let e = b.points[3 * t + 1].sub(a)
+        let f = b.points[3 * t + 2].sub(a)
+        let p = way.cross(f)
+        let det = e.dot(p)
+        if det < 1e-7 { continue }
+        let o = from.sub(a)
+        let u = o.dot(p)
+        if u < 0.0 || u > det { continue }
+        let q = o.cross(e)
+        let v = way.dot(q)
+        if v < 0.0 || u + v > det { continue }
+        let far = f.dot(q) / det
+        if far >= 0.0 && far < best { best = far }
+    }
+    best
+}
+
+priv fn ray_meets(lo: math.Vec3, hi: math.Vec3, from: math.Vec3, way: math.Vec3, far: f32) -> bool {
+    let a: f32 = 0.0
+    let b = far
+    for k in 0..3u64 {
+        let d = side(way, k)
+        let o = side(from, k)
+        if d.abs() < 1e-9 { if o < side(lo, k) || o > side(hi, k) { return false }; continue }
+        let x = (side(lo, k) - o) / d
+        let y = (side(hi, k) - o) / d
+        a = a.max(x.min(y))
+        b = b.min(x.max(y))
+    }
+    a <= b
+}
+
+/// The nearest part that stops a beam: one without optical surfaces of its own that does not carry one of the
+/// optics in `own`. Gives the part and how far it is, when it is nearer than `reach` millimetres.
+pub fn Nearby.first_hit(b: Nearby, d: lab_core.Document, parts: lab_core.Parts, from: math.DVec3, way: math.DVec3, reach: f64, own: [Option<u64>; 2]) -> Option<(u64, f64)> {
+    let best: Option<(u64, f64)> = .None
+    let left = reach
+    for s in b.stands {
+        if !ray_meets(s.lo, s.hi, lab_render.v3(from), lab_render.v3(way), left.to_f32()) { continue }
+        let .Some(n) = d.node(s.node) else { continue }
+        let .Some(def) = parts.get(n.part) else { continue }
+        if def.optical_ports.len() > 0 { continue }
+        let mine = false
+        for o in own { if o is .Some(id) && (id == s.node || carries(d, s.node, id)) { mine = true } }
+        if mine { continue }
+        let back = s.rotation.conjugate()
+        let o = lab_render.v3(back.mul_vec3(from.sub(s.position)))
+        let w = lab_render.v3(back.mul_vec3(way))
+        for x in s.solids {
+            if !ray_meets(x.lo, x.hi, lab_render.v3(from), lab_render.v3(way), left.to_f32()) { continue }
+            let far = face_hit(b.forms[s.form].bodies[x.body], o, w).to_f64()
+            // A face that the beam starts on does not stop it. The lower number wins when two are as near.
+            if far >= 0.01 && (far < left || (best is .Some(k) && far == k.1 && s.node < k.0)) { best = .Some((s.node, far)); left = far }
+        }
+    }
+    best
+}
+
+/// The beams of a project, stopped by the parts that stand in them.
+pub fn trace_blocked(d: lab_core.Document, parts: lab_core.Parts, near: Nearby) -> lab_optics.Trace { trace_lasers(d, parts, near, .None) }
+
+/// The same for some lasers only.
+pub fn trace_lasers(d: lab_core.Document, parts: lab_core.Parts, near: Nearby, lasers: Option<Vec<u64>>) -> lab_optics.Trace {
+    let s = lab_optics.scene(d, parts)
+    if lasers is .Some(some) { s.sources.retain { q => some.contains(q.node) } }
+    lab_optics.trace_with(s.sources, s.ports, { from, way, reach, to, off => near.first_hit(d, parts, from, way, reach, [to, off]) })
+}

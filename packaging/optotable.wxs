@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Windows installer. scripts/package_windows.ps1 builds it.
+     UpgradeCode and scope are those of LabSetup, as the program was called up to 0.0.27: so it takes the place of LabSetup, and
+     Windows removes its files, folder, Start menu entry and PATH entry first. Never change the UpgradeCode. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="OptoTable" Manufacturer="OptoTable" Version="$(Version)" Scope="perMachine"
+           UpgradeCode="6F1B7A52-3C0E-4D8B-9E47-2A5D8C1F0B93">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of OptoTable is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(sys.SOURCEFILEDIR)optotable.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="OptoTable" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(StageDir)\**">
+        <Exclude Files="$(StageDir)\optotable.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <!-- Tells the program that this installer put it here, so that it may fetch and start the next one. -->
+    <Component Id="Marker" Directory="INSTALLFOLDER" Guid="D7D6FC18-6103-4AF1-B459-FC2771E7ED7C">
+      <File Id="MarkerFile" Source="$(sys.SOURCEFILEDIR)installed-by-msi.txt" KeyPath="yes" />
+    </Component>
+
+    <Component Id="MainExe" Directory="INSTALLFOLDER" Guid="4845948B-3CF5-423D-8922-0DA928E2BDE9">
+      <File Id="OptoTableExe" Source="$(StageDir)\optotable.exe" KeyPath="yes">
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="OptoTable"
+                  WorkingDirectory="INSTALLFOLDER" Advertise="no" Icon="AppIcon" />
+      </File>
+      <!-- optotable-cli on PATH, so agents and shells find it from any folder. -->
+      <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+      <ProgId Id="OptoTable.Project" Description="OptoTable project" Advertise="no" Icon="OptoTableExe" IconIndex="0">
+        <Extension Id="labsetup" ContentType="application/x-labsetup">
+          <Verb Id="open" Command="Open" Argument="&quot;%1&quot;" TargetFile="OptoTableExe" />
+        </Extension>
+      </ProgId>
+    </Component>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="Marker" />
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+  </Package>
+</Wix>

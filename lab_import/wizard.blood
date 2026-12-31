@@ -1,0 +1,167 @@
+/// The connector wizard: the user clicks on a part and says what is there. Nothing here draws or writes files.
+namespace lab_import
+
+/// The optical parts that the wizard knows: the kind in the file, and its name on screen.
+pub const OPTICS: [(str, str); 11] = [
+    ("mirror", "Mirror"), ("lens", "Lens"), ("bs", "Beamsplitter (50/50)"), ("pbs", "Polarizing beamsplitter"), ("hwp", "Half-wave plate"), ("qwp", "Quarter-wave plate")
+    ("isolator", "Optical isolator"), ("source", "Laser output"), ("detector", "Detector"), ("dump", "Beam dump"), ("fiber", "Fiber"),
+]
+
+@derive(Copy, Eq)
+pub enum Stage {
+    /// Waits for a click on the part.
+    Wait
+    /// Asks what was clicked.
+    Ask
+    Hole
+    Optic
+    /// The beam exit of a laser head.
+    Head
+}
+
+@derive(Copy, Eq)
+pub enum Fit { Thread, Bore, OpticBore }
+
+/// The directions that the beam of a laser head can take: the face that was clicked, and the axes of the part.
+pub const WAYS: [str; 5] = ["Face normal", "+X", "−X", "+Y", "−Y"]
+
+pub struct Wizard {
+    def: lab_core.PartDef
+    mesh: lab_geom.Mesh
+    stage: Stage = .Wait
+    point: math.DVec3 = math.DVec3.ZERO
+    normal: math.DVec3 = math.DVec3.Z
+    hole: Option<Hole> = .None
+    fit: Fit = .Thread
+    spec: str = "M4"
+    male: bool = false
+    diameter: f64 = 0.0
+    optic: u64 = 0
+    aperture: Option<f64> = .None
+    message: str = ""
+    /// The part is a laser head, not anything else.
+    head: bool = false
+    way: u64 = 0
+    wave: Option<f64> = .None
+}
+
+pub fn connector_wizard(def: lab_core.PartDef, move mesh: lab_geom.Mesh) -> Wizard { Wizard { def: def.clone(), mesh: move mesh } }
+
+/// The user clicked on the part.
+pub fn Wizard.click(mut w: Wizard, point: math.DVec3, normal: math.DVec3) {
+    w.point = point
+    w.normal = normal
+    w.stage = if w.head { .Head } else { .Ask }
+    w.way = 0
+    w.message = ""
+}
+
+pub fn Wizard.set_head(mut w: Wizard, on: bool) { w.head = on; w.stage = .Wait; w.message = "" }
+
+/// Looks for the round hole under the click.
+pub fn Wizard.find_hole(mut w: Wizard) {
+    let .Some(h) = fit_axis(w.mesh, w.point, w.normal) else { w.message = "No round hole found here."; w.stage = .Wait; return }
+    let k = suggest(h.diameter)
+    w.hole = .Some(h)
+    w.fit = if k.0 == "thread" { .Thread } else if k.0 == "bore" { .Bore } else { .OpticBore }
+    w.spec = if k.1 == "" { "M4" } else { k.1.clone() }
+    w.diameter = (h.diameter * 100.0).round() / 100.0
+    w.male = false
+    w.stage = .Hole
+}
+
+pub fn Wizard.ask_optic(mut w: Wizard) { w.stage = .Optic; w.optic = 0; w.aperture = .None }
+
+/// The direction of a port. A cube splits on its diagonal, so its port is turned by 45 degrees.
+pub fn port_normal(kind: str, face: math.DVec3) -> math.DVec3 {
+    let z = face.normalize_or_zero()
+    if z.length_sq() < 0.5 { z = math.DVec3.Z }
+    if kind == "bs" || kind == "pbs" { math.DQuat.from_rotation_z(std.f64.PI / 4.0).mul_vec3(z) } else { z }
+}
+
+/// A line of help for some kinds of optics.
+pub fn optic_note(kind: str) -> str {
+    match kind {
+        "bs" | "pbs" => "A cube splits on its diagonal: the port is set at 45° to the face you clicked. Rotate the part to choose the reflected side."
+        "isolator" => "For an isolator, click the face the light leaves from (the pass direction)."
+        _ => ""
+    }
+}
+
+priv fn free_name(d: lab_core.PartDef, base: str) -> str {
+    let n: u64 = 1
+    while d.connectors.any({ c => c.name == "${base}_$n" }) || d.optical_ports.any({ p => p.name == "${base}_$n" }) { n += 1 }
+    "${base}_$n"
+}
+
+/// Adds what the form shows. When something is missing the message says what.
+pub fn Wizard.add(mut w: Wizard) {
+    match w.stage {
+        .Hole => {
+            let .Some(h) = w.hole else { return }
+            let gender: lab_core.Gender = if w.male { .Male } else { .Female }
+            let kind: lab_core.ConnectorKind = match w.fit { .Thread => .Thread { spec: w.spec.clone(), gender }, .Bore => .Bore { diameter: w.diameter, gender, lo: 0.0, hi: 0.0, has_range: false }, .OpticBore => .OpticBore { diameter: w.diameter, gender } }
+            let name = free_name(w.def, match w.fit { .Thread => "thread", .Bore => "bore", .OpticBore => "optic_bore" })
+            w.def.connectors.push(lab_core.ConnectorDef { name: move name, kind: move kind, frame: frame_at(h.origin, h.z) })
+        }
+        .Optic => {
+            let kind = OPTICS[w.optic].0.clone()
+            let name = free_name(w.def, kind)
+            w.def.optical_ports.push(lab_core.OpticalPort { name: move name, clear_aperture: w.aperture, frame: frame_at(w.point, port_normal(kind, w.normal)), kind: move kind })
+        }
+        .Head => {
+            let .Some(nm) = w.wave else { w.message = "Enter the wavelength first."; return }
+            let z = match w.way { 1 => math.DVec3.X, 2 => math.DVec3.X.neg(), 3 => math.DVec3.Y, 4 => math.DVec3.Y.neg(), _ => if w.normal.length_sq() < 0.5 { math.DVec3.Y } else { w.normal.normalize_or_zero() } }
+            w.def.optical_ports.retain { p => p.name != "output" }
+            w.def.optical_ports.push(lab_core.OpticalPort { name: "output", kind: "source", clear_aperture: .None, frame: frame_at(w.point, z) })
+            w.def.connectors.retain { c => c.name != "seat" }
+            let seat = lab_core.ConnectorDef { name: "seat", kind: .HoleGridSeat, frame: lab_core.Frame { origin: math.DVec3.ZERO, z: math.DVec3.Z.neg(), x: math.DVec3.X } }
+            let _ = try w.def.connectors.insert(0, move seat)
+            w.def.category = "lasers/heads"
+            w.def.tags = ["laser", "source"]
+            if w.def.meta.find_index({ m => m.0 == "wavelength_nm" }) is .Some(i) { w.def.meta[i].1 = lab_core.format_decimal(nm, 6) } else { w.def.meta.push(("wavelength_nm", lab_core.format_decimal(nm, 6))) }
+        }
+        _ => return
+    }
+    w.message = ""
+    w.stage = .Wait
+    w.hole = .None
+}
+
+/// Takes away the row at a place of the list: connectors, then ports, then features.
+pub fn Wizard.remove(mut w: Wizard, at: u64) {
+    let i = at
+    if i < w.def.connectors.len() { let _ = try w.def.connectors.remove(i); return }
+    i -= w.def.connectors.len()
+    if i < w.def.optical_ports.len() { let _ = try w.def.optical_ports.remove(i); return }
+    i -= w.def.optical_ports.len()
+    if i < w.def.features.len() { let _ = try w.def.features.remove(i) }
+}
+
+priv fn two(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+priv fn side_of(g: lab_core.Gender) -> str { if g == .Male { "male" } else { "female" } }
+
+/// What the part has, one text for each row.
+pub fn Wizard.rows(w: Wizard) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in w.def.connectors {
+        let what = match c.kind {
+            .Thread { spec, gender } => "thread $spec ${side_of(gender)}", .Bore { diameter, gender, .. } => "bore Ø${two(diameter)} mm ${side_of(gender)}", .OpticBore { diameter, gender } => "optic bore Ø${two(diameter)} mm ${side_of(gender)}"
+            .HoleGridSeat => "seat on a table hole", .CageRod { spacing, gender } => "cage $spacing mm ${side_of(gender)}", .LensTube { thread, gender } => "lens tube $thread ${side_of(gender)}"
+        }
+        out.push("${c.name} · $what")
+    }
+    for p in w.def.optical_ports { out.push("${p.name} · ${p.kind} port") }
+    for f in w.def.features {
+        out.push(match f { .Plane { normal: n, .. } => "face · normal (${two(n.x)}, ${two(n.y)}, ${two(n.z)})", .Axis { radius, hole, .. } => "axis · ${if hole { "hole" } else { "shaft" }} Ø${two(2.0 * radius)} mm" })
+    }
+    move out
+}
+
+/// The places to mark on the part: all connectors and ports.
+pub fn Wizard.marks(w: Wizard) -> Vec<lab_core.Frame> {
+    let out: Vec<lab_core.Frame> = [c.frame for c in w.def.connectors]
+    for p in w.def.optical_ports { out.push(p.frame) }
+    move out
+}

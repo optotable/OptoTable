@@ -1,0 +1,134 @@
+namespace lab_mates
+
+const X: math.DVec3 = math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }
+
+/// LabSetup's test of its handles: a holder in the middle of the demo table and a post in it.
+priv fn bench() -> (lab_core.Document, lab_core.Parts, u64, u64) {
+    let d = lab_core.demo_document()
+    let parts = lab_core.Parts { defs: [
+        part("t:PH50", "posts/holders", [conn("seat", .HoleGridSeat, 0.0, -1.0), conn("bore", hole(-45.0, -5.0), 50.0, 1.0)])
+        part("t:TR50", "posts/posts", [conn("bottom", .Bore { diameter: 12.0, gender: .Male, lo: 0.0, hi: 0.0, has_range: false }, 0.0, -1.0)])
+    ] }
+    let table = d.platforms[0].id
+    let a = d.next_id
+    let n = d.nodes[0].clone()
+    n.part = "t:PH50"
+    n.name = "holder"
+    n.shape = .Part
+    n.locked = false
+    n.id = a
+    n.parent = .Platform(table)
+    n.position = math.DVec3.ZERO
+    n.rotation = math.DQuat.IDENTITY
+    if (try lab_core.compute_holes(d.platforms[0])).ok() is .Some(h) && h.nearest(math.DVec2.ZERO) is .Some(at) { n.attach = .Hole { hole: at }; n.position = h.position(at).extend(0.0) }
+    let m = n.clone()
+    m.part = "t:TR50"
+    m.name = "post"
+    m.id = a + 1
+    m.parent = .Node(a)
+    m.attach = .Mate { self_conn: "bottom", parent_conn: "bore", slide: -5.0, twist: 0.0 }
+    m.position = math.DVec3.new(0.0, 0.0, 45.0)
+    d.nodes.push(move n)
+    d.nodes.push(move m)
+    d.next_id = a + 2
+    (move d, move parts, a, a + 1)
+}
+
+priv fn down(p: math.DVec3) -> Ray { Ray { from: p.add(math.DVec3.new(0.0, 0.0, 1000.0)), dir: math.DVec3.new(0.0, 0.0, -1.0) } }
+priv fn room(d: lab_core.Document, id: u64, p: math.DVec3) -> math.DVec3 { let r = root_frame(d, id); r.0.add(math.DQuat.from_rotation_z(r.1).mul_vec3(p)) }
+
+test "a holder moves from hole to hole, turns by 15 degrees, and its post slides" {
+    let b = bench()
+    let d = b.0.clone()
+    let holder = d.nodes[d.nodes.len() - 2].clone()
+    let p0 = holder.position
+    let holes = lab_core.compute_holes(d.platforms[0])?
+    assert handles(d, b.1, b.2, .Move) == [.Plane] && handles(d, b.1, b.2, .Select) == [.Plane] && handles(d, b.1, b.2, .Rotate) == [.Ring] && handles(d, b.1, b.2, .Measure).len() == 0
+    let g = begin_drag(d, b.1, b.2, .Plane, room(d, b.2, p0)).get()?
+    let target = p0.add(X.scale(holes.pitch.x * 1.3))
+    let .SetAttach { attach, position, .. } = g.update(d, b.1, down(room(d, b.2, target)), false, false).get()? else { assert false; return }
+    let .Hole { hole } = attach else { assert false; return }
+    assert (position.x - p0.x - holes.pitch.x).abs() < 1e-9 && holes.position(hole).distance(position.truncate()) < 1e-9
+    // Shift: free, exactly under the pointer. Ctrl: whole millimetres.
+    let .SetAttach { attach: free, position: there, .. } = g.update(d, b.1, down(room(d, b.2, target)), true, false).get()? else { assert false; return }
+    assert free == .Free && there.distance(target) < 1e-6
+    let .SetAttach { position: whole, .. } = g.update(d, b.1, down(room(d, b.2, target.add(X.scale(0.3)))), false, true).get()? else { assert false; return }
+    assert (whole.x - std.f64.round(whole.x)).abs() < 1e-9
+
+    // A pointer that goes round by 50 degrees gives 45.
+    let r = begin_drag(d, b.1, b.2, .Ring, room(d, b.2, p0.add(X.scale(40.0)))).get()?
+    let swept = p0.add(math.DQuat.from_rotation_z(lab_core.to_radians(50.0)).mul_vec3(X.scale(40.0)))
+    let .SetAttach { position: stays, rotation, .. } = r.update(d, b.1, down(room(d, b.2, swept)), false, false).get()? else { assert false; return }
+    assert (lab_core.to_degrees(lab_core.turn_between(rotation, holder.rotation)) - 45.0).abs() < 1e-6 && stays.distance(p0) < 1e-9
+
+    // The post, dragged 10.4 mm down from slide -5, stops at -15; far down it stops at the end of the bore.
+    assert handles(d, b.1, b.3, .Move) == [.Slide, .Plane] && handles(d, b.1, b.3, .Rotate) == [.Ring]
+    let grab = room(d, b.2, p0.add(math.DVec3.new(0.0, 0.0, 60.0)))
+    let p = begin_drag(d, b.1, b.3, .Slide, grab).get()?
+    for c in [(10.4f64, -15.0f64), (300.0, -45.0), (-300.0, -5.0)] {
+        let side = Ray { from: grab.sub(math.DVec3.new(0.0, 500.0, c.0)), dir: math.DVec3.new(0.0, 1.0, 0.0) }
+        let .SetAttach { attach: held, position: low, .. } = p.update(d, b.1, side, false, false).get()? else { assert false; return }
+        let .Mate { slide, .. } = held else { assert false; return }
+        assert slide == c.1 && (low.z - 50.0 - c.1).abs() < 1e-9
+    }
+
+    // Moved sideways, the post leaves the holder and stands free on the table.
+    let pose = d.node_pose(b.3).get()?.0
+    let off = begin_drag(d, b.1, b.3, .Plane, room(d, b.3, pose)).get()?
+    let .SetAttach { parent, attach: loose, position: far, .. } = off.update(d, b.1, down(room(d, b.3, pose.add(X.scale(30.0)))), true, false).get()? else { assert false; return }
+    assert parent == .Platform(d.platforms[0].id) && loose == .Free && far.distance(pose.add(X.scale(30.0))) < 1e-6
+}
+
+test "dragging a part of a stack moves what can move there" {
+    let b = bench()
+    let d = b.0.clone()
+    assert stack_move(d, b.1, b.3) == .Some(.Slide(b.3)) && stack_move(d, b.1, b.2) == .Some(.Base(b.2))
+    let at = room(d, b.3, math.DVec3.new(0.0, 0.0, 60.0))
+    let g = begin_body_drag(d, b.1, b.3, .Select, at).get()?
+    assert g.handle == .Slide && g.start.id == b.3 && g.label() == "Move post"
+    // Without the Rotate tool's ring the body does not turn, and a locked part stays.
+    assert begin_body_drag(d, b.1, b.3, .Rotate, at).is_none()
+    let one = lab_core.Selection.of(.Node(b.3))
+    assert stack_hint(d, b.1, one).starts_with("Drag: post slides up and down") && stack_hint(d, b.1, lab_core.Selection.stack(d, b.3)).starts_with("Whole stack selected")
+    for i in 0..d.nodes.len() { if d.nodes[i].id == b.3 { d.nodes[i].locked = true } }
+    assert handles(d, b.1, b.3, .Move).len() == 0 && begin_body_drag(d, b.1, b.3, .Select, at).is_none()
+}
+
+test "a mated part twists in its holder, and a rigid joint holds it" {
+    let b = bench()
+    let d = b.0.clone()
+    let .SetAttach { attach, position, .. } = turn_node(d, b.1, b.3, lab_core.to_radians(30.0)).get()? else { assert false; return }
+    let .Mate { twist, slide, .. } = attach else { assert false; return }
+    assert (lab_core.to_degrees(twist) - 30.0).abs() < 1e-9 && slide == -5.0 && position.distance(math.DVec3.new(0.0, 0.0, 45.0)) < 1e-9
+    for i in 0..d.nodes.len() { if d.nodes[i].id == b.3 { d.nodes[i].attach = .Joint { joint: lab_core.Joint {} } } }
+    for t in [Tool.Select, .Move, .Rotate] { assert handles(d, b.1, b.3, t).len() == 0 }
+    assert stack_move(d, b.1, b.3).is_none()
+}
+
+test "a new part goes to a hole, on a part that it fits, or stands free" {
+    let b = bench()
+    let d = b.0.clone()
+    let table = d.platforms[0].id
+    let holes = lab_core.compute_holes(d.platforms[0])?
+    let holder = b.1.defs[0].clone()
+    let near = room(d, b.2, math.DVec3.new(104.0, 57.0, 0.0))
+    let p = place_part(d, b.1, holder, .Table(table, near), false).get()?
+    let .Hole { hole } = p.attach else { assert false; return }
+    assert p.parent == .Platform(table) && holes.position(hole).distance(p.position.truncate()) < 1e-9 && p.position.truncate().distance(math.DVec2.new(104.0, 57.0)) < 18.0
+    let q = place_part(d, b.1, holder, .Table(table, near), true).get()?
+    assert q.attach == .Free && q.at.distance(near) < 1e-6
+    let f = place_part(d, b.1, holder, .Floor(math.DVec3.new(9.0, 8.0, 0.0)), false).get()?
+    assert f.parent == .Room && f.attach == .Free && f.at == math.DVec3.new(9.0, 8.0, 0.0)
+    // A second post on the holder goes into its bore and stands upright; pointed at its middle, it slides down.
+    let post = b.1.defs[1].clone()
+    let top = room(d, b.2, d.node(b.2).get()?.position.add(math.DVec3.new(3.0, 0.0, 30.0)))
+    let m = place_part(d, b.1, post, .Node(b.2, top), false).get()?
+    let .Mate { self_conn, parent_conn, slide, twist } = m.attach else { assert false; return }
+    assert m.parent == .Node(b.2)
+    assert self_conn == "bottom" && parent_conn == "bore"
+    assert slide == -20.0
+    assert twist == 0.0
+    assert m.turn.mul_vec3(math.DVec3.new(0.0, 0.0, 1.0)).z > 0.999
+    // What does not fit goes to the table under it.
+    assert place_part(d, b.1, holder, .Node(b.2, top), false).get()?.parent == .Platform(table)
+}

@@ -1,0 +1,471 @@
+/// Letters as outlines, read from a TrueType font, also a variable one. The SVG renderer of Blood draws no text;
+/// with outlines a page is one picture on the screen and in a PNG file, in the right order from back to front.
+namespace lab_draw
+
+/// The outline of one letter: rings of points, on the line or beside it, in units of the font, and its width.
+priv struct Letter { rings: Vec<Vec<(f64, f64, bool)>> = [], wide: f64 = 0.0 }
+
+priv struct Font { data: Vec<u8>, tables: Vec<(str, u64)>, em: f64, count: u64, long: bool, metrics: u64, axes: u64, weight_axis: u64 }
+
+/// Fonts in the order in which a letter is looked for, and the letters read so far. Without a font, text stays text.
+pub struct Letters {
+    fonts: Vec<Font> = []
+    /// By sign and weight.
+    seen: Vec<(u64, Letter, f64)> = []
+    /// The texts of the last pictures as outlines: while something is dragged, all the others stay as they are.
+    drawn: Map<str, str> = Map.new()
+}
+
+priv fn u8_at(d: Vec<u8>, i: u64) -> u64 { if i < d.len() { d[i].to_u64() } else { 0 } }
+priv fn u16_at(d: Vec<u8>, i: u64) -> u64 { u8_at(d, i) * 256 + u8_at(d, i + 1) }
+priv fn u32_at(d: Vec<u8>, i: u64) -> u64 { u16_at(d, i) * 65536 + u16_at(d, i + 2) }
+priv fn i16_at(d: Vec<u8>, i: u64) -> f64 { let x = u16_at(d, i).to_f64(); if x >= 32768.0 { x - 65536.0 } else { x } }
+priv fn i8_at(d: Vec<u8>, i: u64) -> f64 { let x = u8_at(d, i).to_f64(); if x >= 128.0 { x - 256.0 } else { x } }
+
+priv fn Font.table(f: Font, name: str) -> u64 { for t in f.tables { if t.0 == name { return t.1 } }; 0 }
+
+/// Adds a font. False when the bytes are not a TrueType font with outlines.
+pub fn Letters.add(mut l: Letters, move data: Vec<u8>) -> bool {
+    let n = u16_at(data, 4)
+    if data.len() < 12 || 12 + 16 * n > data.len() { return false }
+    let tables: Vec<(str, u64)> = []
+    for i in 0..n { let at = 12 + 16 * i; tables.push((std.text.from_utf8_lossy([data[at], data[at + 1], data[at + 2], data[at + 3]]), u32_at(data, at + 8))) }
+    let f = Font { data: move data, tables: move tables, em: 1.0, count: 0, long: false, metrics: 0, axes: 0, weight_axis: 99 }
+    if f.table("glyf") == 0 || f.table("loca") == 0 || f.table("cmap") == 0 || f.table("head") == 0 { return false }
+    f.em = u16_at(f.data, f.table("head") + 18).to_f64().max(1.0)
+    f.long = u16_at(f.data, f.table("head") + 50) == 1
+    f.count = u16_at(f.data, f.table("maxp") + 4)
+    f.metrics = u16_at(f.data, f.table("hhea") + 34)
+    let v = f.table("fvar")
+    if v != 0 {
+        f.axes = u16_at(f.data, v + 8)
+        let from = v + u16_at(f.data, v + 4)
+        for i in 0..f.axes { if u32_at(f.data, from + i * u16_at(f.data, v + 10)) == 0x77676874 { f.weight_axis = i } }
+    }
+    l.fonts.push(move f)
+    l.drawn.clear()
+    l.seen = []
+    true
+}
+
+pub fn Letters.ready(l: Letters) -> bool { l.fonts.len() > 0 }
+
+/// The number of the letter for a sign; 0 when the font has none.
+priv fn Font.glyph(f: Font, ch: u64) -> u64 {
+    let d = f.data
+    let c = f.table("cmap")
+    let best: u64 = 0
+    for i in 0..u16_at(d, c + 2) { let at = c + u32_at(d, c + 8 + 8 * i); let kind = u16_at(d, at); if kind == 12 || (kind == 4 && best == 0) { best = at } }
+    if best == 0 { return 0 }
+    if u16_at(d, best) == 12 {
+        for i in 0..u32_at(d, best + 12) { let g = best + 16 + 12 * i; if ch >= u32_at(d, g) && ch <= u32_at(d, g + 4) { return u32_at(d, g + 8) + ch - u32_at(d, g) } }
+        return 0
+    }
+    let twice = u16_at(d, best + 6)
+    for i in 0..twice / 2 {
+        if ch > u16_at(d, best + 14 + 2 * i) { continue }
+        let first = u16_at(d, best + 16 + twice + 2 * i)
+        if ch < first { return 0 }
+        let by = u16_at(d, best + 16 + 2 * twice + 2 * i)
+        let place = best + 16 + 3 * twice + 2 * i
+        let off = u16_at(d, place)
+        if off == 0 { return (ch + by) % 65536 }
+        let g = u16_at(d, place + off + 2 * (ch - first))
+        return if g == 0 { 0 } else { (g + by) % 65536 }
+    }
+    0
+}
+
+/// Where a weight lies on the axis of the font, from -1 to 1.
+priv fn Font.place(f: Font, weight: f64) -> f64 {
+    if f.weight_axis >= f.axes { return 0.0 }
+    let d = f.data
+    let v = f.table("fvar")
+    let at = v + u16_at(d, v + 4) + f.weight_axis * u16_at(d, v + 10)
+    let low = u32_at(d, at + 4).to_f64() / 65536.0
+    let usual = u32_at(d, at + 8).to_f64() / 65536.0
+    let high = u32_at(d, at + 12).to_f64() / 65536.0
+    let x = if weight < usual { -(usual - weight) / (usual - low).max(1e-9) } else { (weight - usual) / (high - usual).max(1e-9) }
+    x = x.clamp(-1.0, 1.0)
+    let a = f.table("avar")
+    if a == 0 { return x }
+    let q = a + 8
+    for _ in 0..f.weight_axis { q += 2 + 4 * u16_at(d, q) }
+    for i in 1..u16_at(d, q) {
+        let x0 = i16_at(d, q + 2 + 4 * (i - 1)) / 16384.0
+        let x1 = i16_at(d, q + 2 + 4 * i) / 16384.0
+        let y0 = i16_at(d, q + 4 + 4 * (i - 1)) / 16384.0
+        let y1 = i16_at(d, q + 4 + 4 * i) / 16384.0
+        if x >= x0 && x <= x1 { return if x1 > x0 { y0 + (y1 - y0) * (x - x0) / (x1 - x0) } else { y0 } }
+    }
+    x
+}
+
+/// Numbers of points, packed: the list, or none for all points; and where the next thing begins.
+priv fn packed_points(d: Vec<u8>, from: u64) -> (Option<Vec<u64>>, u64) {
+    let at = from
+    let n = u8_at(d, at)
+    at += 1
+    if n == 0 { return (.None, at) }
+    if n >= 128 { n = (n - 128) * 256 + u8_at(d, at); at += 1 }
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    while out.len() < n && at < d.len() {
+        let c = u8_at(d, at)
+        at += 1
+        for _ in 0..c % 128 + 1 { if c >= 128 { last += u16_at(d, at); at += 2 } else { last += u8_at(d, at); at += 1 }; out.push(last) }
+    }
+    (.Some(move out), at)
+}
+
+priv fn packed_moves(d: Vec<u8>, from: u64, n: u64) -> (Vec<f64>, u64) {
+    let at = from
+    let out: Vec<f64> = []
+    while out.len() < n && at < d.len() {
+        let c = u8_at(d, at)
+        at += 1
+        for _ in 0..c % 64 + 1 { if c >= 128 { out.push(0.0) } else if c >= 64 { out.push(i16_at(d, at)); at += 2 } else { out.push(i8_at(d, at)); at += 1 } }
+    }
+    while out.len() < n { out.push(0.0) }
+    (move out, at)
+}
+
+/// How far a point between two moved ones goes along with them.
+priv fn moved_along(x: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    let lo = if a < b { (a, da) } else { (b, db) }
+    let hi = if a < b { (b, db) } else { (a, da) }
+    if x <= lo.0 { lo.1 } else if x >= hi.0 { hi.1 } else { lo.1 + (hi.1 - lo.1) * (x - lo.0) / (hi.0 - lo.0) }
+}
+
+/// Moves the points of a letter to another weight. `ends` are the last points of its rings; the last four points
+/// say its width.
+priv fn Font.vary(f: Font, id: u64, place: f64, mut p: Vec<(f64, f64, bool)>, ends: Vec<u64>) {
+    let g = f.table("gvar")
+    if g == 0 || place == 0.0 { return }
+    let d = f.data
+    let shared = g + u32_at(d, g + 8)
+    let wide = u16_at(d, g + 14) % 2 == 1
+    let start = if wide { u32_at(d, g + 20 + 4 * id) } else { 2 * u16_at(d, g + 20 + 2 * id) }
+    let stop = if wide { u32_at(d, g + 24 + 4 * id) } else { 2 * u16_at(d, g + 22 + 2 * id) }
+    if stop <= start { return }
+    let at = g + u32_at(d, g + 16) + start
+    let count = u16_at(d, at)
+    let body = at + u16_at(d, at + 2)
+    let all: Option<Vec<u64>> = .None
+    if count >= 32768 { let r = packed_points(d, body); all = r.0.clone(); body = r.1 }
+    let head = at + 4
+    let was = p.clone()
+    for _ in 0..count % 4096 {
+        let size = u16_at(d, head)
+        let index = u16_at(d, head + 2)
+        head += 4
+        let peak = shared + 2 * f.axes * (index % 4096)
+        if index >= 32768 { peak = head; head += 2 * f.axes }
+        let range: Option<u64> = .None
+        if index % 32768 >= 16384 { range = .Some(head); head += 4 * f.axes }
+        // How much this change counts here.
+        let much: f64 = 1.0
+        for a in 0..f.axes {
+            let top = i16_at(d, peak + 2 * a) / 16384.0
+            if top == 0.0 { continue }
+            let x = if a == f.weight_axis { place } else { 0.0 }
+            let from = if range is .Some(r) { i16_at(d, r + 2 * a) / 16384.0 } else { top.min(0.0) }
+            let to = if range is .Some(r) { i16_at(d, r + 2 * f.axes + 2 * a) / 16384.0 } else { top.max(0.0) }
+            if x == top { continue }
+            much *= if x <= from || x >= to { 0.0 } else if x < top { (x - from) / (top - from) } else { (to - x) / (to - top) }
+        }
+        let from = body
+        body += size
+        if much == 0.0 { continue }
+        let own = all.clone()
+        if index % 16384 >= 8192 { let r = packed_points(d, from); own = r.0.clone(); from = r.1 }
+        let n = if own is .Some(l) { l.len() } else { p.len() }
+        let xs = packed_moves(d, from, n)
+        let ys = packed_moves(d, xs.1, n)
+        let by: Vec<Option<(f64, f64)>> = Vec.filled(p.len(), Option.None)
+        for i in 0..n { let k = if own is .Some(l) { l[i] } else { i }; if k < by.len() { by[k] = .Some((xs.0[i], ys.0[i])) } }
+        let first: u64 = 0
+        for last in ends {
+            let held: Vec<u64> = [i for i in first..last + 1 if by[i].is_some()]
+            if held.len() > 0 && held.len() < last + 1 - first {
+                for i in first..last + 1 {
+                    if by[i].is_some() { continue }
+                    let a = held[held.len() - 1]
+                    let b = held[0]
+                    for h in held { if h < i { a = h } else if h > i { b = h; break } }
+                    let da = by[a] ?? (0.0, 0.0)
+                    let db = by[b] ?? (0.0, 0.0)
+                    p[i].0 += much * moved_along(was[i].0, was[a].0, was[b].0, da.0, db.0)
+                    p[i].1 += much * moved_along(was[i].1, was[a].1, was[b].1, da.1, db.1)
+                }
+            }
+            first = last + 1
+        }
+        for i in 0..p.len() { if by[i] is .Some(q) { p[i].0 += much * q.0; p[i].1 += much * q.1 } }
+    }
+}
+
+priv fn Font.letter(f: Font, id: u64, place: f64, deep: u64) -> Letter {
+    let d = f.data
+    let glyf = f.table("glyf")
+    let loca = f.table("loca")
+    let at = glyf + (if f.long { u32_at(d, loca + 4 * id) } else { 2 * u16_at(d, loca + 2 * id) })
+    let end = glyf + (if f.long { u32_at(d, loca + 4 * id + 4) } else { 2 * u16_at(d, loca + 2 * id + 2) })
+    let m = f.table("hmtx") + 4 * (if id < f.metrics { id } else { (if f.metrics > 0 { f.metrics - 1 } else { 0 }) })
+    let wide = u16_at(d, m).to_f64()
+    let p: Vec<(f64, f64, bool)> = []
+    let ends: Vec<u64> = []
+    let out = Letter {}
+    let count = if end > at { i16_at(d, at) } else { 0.0 }
+    let pieces: Vec<(u64, f64, f64, [f64; 4])> = []
+    if count >= 0.0 && end > at {
+        let q = at + 10
+        for _ in 0..count.to_u64() { ends.push(u16_at(d, q)); q += 2 }
+        let n = if ends.len() > 0 { ends[ends.len() - 1] + 1 } else { 0 }
+        q += 2 + u16_at(d, q)
+        let flags: Vec<u64> = []
+        while flags.len() < n && q < d.len() { let b = u8_at(d, q); q += 1; flags.push(b); if b & 8 != 0 { for _ in 0..u8_at(d, q) { flags.push(b) }; q += 1 } }
+        if flags.len() < n { return move out }
+        let xs: Vec<f64> = []
+        let x: f64 = 0.0
+        for i in 0..n { let b = flags[i]; if b & 2 != 0 { x += if b & 16 != 0 { u8_at(d, q).to_f64() } else { -u8_at(d, q).to_f64() }; q += 1 } else if b & 16 == 0 { x += i16_at(d, q); q += 2 }; xs.push(x) }
+        let y: f64 = 0.0
+        for i in 0..n { let b = flags[i]; if b & 4 != 0 { y += if b & 32 != 0 { u8_at(d, q).to_f64() } else { -u8_at(d, q).to_f64() }; q += 1 } else if b & 32 == 0 { y += i16_at(d, q); q += 2 }; p.push((xs[i], y, b & 1 != 0)) }
+    } else if end > at {
+        let q = at + 10
+        loop {
+            let b = u16_at(d, q)
+            let part = u16_at(d, q + 2)
+            q += 4
+            let dx = if b & 1 != 0 { i16_at(d, q) } else { i8_at(d, q) }
+            let dy = if b & 1 != 0 { i16_at(d, q + 2) } else { i8_at(d, q + 1) }
+            q += if b & 1 != 0 { 4 } else { 2 }
+            let k: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+            if b & 8 != 0 { k[0] = i16_at(d, q) / 16384.0; k[3] = k[0]; q += 2 } else if b & 64 != 0 { k[0] = i16_at(d, q) / 16384.0; k[3] = i16_at(d, q + 2) / 16384.0; q += 4 } else if b & 128 != 0 { for i in 0..4 { k[i] = i16_at(d, q + 2 * i) / 16384.0 }; q += 8 }
+            pieces.push((part, if b & 2 != 0 { dx } else { 0.0 }, if b & 2 != 0 { dy } else { 0.0 }, k))
+            if b & 32 == 0 || pieces.len() > 30 { break }
+        }
+        for c in pieces { ends.push(p.len()); p.push((c.1, c.2, true)) }
+    }
+    let n = p.len()
+    for x in [0.0f64, wide, 0.0, 0.0] { ends.push(p.len()); p.push((x, 0.0, true)) }
+    f.vary(id, place, mut p, ends)
+    out.wide = p[n + 1].0 - p[n].0
+    if pieces.len() > 0 {
+        for i in 0..pieces.len() {
+            if deep > 4 { break }
+            let k = pieces[i].3
+            for r in f.letter(pieces[i].0, place, deep + 1).rings { out.rings.push([(k[0] * q.0 + k[2] * q.1 + p[i].0, k[1] * q.0 + k[3] * q.1 + p[i].1, q.2) for q in r]) }
+        }
+        return move out
+    }
+    let first: u64 = 0
+    for i in 0..ends.len() - 4 { out.rings.push([p[k] for k in first..ends[i] + 1]); first = ends[i] + 1 }
+    move out
+}
+
+/// The place in `seen` of a letter; it is read the first time.
+priv fn Letters.find(mut l: Letters, ch: u64, weight: u64) -> u64 {
+    let key = ch * 1000 + weight
+    // Sorted, so that a page full of text finds each quickly.
+    let lo: u64 = 0
+    let hi = l.seen.len()
+    while lo < hi { let m = (lo + hi) / 2; if l.seen[m].0 < key { lo = m + 1 } else { hi = m } }
+    if lo < l.seen.len() && l.seen[lo].0 == key { return lo }
+    let at: u64 = 0
+    let id: u64 = 0
+    for i in 0..l.fonts.len() { id = l.fonts[i].glyph(ch); if id != 0 { at = i; break } }
+    let made = l.fonts[at].letter(id, l.fonts[at].place(weight.to_f64()), 0)
+    let em = l.fonts[at].em
+    let _ = try l.seen.insert(lo, (key, move made, em))
+    lo
+}
+
+priv fn signs(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i).to_u64()
+        let n: u64 = if b < 128 { 0 } else if b < 224 { 1 } else if b < 240 { 2 } else { 3 }
+        let c = if n == 0 { b } else if n == 1 { b % 32 } else if n == 2 { b % 16 } else { b % 8 }
+        for k in 1..n + 1 { c = c * 64 + (if i + k < text.len() { text.byte(i + k).to_u64() % 64 } else { 0 }) }
+        out.push(c)
+        i += n + 1
+    }
+    move out
+}
+
+pub fn Letters.width(mut l: Letters, text: str, size: f64, weight: u64) -> f64 {
+    let x: f64 = 0.0
+    if !l.ready() { return x }
+    for c in signs(text) { let i = l.find(c, weight); x += l.seen[i].1.wide / l.seen[i].2 * size }
+    x
+}
+
+/// The outline of a text as the data of an SVG path: `at` is where its line begins, or its middle.
+pub fn Letters.path(mut l: Letters, text: str, at: math.DVec2, size: f64, weight: u64, middle: bool) -> str {
+    let out = ""
+    if !l.ready() { return move out }
+    let x = at.x - (if middle { l.width(text, size, weight) / 2.0 } else { 0.0 })
+    for c in signs(text) {
+        let i = l.find(c, weight)
+        let k = size / l.seen[i].2
+        for r in l.seen[i].1.rings { write_ring(mut out, r, x, at.y, k) }
+        x += l.seen[i].1.wide * k
+    }
+    move out
+}
+
+priv fn half_way(a: (f64, f64, bool), b: (f64, f64, bool)) -> (f64, f64, bool) { ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, true) }
+
+priv fn write_ring(mut out: str, r: Vec<(f64, f64, bool)>, x: f64, y: f64, k: f64) {
+    let n = r.len()
+    if n < 3 { return }
+    let start: u64 = n
+    for i in 0..n { if r[i].2 { start = i; break } }
+    let first = if start < n { r[start] } else { half_way(r[n - 1], r[0]) }
+    let from = if start < n { start + 1 } else { 0 }
+    let left = if start < n { n - 1 } else { n }
+    out.push("M${f2(x + first.0 * k)} ${f2(y - first.1 * k)}")
+    let i: u64 = 0
+    while i < left {
+        let p = r[(from + i) % n]
+        if p.2 { out.push("L${f2(x + p.0 * k)} ${f2(y - p.1 * k)}"); i += 1; continue }
+        let q = if i + 1 < left { r[(from + i + 1) % n] } else { first }
+        let end = if q.2 { q } else { half_way(p, q) }
+        out.push("Q${f2(x + p.0 * k)} ${f2(y - p.1 * k)} ${f2(x + end.0 * k)} ${f2(y - end.1 * k)}")
+        i += if q.2 { 2 } else { 1 }
+    }
+    out.push("Z")
+}
+
+/// Texts and simple shapes say between which heights of the page they lie, so that a band of the picture can leave them out.
+const ROWS: str = " data-rows=\""
+
+/// Where the marked texts and shapes stand in a drawing, first and last letter, with their heights on the page.
+pub fn row_places(svg: str) -> Vec<(u64, u64, f64, f64)> {
+    let out: Vec<(u64, u64, f64, f64)> = []
+    let at: u64 = 0
+    while (try svg[at..].find(ROWS)).ok() is .Some(k) {
+        let i = at + k
+        while i > at && svg.byte(i) != '<' { i -= 1 }
+        let from = at + k + ROWS.len()
+        let gap = from + ((try svg[from..].find(" ")).ok() ?? 0)
+        let to = gap + ((try svg[gap..].find("\"")).ok() ?? 0)
+        at = to + ((try svg[to..].find(">")).ok() ?? 0) + 1
+        // The first number always follows the mark; the tag begins before it.
+        out.push((i, at, (try std.num.parse_f64(svg[from..gap])).ok() ?? -1e300, (try std.num.parse_f64(svg[gap + 1..to])).ok() ?? 1e300))
+    }
+    move out
+}
+
+/// The lowest and the highest place of a rectangle, an ellipse, a line or a path of straight lines.
+priv fn heights_of(tag: str) -> Option<(f64, f64)> {
+    if tag.contains(" transform=") || !tag.ends_with("/>") { return .None }
+    if tag.starts_with("<rect ") { let y = value_num(tag, "y") ?? return .None; return .Some((y, y + (value_num(tag, "height") ?? return .None))) }
+    if tag.starts_with("<ellipse ") { let y = value_num(tag, "cy") ?? return .None; let h = value_num(tag, "ry") ?? return .None; return .Some((y - h, y + h)) }
+    if tag.starts_with("<line ") { let a = value_num(tag, "y1") ?? return .None; let b = value_num(tag, "y2") ?? return .None; return .Some((a.min(b), a.max(b))) }
+    if !tag.starts_with("<path ") { return .None }
+    let d = mark_of(tag, "d") ?? return .None
+    let lo: f64 = 1e300
+    let hi: f64 = -1e300
+    let across = true
+    for w in std.text.split(d.replace("M", " ").replace("L", " ").replace("Z", " "), " ") {
+        if w == "" { continue }
+        let .Some(x) = (try std.num.parse_f64(w)).ok() else { return .None }
+        if !across { lo = lo.min(x); hi = hi.max(x) }
+        across = !across
+    }
+    if lo <= hi && across { .Some((lo, hi)) } else { .None }
+}
+
+/// The drawing without the marked things that lie wholly above `top` or below `foot`.
+pub fn rows_between(svg: str, places: [(u64, u64, f64, f64)], top: f64, foot: f64) -> str {
+    let out = ""
+    let done: u64 = 0
+    for p in places {
+        if p.2 <= foot && p.3 >= top { continue }
+        out.push(svg[done..p.0])
+        done = p.1
+    }
+    out.push(svg[done..])
+    move out
+}
+
+/// A value of an attribute in a piece of a drawing.
+priv fn mark_of(tag: str, name: str) -> Option<str> {
+    let .Some(i) = (try tag.find(" $name=\"")).ok() else { return .None }
+    let from = i + name.len() + 3
+    let .Some(n) = (try tag[from..].find("\"")).ok() else { return .None }
+    .Some(tag[from..from + n].clone())
+}
+
+priv fn value_num(tag: str, name: str) -> Option<f64> { if mark_of(tag, name) is .Some(s) { (try std.num.parse_f64(s)).ok() } else { .None } }
+
+/// The drawing of a page with its texts as outlines. Without a font it stays as it is.
+pub fn Letters.draw_into(mut l: Letters, svg: str) -> str {
+    if !l.ready() { return svg.clone() }
+    let out = ""
+    let done: u64 = 0
+    let size: f64 = 10.0
+    let middle = false
+    let names = false
+    let at: u64 = 0
+    let depth: u64 = 0
+    let turned: u64 = 0
+    // The widest stroke so far: a shape reaches that much further.
+    let wide: f64 = 1.0
+    loop {
+        let .Some(k) = (try svg[at..].find("<")).ok() else { break }
+        let i = at + k
+        let .Some(n) = (try svg[i..].find(">")).ok() else { break }
+        let end = i + n + 1
+        at = end
+        // Only where nothing is turned or moved does the place of a text tell how high it is on the page.
+        if svg[i..].starts_with("<g") || svg[i..].starts_with("<svg") { if !svg[i..end].ends_with("/>") { depth += 1; if turned == 0 && svg[i..end].contains(" transform=") { turned = depth } } }
+        if svg[i..].starts_with("</g") || svg[i..].starts_with("</svg") { if turned == depth { turned = 0 }; if depth > 0 { depth -= 1 } }
+        // What is defined is drawn elsewhere.
+        if svg[i..].starts_with("<defs") { at = end + ((try svg[end..].find("</defs>")).ok() ?? 0); continue }
+        if value_num(svg[i..end], "stroke-width") is .Some(x) { wide = wide.max(x) }
+        if turned == 0 && heights_of(svg[i..end]) is .Some(h) {
+            out.push(svg[done..end - 2])
+            out.push("$ROWS${f1(h.0 - 4.0 * wide)} ${f1(h.1 + 4.0 * wide)}\"/>")
+            done = end
+            continue
+        }
+        if svg[i..].starts_with("<g id=\"") {
+            let id = mark_of(svg[i..end], "id") ?? ""
+            if id != "labels" && id != "notes" && id != "notes-behind" && id != "legend" && id != "scale" { continue }
+            names = id == "labels"
+            middle = names || id.starts_with("notes")
+            size = value_num(svg[i..end], "font-size") ?? size
+            continue
+        }
+        if !svg[i..].starts_with("<text ") { continue }
+        let .Some(m) = (try svg[end..].find("</text>")).ok() else { break }
+        let tag = svg[i..end]
+        let words = svg[end..end + m].clone()
+        for q in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&amp;", "&")] { words = words.replace(q.0, q.1) }
+        let own = value_num(tag, "font-size") ?? size
+        let weight: u64 = if names { 600 } else if tag.contains("font-weight=\"bold\"") { 700 } else { 400 }
+        let key = "$weight $middle $own ${mark_of(tag, "x") ?? ""} ${mark_of(tag, "y") ?? ""} $words"
+        let d = ""
+        if l.drawn.get_view_str(key) is .Some(kept) { d = kept.to_owned() } else {
+            d = l.path(words, math.DVec2.new(value_num(tag, "x") ?? 0.0, value_num(tag, "y") ?? 0.0), own, weight, middle)
+            if l.drawn.len() > 4000 { l.drawn.clear() }
+            let _ = l.drawn.insert(move key, d.clone())
+        }
+        out.push(svg[done..i])
+        let paint = if mark_of(tag, "fill") is .Some(f) { " fill=\"$f\"" } else { "" }
+        // The light rim lies under the letters, not over them.
+        let y = value_num(tag, "y") ?? 0.0
+        let rows = if turned == 0 && !tag.contains(" transform=") { "<path$ROWS${f1(y - 1.5 * own)} ${f1(y + 0.8 * own)}\"" } else { "<path" }
+        if names { out.push("$rows d=\"$d\"/>") }
+        out.push("$rows stroke=\"none\"$paint d=\"$d\"/>")
+        done = end + m + 7
+        at = done
+    }
+    out.push(svg[done..])
+    move out
+}

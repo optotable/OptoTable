@@ -1,0 +1,108 @@
+/// The names and the dimension lines over the Top view, as LabSetup shows them.
+namespace lab_app
+
+/// A name with its place, and how early it gets its room: 0 is selected, 1 a platform, 2 a part.
+pub struct TopLabel { rank: u64, at: math.DVec2, text: str }
+/// A dimension line, and the length it tells.
+pub struct TopLine { a: math.DVec2, b: math.DVec2, length: f64 }
+
+priv const MOST_LABELS: u64 = 200
+priv const NAME_GAP: f64 = 40.0
+/// How far the dimension lines are from the edge.
+priv const LINE_OFF: f64 = 24.0
+priv const TICK: f64 = 4.0
+
+/// What stands over the Top view of a camera, in a picture of `size`.
+pub fn State.top_items(s: State, camera: lab_render.Camera, size: lab_render.PageSize) -> (Vec<TopLabel>, Vec<TopLine>) {
+    let labels: Vec<TopLabel> = []
+    let lines: Vec<TopLine> = []
+    let d = s.project.doc
+    let only: Vec<u64> = if s.veil.plate == 0 { [] } else { lab_view.isolate_platform(d, s.veil.plate) }
+    let near: Vec<math.DVec2> = []
+    for p in d.platforms {
+        if only.len() > 0 && !only.contains(p.id) { continue }
+        let b = s.table_box(p.id)
+        let corners: Vec<math.DVec2> = []
+        for c in [(b.0.x, b.1.y), (b.1.x, b.1.y), (b.0.x, b.0.y), (b.1.x, b.0.y)] { if camera.place(math.DVec3.new(c.0, c.1, b.1.z), size) is .Some(q) { corners.push(q) } }
+        if corners.len() < 4 { continue }
+        let middle = corners[0].add(corners[1]).add(corners[2]).add(corners[3]).scale(0.25)
+        for e in [(0u64, 1u64, b.1.x - b.0.x), (2, 0, b.1.y - b.0.y)] {
+            let a = corners[e.0]
+            let z = corners[e.1]
+            let way = z.sub(a).normalize_or_zero()
+            let out = math.DVec2.new(-way.y, way.x)
+            if out.dot(a.add(z).scale(0.5).sub(middle)) < 0.0 { out = out.scale(-1.0) }
+            lines.push(TopLine { a: a.add(out.scale(LINE_OFF)), b: z.add(out.scale(LINE_OFF)), length: e.2 })
+        }
+        add_label(mut labels, mut near, size, corners[0], if s.table() == p.id { 0 } else { 1 }, p.name)
+    }
+    // The names of the parts are not in the way while zones are drawn.
+    if s.tool == .Zone { return (free_labels(labels), move lines) }
+    for n in d.nodes {
+        if labels.len() >= MOST_LABELS { break }
+        if only.len() > 0 && !only.contains(d.root_platform(n.id) ?? 0) { continue }
+        if d.world_pose(n.id) is .Some(w) && camera.place(w.0, size) is .Some(q) { add_label(mut labels, mut near, size, q, if s.selected() == n.id { 0 } else { 2 }, n.name) }
+    }
+    (free_labels(labels), move lines)
+}
+
+/// A name that is in the picture and not too near to another one.
+priv fn add_label(mut out: Vec<TopLabel>, mut near: Vec<math.DVec2>, size: lab_render.PageSize, at: math.DVec2, rank: u64, text: str) {
+    if out.len() >= MOST_LABELS || at.x < 0.0 || at.y < 0.0 || at.x > size.width || at.y > size.height { return }
+    for q in near { if q.distance(at) < NAME_GAP { return } }
+    near.push(at)
+    out.push(TopLabel { rank, at, text: text.clone() })
+}
+
+/// The names that find room: the selected one first, then the platforms, then the parts.
+pub fn free_labels(all: Vec<TopLabel>) -> Vec<TopLabel> {
+    let out: Vec<TopLabel> = []
+    let taken: Vec<(f64, f64, f64, f64)> = []
+    for rank in 0..3u64 {
+        for l in all {
+            if l.rank != rank { continue }
+            let r = (l.at.x, l.at.y, l.at.x + 7.0 * std.text.char_count(l.text).to_f64() + 12.0, l.at.y + 18.0)
+            if taken.any({ p => r.0 < p.2 && p.0 < r.2 && r.1 < p.3 && p.1 < r.3 }) { continue }
+            taken.push(r)
+            out.push(l.clone())
+        }
+    }
+    move out
+}
+
+/// Draws them over one Top view of `w` by `h` points.
+fn top_labels(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, camera: lab_render.Camera, w: f32, h: f32) {
+    if !s.names_on || !camera.flat || s.wizard.is_some() { return }
+    let all = s.top_items(camera, s.size())
+    let style = ui.canvas.StrokeStyle { width: 1.0, ink: t.soft }
+    v.canvas_static("dimensions", ui.Size { w, h }) { mut c =>
+        for i in 0..least(all.1.len(), 80) {
+            let l = (all.1[i].a, all.1[i].b)
+            let way = l.1.sub(l.0).normalize_or_zero().scale(TICK)
+            let n = math.DVec2.new(-way.y, way.x)
+            c.line(point_of(l.0), point_of(l.1), style)
+            for p in [l.0, l.1] { c.line(point_of(p.sub(n)), point_of(p.add(n)), style) }
+        }
+    }
+    let soft = ui.Color.srgb(28, 28, 30, 0.9)
+    if s.mode == .Light { soft = ui.Color.srgb(245, 245, 247, 0.9) } else if s.mode == .Contrast { soft = ui.Color.srgb(0, 0, 0, 1.0) }
+    for i in 0..least(all.1.len(), 80) {
+        let text = s.long(all.1[i].length)
+        let wide = std.f32.ceil(v.measure_text(text, lab_widgets.caption())) + 8.0
+        let m = all.1[i].a.lerp(all.1[i].b, 0.5)
+        word_plate(mut v, "length $i", text, m.x.to_f32() - wide / 2.0, m.y.to_f32() - 8.0, wide, 16.0, 0.0, soft, t.soft, w, h)
+    }
+    for i in 0..all.0.len() {
+        let l = all.0[i].clone()
+        let wide = std.f32.ceil(v.measure_text(l.text, lab_widgets.caption())) + 12.0
+        word_plate(mut v, "name $i", l.text, l.at.x.to_f32() + 4.0, l.at.y.to_f32() - 20.0, wide, 18.0, 9.0, soft, t.text, w, h)
+    }
+}
+
+/// Words on a small see-through plate. What would begin outside of the picture is left out.
+priv fn word_plate(mut v: ui.View<Msg>, key: str, text: str, x: f32, y: f32, wide: f32, high: f32, round: f32, back: ui.Color, ink: ui.Color, w: f32, h: f32) {
+    if x < 0.0 || y < 0.0 || x > w || y > h { return }
+    v.col("$key place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.row(key, ui.Box { style: v.style(ui.Style { bg: .Some(back), radius: round }), w: .Fixed(wide), h: .Fixed(high), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 11.0, lab_widgets.REGULAR, ink) }
+    }
+}

@@ -1,0 +1,1947 @@
+{
+  "schema_version": 3,
+  "name": "Test room, 57 parts",
+  "room": {
+    "outline": [
+      [
+        -2200.0,
+        -1150.0
+      ],
+      [
+        2200.0,
+        -1150.0
+      ],
+      [
+        2200.0,
+        1150.0
+      ],
+      [
+        -2200.0,
+        1150.0
+      ]
+    ],
+    "wall_height": 3000.0,
+    "wall_thickness": 150.0,
+    "openings": []
+  },
+  "platforms": [
+    {
+      "id": 1,
+      "name": "Table A",
+      "kind": "OpticalTable",
+      "surface": "Stainless",
+      "outline": {
+        "Rectangle": {
+          "size": [
+            3600.0,
+            1500.0
+          ]
+        }
+      },
+      "thickness": 310.0,
+      "top_height": 800.0,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "rotation_z": 0.0,
+      "hole_grid": {
+        "pitch": [
+          25.0,
+          25.0
+        ],
+        "thread": "M6",
+        "margin": 12.5,
+        "origin": "Auto",
+        "exclusions": []
+      },
+      "support": {
+        "Legs": {
+          "size": 120.0,
+          "inset": 150.0
+        }
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": 2,
+      "name": "Laser 1",
+      "part": "generic:laser-head",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1690.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            150,
+            150,
+            155
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 3,
+      "name": "S1 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1500.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 4,
+      "name": "S1 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 3
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 5,
+      "name": "S1 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 4
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 6,
+      "name": "S1 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 5
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 7,
+      "name": "S1 optic",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Node": 6
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 8,
+      "name": "S2 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1350.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 9,
+      "name": "S2 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 8
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 10,
+      "name": "S2 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 9
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 11,
+      "name": "S2 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 10
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 12,
+      "name": "S2 optic",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Node": 11
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 13,
+      "name": "S3 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1200.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 14,
+      "name": "S3 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 13
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 15,
+      "name": "S3 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 14
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 16,
+      "name": "S3 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 15
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 17,
+      "name": "S3 optic",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Node": 16
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 18,
+      "name": "S4 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1050.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 19,
+      "name": "S4 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 18
+      },
+      "attach": {
+        "Constrained": {
+          "constraints": [
+            {
+              "kind": "Concentric",
+              "child": {
+                "type": "axis",
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "dir": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "radius": 3.0,
+                "hole": true
+              },
+              "parent": {
+                "type": "axis",
+                "origin": [
+                  0.0,
+                  0.0,
+                  10.0
+                ],
+                "dir": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "radius": 3.0,
+                "hole": false
+              },
+              "offset": 0.0,
+              "angle": 0.0,
+              "flip": false,
+              "lock_rotation": false
+            },
+            {
+              "kind": "Mate",
+              "child": {
+                "type": "plane",
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "normal": [
+                  -0.0,
+                  -0.0,
+                  -1.0
+                ]
+              },
+              "parent": {
+                "type": "plane",
+                "origin": [
+                  0.0,
+                  0.0,
+                  10.0
+                ],
+                "normal": [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              },
+              "offset": 0.0,
+              "angle": 0.0,
+              "flip": false,
+              "lock_rotation": false
+            }
+          ]
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 20,
+      "name": "S4 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 19
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 21,
+      "name": "S4 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 20
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 22,
+      "name": "S4 optic",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Node": 21
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 23,
+      "name": "S5 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -900.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 24,
+      "name": "S5 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 23
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 25,
+      "name": "S5 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 24
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 26,
+      "name": "S5 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 25
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 27,
+      "name": "S5 optic",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Node": 26
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 28,
+      "name": "S6 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -700.0,
+        -660.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.3826834323650898,
+        0.9238795325112867
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 29,
+      "name": "S6 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 28
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 30,
+      "name": "S6 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 29
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 31,
+      "name": "S6 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 30
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 32,
+      "name": "S6 optic",
+      "part": "generic:mirror-1in",
+      "parent": {
+        "Node": 31
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Mirror",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 33,
+      "name": "S7 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -700.0,
+        -420.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.9238795325112867,
+        0.38268343236508984
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 34,
+      "name": "S7 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 33
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 35,
+      "name": "S7 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 34
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 36,
+      "name": "S7 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 35
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 37,
+      "name": "S7 optic",
+      "part": "generic:mirror-1in",
+      "parent": {
+        "Node": 36
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Mirror",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 38,
+      "name": "S8 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -900.0,
+        -420.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 39,
+      "name": "S8 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 38
+      },
+      "attach": {
+        "Constrained": {
+          "constraints": [
+            {
+              "kind": "Concentric",
+              "child": {
+                "type": "axis",
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "dir": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "radius": 3.0,
+                "hole": true
+              },
+              "parent": {
+                "type": "axis",
+                "origin": [
+                  0.0,
+                  0.0,
+                  10.0
+                ],
+                "dir": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "radius": 3.0,
+                "hole": false
+              },
+              "offset": 0.0,
+              "angle": 0.0,
+              "flip": false,
+              "lock_rotation": false
+            },
+            {
+              "kind": "Mate",
+              "child": {
+                "type": "plane",
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "normal": [
+                  -0.0,
+                  -0.0,
+                  -1.0
+                ]
+              },
+              "parent": {
+                "type": "plane",
+                "origin": [
+                  0.0,
+                  0.0,
+                  10.0
+                ],
+                "normal": [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              },
+              "offset": 0.0,
+              "angle": 0.0,
+              "flip": false,
+              "lock_rotation": false
+            }
+          ]
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 40,
+      "name": "S8 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 39
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 41,
+      "name": "S8 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 40
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 42,
+      "name": "S8 optic",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Node": 41
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 43,
+      "name": "S9 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1050.0,
+        -420.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 44,
+      "name": "S9 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 43
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 45,
+      "name": "S9 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 44
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 46,
+      "name": "S9 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 45
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 47,
+      "name": "S9 optic",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Node": 46
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 48,
+      "name": "S10 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1200.0,
+        -420.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 49,
+      "name": "S10 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 48
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 50,
+      "name": "S10 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 49
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 51,
+      "name": "S10 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 50
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 52,
+      "name": "S10 optic",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Node": 51
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 53,
+      "name": "S11 base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1350.0,
+        -420.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 54,
+      "name": "S11 holder",
+      "part": "thorlabs:PH30/M",
+      "parent": {
+        "Node": 53
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        10.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 55,
+      "name": "S11 post",
+      "part": "thorlabs:TR30/M",
+      "parent": {
+        "Node": 54
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "bottom",
+          "parent_conn": "bore",
+          "slide": -15.299999999999997,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        14.700000000000003
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 56,
+      "name": "S11 mount",
+      "part": "thorlabs:KM100/M",
+      "parent": {
+        "Node": 55
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "base_tap",
+          "parent_conn": "top",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        30.0
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 57,
+      "name": "S11 optic",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Node": 56
+      },
+      "attach": {
+        "Mate": {
+          "self_conn": "edge",
+          "parent_conn": "optic_seat",
+          "slide": 0.0,
+          "twist": 0.0
+        }
+      },
+      "position": [
+        0.0,
+        0.0,
+        20.3
+      ],
+      "rotation": [
+        -6.123233995736766e-17,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 58,
+      "name": "Base 56",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -1600.0,
+        735.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    }
+  ],
+  "groups": [],
+  "next_id": 59
+}

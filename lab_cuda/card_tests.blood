@@ -1,0 +1,190 @@
+/// The card with drivers that fail, and the code for the card. No test here needs an NVIDIA card; with one, the faults are tried on it too.
+namespace lab_cuda
+
+/// What is asked of the driver, and which call fails.
+struct Watch { sick: str = "", after: u64 = 0, code: i32 = 0, calls: u64 = 0, held: i64 = 0 }
+
+service Faults {
+    /// After `after` more good calls of one kind, all calls of that kind fail; "all" for calls of any kind, "" for none.
+    fn fail_at(kind: str, after: u64, code: i32)
+    /// Memory, modules and contexts that were taken and not given back.
+    fn held() -> i64
+    /// How often the kind that fails was called since then.
+    fn calls() -> u64
+}
+
+priv fn sick(state: Shared<Mutex<Watch>>, kind: str) -> i32 {
+    let out: i32 = 0
+    state.with_mutex { mut q => if q.sick == kind || q.sick == "all" { q.calls += 1; if q.calls > q.after { out = q.code } } }
+    out
+}
+
+/// Another driver, watched.
+layer Driver.Watched: Driver, Faults needs { Driver } {
+    let state: Shared<Mutex<Watch>> = Shared.new_mutex(Watch {})
+    fn fail_at(kind: str, after: u64, code: i32) { state.with_mutex { mut q => q.sick = kind.clone(); q.after = after; q.code = code; q.calls = 0 } }
+    fn held() -> i64 { state.with_mutex { mut q => q.held } }
+    fn calls() -> u64 { state.with_mutex { mut q => q.calls } }
+    fn init(c: Calls) -> i32 { let bad = sick(state, "init"); if bad != 0 { return bad }; let r = Driver.init(c); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn count(c: Calls, mut n: i32) -> i32 { let bad = sick(state, "count"); if bad != 0 { return bad }; let r = Driver.count(c, mut n); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn device(c: Calls, mut device: i32, n: i32) -> i32 { let bad = sick(state, "device"); if bad != 0 { return bad }; let r = Driver.device(c, mut device, n); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn name(c: Calls, mut text: [u8], device: i32) -> i32 { let bad = sick(state, "name"); if bad != 0 { return bad }; let r = Driver.name(c, mut text, device); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn retain(c: Calls, mut context: u64, device: i32) -> i32 { let bad = sick(state, "retain"); if bad != 0 { return bad }; let r = Driver.retain(c, mut context, device); if r == 0 { state.with_mutex { mut q => q.held += 1 } }; r }
+    fn release(c: Calls, device: i32) -> i32 { let bad = sick(state, "release"); if bad != 0 { return bad }; let r = Driver.release(c, device); if r == 0 { state.with_mutex { mut q => q.held += -1 } }; r }
+    fn enter(c: Calls, context: u64) -> i32 { let bad = sick(state, "enter"); if bad != 0 { return bad }; let r = Driver.enter(c, context); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn wait(c: Calls) -> i32 { let bad = sick(state, "wait"); if bad != 0 { return bad }; let r = Driver.wait(c); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn load(c: Calls, mut module: u64, code: [u8]) -> i32 { let bad = sick(state, "load"); if bad != 0 { return bad }; let r = Driver.load(c, mut module, code); if r == 0 { state.with_mutex { mut q => q.held += 1 } }; r }
+    fn unload(c: Calls, module: u64) -> i32 { let bad = sick(state, "unload"); if bad != 0 { return bad }; let r = Driver.unload(c, module); if r == 0 { state.with_mutex { mut q => q.held += -1 } }; r }
+    fn function(c: Calls, mut function: u64, module: u64, name: std.ffi.CStr) -> i32 { let bad = sick(state, "function"); if bad != 0 { return bad }; let r = Driver.function(c, mut function, module, name); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn global(c: Calls, mut at: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32 { let bad = sick(state, "global"); if bad != 0 { return bad }; let r = Driver.global(c, mut at, mut bytes, module, name); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn room(c: Calls, mut at: u64, bytes: u64) -> i32 { let bad = sick(state, "room"); if bad != 0 { return bad }; let r = Driver.room(c, mut at, bytes); if r == 0 { state.with_mutex { mut q => q.held += 1 } }; r }
+    fn free(c: Calls, at: u64) -> i32 { let bad = sick(state, "free"); if bad != 0 { return bad }; let r = Driver.free(c, at); if r == 0 { state.with_mutex { mut q => q.held += -1 } }; r }
+    fn host_room(c: Calls, mut at: u64, bytes: u64) -> i32 { let bad = sick(state, "host_room"); if bad != 0 { return bad }; let r = Driver.host_room(c, mut at, bytes); if r == 0 { state.with_mutex { mut q => q.held += 1 } }; r }
+    fn host_free(c: Calls, at: u64) -> i32 { let bad = sick(state, "host_free"); if bad != 0 { return bad }; let r = Driver.host_free(c, at); if r == 0 { state.with_mutex { mut q => q.held += -1 } }; r }
+    fn send_faces(c: Calls, to: u64, from: [lab_render.Face]) -> i32 { let bad = sick(state, "send_faces"); if bad != 0 { return bad }; let r = Driver.send_faces(c, to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn send_flats(c: Calls, to: u64, from: [lab_render.Flat]) -> i32 { let bad = sick(state, "send_flats"); if bad != 0 { return bad }; let r = Driver.send_flats(c, to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn send_words(c: Calls, to: u64, from: [u32]) -> i32 { let bad = sick(state, "send_words"); if bad != 0 { return bad }; let r = Driver.send_words(c, to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn send_numbers(c: Calls, to: u64, from: [f32]) -> i32 { let bad = sick(state, "send_numbers"); if bad != 0 { return bad }; let r = Driver.send_numbers(c, to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn send_bytes(c: Calls, to: u64, from: [u8]) -> i32 { let bad = sick(state, "send_bytes"); if bad != 0 { return bad }; let r = Driver.send_bytes(c, to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn bring_words(c: Calls, mut to: [u32], from: u64) -> i32 { let bad = sick(state, "bring_words"); if bad != 0 { return bad }; let r = Driver.bring_words(c, mut to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn bring_flats(c: Calls, mut to: [lab_render.Flat], from: u64) -> i32 { let bad = sick(state, "bring_flats"); if bad != 0 { return bad }; let r = Driver.bring_flats(c, mut to, from); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn bring(c: Calls, host: u64, from: u64, bytes: u64) -> i32 { let bad = sick(state, "bring"); if bad != 0 { return bad }; let r = Driver.bring(c, host, from, bytes); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn fill(c: Calls, at: u64, value: u32, words: u64) -> i32 { let bad = sick(state, "fill"); if bad != 0 { return bad }; let r = Driver.fill(c, at, value, words); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn launch(c: Calls, function: u64, groups: u64, turn: u64, numbers: [u32; 2]) -> i32 { let bad = sick(state, "launch"); if bad != 0 { return bad }; let r = Driver.launch(c, function, groups, turn, numbers); if r == 0 { state.with_mutex { mut q => q.held += 0 } }; r }
+    fn find() -> Option<Calls> { Driver.find() }
+    fn take(mut to: [u8], host: u64) { Driver.take(mut to, host) }
+}
+
+/// A driver without a card: all goes well and nothing is drawn.
+layer Driver.Pretend: Driver {
+    fn find() -> Option<Calls> { .Some(Calls { init: 1, count: 1, device: 1, name: 1, retain: 1, release: 1, enter: 1, wait: 1, load: 1, unload: 1, function: 1, global: 1, room: 1, free: 1, host_room: 1, host_free: 1, send: 1, bring: 1, fill: 1, launch: 1, numbers: 1 }) }
+    fn init(_c: Calls) -> i32 { 0 }
+    fn count(_c: Calls, mut n: i32) -> i32 { n = 1; 0 }
+    fn device(_c: Calls, mut _device: i32, _n: i32) -> i32 { 0 }
+    fn name(_c: Calls, mut text: [u8], _device: i32) -> i32 { text[0] = 65; 0 }
+    fn retain(_c: Calls, mut context: u64, _device: i32) -> i32 { context = 7; 0 }
+    fn release(_c: Calls, _device: i32) -> i32 { 0 }
+    fn enter(_c: Calls, _context: u64) -> i32 { 0 }
+    fn wait(_c: Calls) -> i32 { 0 }
+    fn load(_c: Calls, mut module: u64, _code: [u8]) -> i32 { module = 7; 0 }
+    fn unload(_c: Calls, _module: u64) -> i32 { 0 }
+    fn function(_c: Calls, mut function: u64, _module: u64, _name: std.ffi.CStr) -> i32 { function = 7; 0 }
+    fn global(_c: Calls, mut at: u64, mut bytes: u64, _module: u64, _name: std.ffi.CStr) -> i32 { at = 7; bytes = 4 * JOB_WORDS; 0 }
+    fn room(_c: Calls, mut at: u64, _bytes: u64) -> i32 { at = 7; 0 }
+    fn free(_c: Calls, _at: u64) -> i32 { 0 }
+    fn host_room(_c: Calls, mut at: u64, _bytes: u64) -> i32 { at = 7; 0 }
+    fn host_free(_c: Calls, _at: u64) -> i32 { 0 }
+    fn send_faces(_c: Calls, _to: u64, _from: [lab_render.Face]) -> i32 { 0 }
+    fn send_flats(_c: Calls, _to: u64, _from: [lab_render.Flat]) -> i32 { 0 }
+    fn send_words(_c: Calls, _to: u64, _from: [u32]) -> i32 { 0 }
+    fn send_numbers(_c: Calls, _to: u64, _from: [f32]) -> i32 { 0 }
+    fn send_bytes(_c: Calls, _to: u64, _from: [u8]) -> i32 { 0 }
+    fn bring_words(_c: Calls, mut _to: [u32], _from: u64) -> i32 { 0 }
+    fn bring_flats(_c: Calls, mut _to: [lab_render.Flat], _from: u64) -> i32 { 0 }
+    fn bring(_c: Calls, _host: u64, _from: u64, _bytes: u64) -> i32 { 0 }
+    fn take(mut _to: [u8], _host: u64) {}
+    fn fill(_c: Calls, _at: u64, _value: u32, _words: u64) -> i32 { 0 }
+    fn launch(_c: Calls, _function: u64, _groups: u64, _turn: u64, _numbers: [u32; 2]) -> i32 { 0 }
+}
+layer Driver.Nothing: Driver needs { Driver } { fn find() -> Option<Calls> { .None } .. }
+
+test "the code for the card belongs to kernels.c" {
+    provide { std.sys.Host } {
+        let source = [b for b in std.sys.Fs.read("lab_cuda/kernels.c")? if b != 13]
+        let hex = ""
+        for b in std.crypto.sha256(source) { hex = "$hex${"0123456789abcdef"[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${"0123456789abcdef"[(b % 16).to_u64()..(b % 16).to_u64() + 1]}" }
+        // Another one means: run scripts/build_kernels.py.
+        assert hex == MADE_FROM
+    }
+}
+
+test "a PC without the driver says so" {
+    provide { Driver.Pretend, Driver.Nothing } {
+        assert (try open()) is .Err(e) && e.text == "no NVIDIA driver with CUDA on this PC"
+    }
+}
+
+/// A box, one of glass before it, and a table top: every kernel has something to do.
+priv fn boxes() -> lab_render.Scene {
+    let s = lab_render.Scene {}
+    s.stuffs.push(lab_render.Stuff { color: math.Vec3.new(0.5, 0.1, 0.1) })
+    s.stuffs.push(lab_render.Stuff { color: math.Vec3.new(0.5, 0.6, 1.0), alpha: 0.3 })
+    let half = math.DVec3.new(40.0, 40.0, 40.0)
+    s.add_mesh(lab_geom.box_mesh(half), math.DVec3.new(0.0, 0.0, 800.0), math.DQuat.IDENTITY, lab_render.Face { node: 7, ..lab_render.like(0) }, true)
+    s.add_mesh(lab_geom.box_mesh(half), math.DVec3.new(-90.0, -90.0, 800.0), math.DQuat.IDENTITY, lab_render.Face { node: 8, ..lab_render.like(1) }, true)
+    s.add_mesh(lab_geom.box_mesh(half.scale(20.0)), math.DVec3.new(0.0, 0.0, -60.0), math.DQuat.IDENTITY, lab_render.Face { table: 1, grid: 1, ..lab_render.like(0) }, true)
+    s.grids.push(lab_render.Grid { at: math.Vec3.new(0.0, 0.0, 740.0), sin: 0.0, cos: 1.0, first: (-100.0, -100.0), pitch: (25.0, 25.0), radius: 3.0, cols: 9, rows: 9, exists: Vec.filled(81, true), zones: [lab_render.ZoneMark { mid: (50.0, 50.0), half: (20.0, 20.0) }], table: 1 })
+    move s
+}
+
+priv const SKY: [math.Vec3; 3] = [math.Vec3 { x: 90.0, y: 90.0, z: 90.0 }, math.Vec3 { x: 60.0, y: 60.0, z: 60.0 }, math.Vec3 { x: 20.0, y: 20.0, z: 20.0 }]
+
+/// Opens a card, draws three pictures of different sizes and closes it. Tells what went wrong, "" for nothing.
+priv fn work() -> str needs { Driver } {
+    let opened = try open()
+    let .Ok(c) = opened else { return if opened is .Err(e) { e.text.clone() } else { "" } }
+    let s = boxes()
+    let out = ""
+    for i in 0..3u64 {
+        s.faces[0].a.z += 1.0
+        s.changed(0, 1)
+        let done = try c.draw(s, lab_render.Camera.orbit_view(), lab_render.Shot { wide: 90 + 200 * i, high: 60 + 100 * i, hover: 8, sky: SKY }, i + 1, [7], [7])
+        if done is .Err(e) { out = e.text.clone(); break }
+        if c.pixels.len() != 4 * (90 + 200 * i) * (60 + 100 * i) { out = "no picture"; break }
+    }
+    c.close()
+    // A second time does no harm.
+    c.close()
+    out
+}
+
+const KINDS: [str; 24] = ["init", "count", "device", "name", "retain", "enter", "load", "function", "global", "room", "host_room", "send_faces", "send_flats", "send_words", "send_numbers", "send_bytes", "bring_words", "bring_flats", "bring", "fill", "launch", "free", "host_free", "wait"]
+
+/// Each kind of call fails at its first, second, ... time; whatever happens, there are words for it and nothing stays behind.
+priv fn try_faults(real: bool) -> Vec<str> needs { Driver, Faults } {
+    let bad: Vec<str> = []
+    Faults.fail_at("", 0, 0)
+    let fine = work()
+    if fine != "" || Faults.held() != 0 { bad.push("without a fault: $fine, ${Faults.held()} held") }
+    for kind in KINDS {
+        let met = false
+        for after in [0u64, 1, 2, 5, 11] {
+            let code: i32 = if kind == "room" || kind == "host_room" { 2 } else if kind == "launch" { 719 } else { 999 }
+            let was = Faults.held()
+            Faults.fail_at(kind, after, code)
+            let said = work()
+            if Faults.calls() <= after { continue }
+            met = true
+            // Closing does not care for errors any more; memory that the driver does not take back ends with the context.
+            let closing = kind == "free" || kind == "host_free" || kind == "wait" || kind == "enter" && after > 4
+            if !closing && !said.ends_with("(CUDA $code)") { bad.push("$kind after $after: $said") }
+            if !closing && kind != "enter" && Faults.held() != was { bad.push("$kind after $after: ${Faults.held() - was} left") }
+        }
+        if real && !met { bad.push("$kind was never called") }
+    }
+    // The card is gone in the middle of the work.
+    for after in 0..120u64 {
+        if real && after % 25 != 7 { continue }
+        Faults.fail_at("all", after, 709)
+        let said = work()
+        if Faults.calls() > after && said != "" && !said.ends_with("the card was reset (CUDA 709)") { bad.push("gone after $after: $said") }
+    }
+    Faults.fail_at("", 0, 0)
+    let after = work()
+    if after != "" { bad.push("after all faults: $after") }
+    move bad
+}
+
+test "every kind of fault of the driver is told and leaves nothing behind" {
+    provide { Driver.Pretend, Driver.Watched } { let bad = try_faults(false); let text = std.text.join(bad, "; "); assert text == "" }
+}
+
+test "faults on a real card" {
+    provide { std.Unsafe } { provide { std.sys.Host, Dll, Cuda, Driver.Live, Driver.Watched } {
+        let opened = try open()
+        if opened is .Err(e) { std.sys.Stdio.eprintln("LEFT OUT, this test needs an NVIDIA card: ${e.text}"); return }
+        if opened is .Ok(c) { let mine = move c; mine.close() }
+        let text = std.text.join(try_faults(true), "; ")
+        assert text == ""
+    } }
+}

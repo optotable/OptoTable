@@ -1,0 +1,377 @@
+/// Surfaces: point and direction for (u, v), and (u, v) for a point. The direction is always that of
+/// "along u" turned to "along v", as STEP says.
+namespace lab_step
+
+/// A surface made of polynomial pieces: `nu` times `nv` control points, `v` running fastest.
+struct Net { du: u64, dv: u64, ku: Vec<f64>, kv: Vec<f64>, nu: u64, nv: u64, points: Vec<math.DVec3>, weights: Vec<f64> = [], us: Vec<f64> = [], vs: Vec<f64> = [], seen: Vec<math.DVec3> = [] }
+
+priv enum Kind {
+    Plane { f: Frame }
+    Cylinder { f: Frame, r: f64 }
+    /// `slope` is how much the radius grows per mm of height.
+    Cone { f: Frame, r: f64, slope: f64 }
+    /// `side` is -1 when the direction points to the middle.
+    Sphere { f: Frame, r: f64, side: f64 }
+    /// With `big` below `small` the ring meets itself on its axis. Then only the outside is meant, or with `inner`
+    /// only the part inside.
+    Torus { f: Frame, big: f64, small: f64, inner: bool = false }
+    /// A curve pushed along a direction.
+    Push { k: Track, dir: math.DVec3 }
+    /// A curve turned around an axis. `out` points from the axis to the curve.
+    Turn { k: Track, f: Frame, out: math.DVec3 }
+    Net { n: Net }
+}
+
+/// `swap` changes u and v, and so turns the direction around. `off` moves the surface along its direction.
+struct Surface { kind: Kind, swap: bool = false, off: f64 = 0.0, per_u: f64 = 0.0, per_v: f64 = 0.0, poles: Vec<f64> = [] }
+
+fn Net.ends(n: Net) -> (f64, f64, f64, f64) { (n.ku[n.du], n.ku[n.nu], n.kv[n.dv], n.kv[n.nv]) }
+
+/// Point, change along u and change along v.
+fn Net.at(n: Net, u: f64, v: f64) -> (math.DVec3, math.DVec3, math.DVec3) {
+    let e = n.ends()
+    let a = [0.0f64; 26]
+    let da = [0.0f64; 26]
+    let b = [0.0f64; 26]
+    let db = [0.0f64; 26]
+    let i = basis(n.ku, n.du, n.nu, u.max(e.0).min(e.1), mut a, mut da)
+    let j = basis(n.kv, n.dv, n.nv, v.max(e.2).min(e.3), mut b, mut db)
+    let p = math.DVec3.ZERO
+    let pu = math.DVec3.ZERO
+    let pv = math.DVec3.ZERO
+    let w: f64 = 0.0
+    let wu: f64 = 0.0
+    let wv: f64 = 0.0
+    let plain = n.weights.len() == 0
+    for r in 0..n.du + 1 {
+        for s in 0..n.dv + 1 {
+            let at = (i + r) * n.nv + j + s
+            let c = n.points[at]
+            let k: f64 = if plain { 1.0 } else { n.weights[at] }
+            let x = a[r] * b[s] * k
+            let xu = da[r] * b[s] * k
+            let xv = a[r] * db[s] * k
+            p = p.add(c.scale(x))
+            pu = pu.add(c.scale(xu))
+            pv = pv.add(c.scale(xv))
+            w += x
+            wu += xu
+            wv += xv
+        }
+    }
+    if plain { return (p, pu, pv) }
+    let q = p.scale(1.0 / w)
+    (q, pu.sub(q.scale(wu)).scale(1.0 / w), pv.sub(q.scale(wv)).scale(1.0 / w))
+}
+
+/// Fills the list of places from which the search for a point starts.
+fn Net.prepare(mut n: Net) {
+    n.us = places(n.ku, n.du, n.nu)
+    n.vs = places(n.kv, n.dv, n.nv)
+    n.seen.clear()
+    for u in 0..n.us.len() { for v in 0..n.vs.len() { let p = n.at(n.us[u], n.vs[v]).0; n.seen.push(p) } }
+}
+priv fn places(k: [f64], degree: u64, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let spans: u64 = 0
+    for i in degree..count { if k[i + 1] > k[i] { spans += 1 } }
+    let pieces: u64 = if degree < 2 && spans > 4 { 1 } else if spans > 24 { 2 } else { degree + 2 }
+    for i in degree..count { if k[i + 1] > k[i] { for j in 0..pieces { out.push(k[i] + (k[i + 1] - k[i]) * j.to_f64() / pieces.to_f64()) } } }
+    out.push(k[count])
+    move out
+}
+
+fn Net.nearest(n: Net, p: math.DVec3, per: (f64, f64), hint: Option<(f64, f64)>) -> (f64, f64) {
+    if hint is .Some(h) {
+        let r = n.settle(p, per, h)
+        if r.2 < 0.0005 { return (r.0, r.1) }
+    }
+    let best = std.f64.INFINITY
+    let at = (n.us[0], n.vs[0])
+    for i in 0..n.us.len() {
+        for j in 0..n.vs.len() {
+            let d = n.seen[i * n.vs.len() + j].distance_sq(p)
+            if d < best { best = d; at = (n.us[i], n.vs[j]) }
+        }
+    }
+    let r = n.settle(p, per, at)
+    (r.0, r.1)
+}
+
+/// Walks to the nearest point from a start. The third number is the distance that is left.
+fn Net.settle(n: Net, p: math.DVec3, per: (f64, f64), from: (f64, f64)) -> (f64, f64, f64) {
+    let e = n.ends()
+    let u = from.0
+    let v = from.1
+    let best = (u, v, std.f64.INFINITY)
+    for i in 0..20u64 {
+        let c = n.at(u, v)
+        let r = p.sub(c.0)
+        let miss = r.length()
+        if miss < best.2 { best = (u, v, miss) }
+        if miss < 1e-10 { break }
+        let a = c.1.length_sq()
+        let b = c.1.dot(c.2)
+        let d = c.2.length_sq()
+        let x = r.dot(c.1)
+        let y = r.dot(c.2)
+        let k = a * d - b * b
+        let su: f64 = 0.0
+        let sv: f64 = 0.0
+        if k > 1e-14 * a * d { su = (x * d - y * b) / k; sv = (y * a - x * b) / k } else if a > d { su = x / a } else if d > 0.0 { sv = y / d }
+        let nu = keep(u + su, e.0, e.1, per.0)
+        let nv = keep(v + sv, e.2, e.3, per.1)
+        let moved = (nu - u).abs() * a.sqrt() + (nv - v).abs() * d.sqrt()
+        u = nu
+        v = nv
+        if moved < 1e-11 { break }
+    }
+    best
+}
+priv fn keep(x: f64, lo: f64, hi: f64, period: f64) -> f64 {
+    let y = x
+    if period > 0.0 {
+        if y < lo { y += period }
+        if y > hi { y -= period }
+    }
+    y.max(lo).min(hi)
+}
+
+/// True when a whole side of the control points is one point. `along_v` picks the side at the first or last u.
+priv fn Net.shrunk(n: Net, along_v: bool, first: bool) -> bool {
+    let count = if along_v { n.nv } else { n.nu }
+    for i in 0..count {
+        let far = if along_v { (if first { 0 } else { n.nu - 1 }) * n.nv + i } else { i * n.nv + (if first { 0 } else { n.nv - 1 }) }
+        let near = if along_v { (if first { 0 } else { n.nu - 1 }) * n.nv } else { if first { 0 } else { n.nv - 1 } }
+        if n.points[far].distance(n.points[near]) > 0.0001 { return false }
+    }
+    true
+}
+
+/// Finds out where the surface closes on itself and where it runs into a point.
+fn Surface.new(move kind: Kind) -> Surface {
+    let per_u: f64 = 0.0
+    let per_v: f64 = 0.0
+    let poles: Vec<f64> = []
+    let swap = false
+    match kind {
+        .Plane { f: _ } => {}
+        .Cylinder { f: _, r: _ } => { per_u = TAU }
+        .Cone { f: _, r, slope } => { per_u = TAU; if slope.abs() > 1e-9 { poles.push(-r / slope) } }
+        .Sphere { f: _, r: _, side: _ } => { per_u = TAU; poles.push(-0.25 * TAU); poles.push(0.25 * TAU) }
+        .Torus { f: _, big, small, inner } => {
+            per_u = TAU
+            per_v = TAU
+            if big < small + 1e-9 && small > 0.0 {
+                let v = (-big / small).max(-1.0).acos()
+                per_v = 0.0
+                poles = if inner { [v, TAU - v] } else { [-v, v] }
+            }
+        }
+        .Push { k, dir: _ } => { per_u = k.period }
+        .Turn { k, f, out: _ } => {
+            per_u = TAU
+            per_v = k.period
+            if k.curve is .Line { at, dir } {
+                // Where the line meets the axis.
+                let a = f.local(at)
+                let d = math.DVec2.new(dir.dot(f.x), dir.dot(f.y))
+                if d.length() > 1e-9 { poles.push(-(a.x * d.x + a.y * d.y) / d.length_sq()) }
+            } else {
+                poles = k.tips()
+            }
+        }
+        .Net { n } => {
+            let e = n.ends()
+            if n.shrunk(false, true) { poles.push(e.2) }
+            if n.shrunk(false, false) { poles.push(e.3) }
+            if poles.len() == 0 {
+                if n.shrunk(true, true) { poles.push(e.0); swap = true }
+                if n.shrunk(true, false) { poles.push(e.1); swap = true }
+            }
+            let closed_u = true
+            for i in 0..n.vs.len() { if n.seen[i].distance(n.seen[(n.us.len() - 1) * n.vs.len() + i]) > 0.001 { closed_u = false } }
+            let closed_v = true
+            for i in 0..n.us.len() { if n.seen[i * n.vs.len()].distance(n.seen[(i + 1) * n.vs.len() - 1]) > 0.001 { closed_v = false } }
+            if closed_u { per_u = e.1 - e.0 }
+            if closed_v { per_v = e.3 - e.2 }
+        }
+    }
+    if swap { let x = per_u; per_u = per_v; per_v = x }
+    Surface { kind: move kind, swap, per_u, per_v, poles: move poles }
+}
+
+/// Changes u and v.
+fn Surface.turn_over(mut s: Surface) {
+    s.swap = !s.swap
+    s.poles.clear()
+    let x = s.per_u
+    s.per_u = s.per_v
+    s.per_v = x
+}
+
+@inline
+priv fn spin(sc: (f64, f64), x: math.DVec3) -> math.DVec3 { math.DVec3.new(x.x * sc.1 - x.y * sc.0, x.x * sc.0 + x.y * sc.1, x.z) }
+
+fn Kind.at(k: Kind, u: f64, v: f64) -> (math.DVec3, math.DVec3) {
+    match k {
+        .Plane { f } => (f.put(u, v, 0.0), f.z)
+        .Cylinder { f, r } => {
+            let sc = u.sin_cos()
+            let e = f.x.scale(sc.1).add(f.y.scale(sc.0))
+            (f.at.add(e.scale(r)).add(f.z.scale(v)), e)
+        }
+        .Cone { f, r, slope } => {
+            let sc = u.sin_cos()
+            let e = f.x.scale(sc.1).add(f.y.scale(sc.0))
+            let n = e.sub(f.z.scale(slope)).normalize_or_zero()
+            let here = r + v * slope
+            (f.at.add(e.scale(here)).add(f.z.scale(v)), if here < -1e-9 { n.scale(-1.0) } else { n })
+        }
+        .Sphere { f, r, side } => {
+            let a = u.sin_cos()
+            let b = v.sin_cos()
+            let e = f.x.scale(a.1 * b.1).add(f.y.scale(a.0 * b.1)).add(f.z.scale(b.0))
+            (f.at.add(e.scale(r)), e.scale(side))
+        }
+        .Torus { f, big, small, inner } => {
+            let a = u.sin_cos()
+            let b = v.sin_cos()
+            let e = f.x.scale(a.1).add(f.y.scale(a.0))
+            let n = e.scale(b.1).add(f.z.scale(b.0))
+            (f.at.add(e.scale(big)).add(n.scale(small)), if inner { n.scale(-1.0) } else { n })
+        }
+        .Push { k, dir } => {
+            let c = k.curve.at(u)
+            let n = c.1.cross(dir).normalize_or_zero()
+            if n.length_sq() < 0.5 {
+                let near = if u < 0.5 * (k.lo + k.hi) { u + 1e-5 * (k.hi - k.lo) } else { u - 1e-5 * (k.hi - k.lo) }
+                n = k.curve.at(near).1.cross(dir).normalize_or_zero()
+            }
+            (c.0.add(dir.scale(v)), n)
+        }
+        .Turn { k, f, out } => {
+            let c = k.curve.at(v)
+            let q = f.local(c.0)
+            let r = q.x.hypot(q.y)
+            let sc = u.sin_cos()
+            let p = spin(sc, q)
+            // Next to the axis the curve itself does not tell the side.
+            let e = if r > 1e-6 { math.DVec3.new(q.x / r, q.y / r, 0.0) } else { math.DVec3.new(out.dot(f.x), out.dot(f.y), 0.0) }
+            let around = spin(sc, math.DVec3.new(-e.y, e.x, 0.0))
+            let along = spin(sc, math.DVec3.new(c.1.dot(f.x), c.1.dot(f.y), c.1.dot(f.z)))
+            let n = around.cross(along).normalize_or_zero()
+            (f.put(p.x, p.y, p.z), f.x.scale(n.x).add(f.y.scale(n.y)).add(f.z.scale(n.z)))
+        }
+        .Net { n } => {
+            let c = n.at(u, v)
+            let k = c.1.cross(c.2)
+            if k.length() <= 1e-9 * c.1.length() * c.2.length() || k.length() < 1e-12 {
+                // A corner where a side has shrunk to a point: ask a little further in.
+                let e = n.ends()
+                let c2 = n.at(u + (0.5 * (e.0 + e.1) - u) * 0.001, v + (0.5 * (e.2 + e.3) - v) * 0.001)
+                k = c2.1.cross(c2.2)
+            }
+            (c.0, k.normalize_or_zero())
+        }
+    }
+}
+
+/// The point at (u, v) and the direction of the surface there.
+fn Surface.at(s: Surface, u: f64, v: f64) -> (math.DVec3, math.DVec3) {
+    let a = if s.swap { v } else { u }
+    let b = if s.swap { u } else { v }
+    if s.kind is .Net { n } {
+        // A closed surface may be asked for a place beyond its end.
+        let e = n.ends()
+        let pu = if s.swap { s.per_v } else { s.per_u }
+        let pv = if s.swap { s.per_u } else { s.per_v }
+        if pu > 0.0 { a = e.0 + (a - e.0).rem_euclid(pu) }
+        if pv > 0.0 { b = e.2 + (b - e.2).rem_euclid(pv) }
+    } else if s.kind is .Push { k, dir: _ } {
+        if k.period > 0.0 { a = k.lo + (a - k.lo).rem_euclid(k.period) }
+    } else if s.kind is .Turn { k, f: _, out: _ } {
+        if k.period > 0.0 { b = k.lo + (b - k.lo).rem_euclid(k.period) }
+    }
+    let c = s.kind.at(a, b)
+    let p = if s.off != 0.0 { c.0.add(c.1.scale(s.off)) } else { c.0 }
+    (p, if s.swap { c.1.scale(-1.0) } else { c.1 })
+}
+
+fn Kind.find(k: Kind, p: math.DVec3, per: (f64, f64), hint: Option<(f64, f64)>) -> (f64, f64) {
+    match k {
+        .Plane { f } => { let q = f.local(p); (q.x, q.y) }
+        .Cylinder { f, r: _ } => { let q = f.local(p); (q.y.atan2(q.x), q.z) }
+        .Cone { f, r, slope } => { let q = f.local(p); if r + q.z * slope < 0.0 { ((-q.y).atan2(-q.x), q.z) } else { (q.y.atan2(q.x), q.z) } }
+        .Sphere { f, r: _, side: _ } => { let q = f.local(p); (q.y.atan2(q.x), q.z.atan2(q.x.hypot(q.y))) }
+        .Torus { f, big, small: _, inner } => {
+            let q = f.local(p)
+            if inner { return ((-q.y).atan2(-q.x), q.z.atan2(-q.x.hypot(q.y) - big).rem_euclid(TAU)) }
+            (q.y.atan2(q.x), q.z.atan2(q.x.hypot(q.y) - big))
+        }
+        .Push { k, dir } => { let t = k.nearest(p); (t, p.sub(k.curve.at(t).0).dot(dir)) }
+        .Turn { k, f, out } => {
+            let t = k.nearest(p)
+            let q = f.local(p)
+            let c = f.local(k.curve.at(t).0)
+            let from = if c.x.hypot(c.y) > 1e-6 { c.y.atan2(c.x) } else { out.dot(f.y).atan2(out.dot(f.x)) }
+            (q.y.atan2(q.x) - from, t)
+        }
+        .Net { n } => n.nearest(p, per, hint)
+    }
+}
+
+/// The (u, v) of a point on the surface. `hint` is a place near by.
+fn Surface.find(s: Surface, p: math.DVec3, hint: Option<(f64, f64)>) -> (f64, f64) {
+    if !s.swap { return s.kind.find(p, (s.per_u, s.per_v), hint) }
+    let h: Option<(f64, f64)> = if hint is .Some(x) { .Some((x.1, x.0)) } else { .None }
+    let r = s.kind.find(p, (s.per_v, s.per_u), h)
+    (r.1, r.0)
+}
+
+/// How far to go along u and along v in one piece, for a part of the surface. Endless where it is straight.
+fn Kind.steps(k: Kind, a: (f64, f64), b: (f64, f64), fine: Fine) -> (f64, f64) {
+    let endless = std.f64.INFINITY
+    match k {
+        .Plane { f: _ } => (endless, endless)
+        .Cylinder { f: _, r } => (arc_step(r, fine), endless)
+        .Cone { f: _, r, slope } => (arc_step((r + a.1 * slope).abs().max((r + b.1 * slope).abs()), fine), endless)
+        .Sphere { f: _, r, side: _ } => (arc_step(r, fine), arc_step(r, fine))
+        .Torus { f: _, big, small, inner: _ } => (arc_step(big + small, fine), arc_step(small, fine))
+        .Push { k, dir: _ } => {
+            if k.curve.is_line() { return (endless, endless) }
+            let n = k.curve.corners(a.0, b.0, fine).len() - 1
+            ((b.0 - a.0) / n.to_f64(), endless)
+        }
+        .Turn { k, f: _, out: _ } => {
+            let r: f64 = 0.0
+            for i in 0..17u64 { r = r.max(k.sight.point(k.curve.wrapped(a.1 + (b.1 - a.1) * i.to_f64() / 16.0)).x) }
+            // A line that passes the axis at a slant makes a waist.
+            let n = if k.curve.is_line() { thin(|t| -> math.DVec3 { k.sight.point(k.curve.at(t).0) }, [a.1 + (b.1 - a.1) * i.to_f64() / 16.0 for i in 0..17u64], fine).len() - 1 } else { k.curve.corners(a.1, b.1, fine).len() - 1 }
+            (arc_step(r, fine), if n < 2 { endless } else { (b.1 - a.1) / n.to_f64() })
+        }
+        .Net { n } => {
+            // Over the whole surface, since a closed one may be asked for places beyond its end.
+            let e = n.ends()
+            let us = places(n.ku, n.du, n.nu)
+            let vs = places(n.kv, n.dv, n.nv)
+            let most_u: u64 = 1
+            let most_v: u64 = 1
+            for i in 0..5u64 {
+                let u = e.0 + (e.1 - e.0) * i.to_f64() / 4.0
+                let v = e.2 + (e.3 - e.2) * i.to_f64() / 4.0
+                let cu = thin(|t| -> math.DVec3 { n.at(t, v).0 }, us, fine).len() - 1
+                let cv = thin(|t| -> math.DVec3 { n.at(u, t).0 }, vs, fine).len() - 1
+                if cu > most_u { most_u = cu }
+                if cv > most_v { most_v = cv }
+            }
+            (if most_u < 2 { endless } else { (e.1 - e.0) / most_u.to_f64() }, if most_v < 2 { endless } else { (e.3 - e.2) / most_v.to_f64() })
+        }
+    }
+}
+
+fn Surface.steps(s: Surface, a: (f64, f64), b: (f64, f64), fine: Fine) -> (f64, f64) {
+    if !s.swap { return s.kind.steps(a, b, fine) }
+    let r = s.kind.steps((a.1, a.0), (b.1, b.0), fine)
+    (r.1, r.0)
+}

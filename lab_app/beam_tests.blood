@@ -1,0 +1,247 @@
+/// The beams that wait for Recalculate, the Beam profile tab, the Beam Camera, Compare and the parts list.
+namespace lab_app
+
+priv fn made_up() -> State needs { std.sys.Env, std.sys.Fs } fails { lab_file.FileError } {
+    let s = State.new(lab_file.open("testdata/beams.labsetup")?.doc.clone(), lab_catalog.load_builtin().catalog.parts.clone())
+    s.resized(1440.0, 860.0)
+    move s
+}
+
+priv fn turn_part(mut s: State, id: u64) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { select(mut s, id); press(mut s, .Run("tool.rotate_left")) }
+
+test "beams wait for Recalculate, and one laser or one path can be calculated alone" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = made_up()?
+        let all = s.trace.segments.len()
+        assert all > 10 && s.stale.len() == 0 && s.beams_note() == ""
+        // An edit leaves the beams as they were and says that they are old.
+        turn_part(mut s, named(s, "BS1"))
+        assert s.trace.segments.len() == all && s.stale.len() == 2 && s.beams_note() == "Beams out of date"
+        assert spoken(s).any({ x => x.contains("Beams out of date") }) && seen(s, "Recalculate,", "") && problems_note(s).starts_with("Beams are out of date")
+        // Another name changes nothing for the beams.
+        let b = named(s, "Laser B")
+        press(mut s, .Pick(b))
+        assert can_run(s, "beam.recalc.laser")
+        press(mut s, .Run("beam.recalc.laser"))
+        assert s.stale == [2u64] && s.beams_note() == "Beams out of date: Laser A" && s.message.starts_with("Beams recalculated (")
+        // The path through the splitter begins at laser A.
+        press(mut s, .Pick(named(s, "BS1")))
+        assert s.path_lasers() == [2u64] && s.path_tip() == "Recalculate path: every beam of Laser A"
+        press(mut s, .Run("beam.recalc.path"))
+        assert s.stale.len() == 0 && s.trace.segments.len() != all
+        let turned = s.trace.clone()
+        press(mut s, .Run("view.beams_recalc"))
+        assert s.trace.segments.len() == turned.segments.len() && s.stale.len() == 0
+        for i in 0..turned.segments.len() { assert s.trace.segments[i].end.distance(turned.segments[i].end) < 1e-9 }
+        // Lasers that are off have no beam; back on, the last one shows again.
+        press(mut s, .Pick(b))
+        press(mut s, .Run("beam.toggle"))
+        assert !(s.trace.segments.any { g => g.source == b }) && !can_run(s, "beam.recalc.laser")
+        press(mut s, .Run("beam.toggle"))
+        assert s.trace.segments.any({ g => g.source == b })
+        // A part that no beam reaches starts no path.
+        press(mut s, .Run("view.beams_recalc"))
+        press(mut s, .Turn { place: .Bottom, tab: 1 })
+        press(mut s, .PickRoom)
+        assert !can_run(s, "beam.recalc.path")
+    }
+}
+
+test "the Problems list uses the beams of the last calculation, like LabSetup's" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        assert s.issues.len() == 22 && s.issues.all({ i => i.kind != .OffTable })
+        // M1 is mated face down to the table, so the beam goes past it: v0.0.27 lists 22 rows, and 23 after Recalculate.
+        let face = lab_core.Feature.Plane { origin: math.DVec3.new(0.0, -3.0, 0.0), normal: math.DVec3.new(0.0, -1.0, 0.0) }
+        let top = lab_core.Feature.Plane { origin: math.DVec3.ZERO, normal: math.DVec3.new(0.0, 0.0, 1.0) }
+        let m = lab_core.Constraint { kind: .Mate, child: face, parent: top }
+        let .Some(c) = lab_mates.constrain(s.project.doc, named(s, "M1"), .Platform(1), [m]) else { assert false; return }
+        assert s.edit_as(c.clone(), "Mate")
+        assert s.issues.len() == 22 && s.issues.all({ i => i.kind != .OffTable })
+        press(mut s, .Run("view.beams_recalc"))
+        assert s.issues.len() == 23 && s.issues.any({ i => i.kind == .OffTable && i.message == "beam from Laser (ECDL, 780 nm) runs off the edge of its table" })
+    }
+}
+
+test "the Beam profile tab draws the chosen path and tells the numbers under the pointer" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = made_up()?
+        press(mut s, .Run("view.beam_profile"))
+        assert s.profile_open() && s.profile.views.len() == 1 && s.profile.rows.len() > 3 && s.profile.cards.len() > 2
+        let first = s.profile.views[0].key.clone()
+        // Another way is picked in the list; a click on a part of the other laser goes there.
+        let ways = lab_draw.beam_paths(s.trace)
+        let other = lab_draw.path_key_of(s.trace, ways[ways.len() - 1])
+        press(mut s, .Run("profile.pick.$other"))
+        assert s.profile.views[0].key == other && other != first && s.way_named()
+        press(mut s, .Pick(named(s, "L2")))
+        assert s.profile.views[0].source == named(s, "Laser B")
+        // Overlay all adds the others, and takes them away again.
+        press(mut s, .Run("profile.overlay"))
+        assert s.profile.views.len() == least(ways.len(), MOST_OVERLAID)
+        press(mut s, .Run("profile.overlay"))
+        assert s.profile.views.len() == 1
+        // The numbers under the pointer are those of the beam there.
+        press(mut s, .Chart(.At(.Some(500.0))))
+        let z = s.profile.at ?? -1.0
+        assert (z - s.profile.far / 2.0).abs() < 1e-9
+        let .Some(r) = s.profile.views[0].reading(s.trace, z) else { assert false; return }
+        let at = s.trace.probe(r.at, lab_optics.PROBE_TOL_MM)
+        assert at.len() > 0 && at.any({ q => (q.w - r.w).abs() < 1e-9 })
+        assert chart_svg(s, lab_widgets.look(s.mode), chart_place(s, 1000.0, 240.0)).starts_with("<svg")
+        press(mut s, .Chart(.At(.None)))
+        assert s.profile.at.is_none()
+        // The tab makes nothing while it is closed.
+        press(mut s, .Turn { place: .Bottom, tab: 1 })
+        assert s.profile.views.len() == 0
+    }
+}
+
+test "the Beam Camera follows the beam and keeps named pins in the project" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = made_up()?
+        press(mut s, .Run("tool.beam_camera"))
+        press(mut s, .Run("view.top"))
+        assert s.tool == .Camera && s.live_spot().is_none()
+        let i = s.trace.segments.find_index({ g => g.source == 2 }) ?? 0
+        let g = s.trace.segments[i].clone()
+        for k in [0.3f64, 0.6] {
+            let p = s.camera.place(g.start.lerp(g.end, k), s.size()) ?? math.DVec2.ZERO
+            press(mut s, .Aim { x: p.x, y: p.y + 5.0, mods: ui.Mods {} })
+            assert s.live_spot() is .Some(q) && q.source == 2 && (q.distance - g.path_start - k * g.start.distance(g.end)).abs() < 0.5
+            click_at(mut s, (p.x, p.y + 5.0))
+        }
+        assert s.project.doc.beam_pins.len() == 2 && s.is_changed() && s.spot_pictures().len() == 1
+        press(mut s, .Run("beamcam.check.0"))
+        press(mut s, .Run("beamcam.check.1"))
+        let .Some(pair) = s.pair() else { assert false; return }
+        assert s.spot_pictures().len() == 3 && compare_words(s, pair.0, pair.1, 1.0)[0].starts_with("Along the path +")
+        assert seen(s, "Beam camera", "") || spoken(s).any({ x => x.contains("Pin 1") })
+        // Names, and no empty one.
+        press(mut s, .Type(.Pin(1), "Before the lens"))
+        press(mut s, .Commit)
+        assert s.project.doc.beam_pins[1].name == "Before the lens"
+        press(mut s, .Type(.Pin(1), "  "))
+        press(mut s, .Commit)
+        assert s.project.doc.beam_pins[1].name == "Before the lens" && s.message == "A pin needs a name."
+        // Saved with the project, eight at most, and each one is one undo step.
+        let back = lab_core.Document.from_json(s.project.doc.to_json())?.doc.clone()
+        assert back.beam_pins == s.project.doc.beam_pins
+        for k in 0..7u64 { s.pin(g.start.lerp(g.end, 0.05 + 0.03 * k.to_f64())) }
+        assert s.project.doc.beam_pins.len() == 8 && s.message.starts_with("Up to 8 pins.")
+        press(mut s, .Run("beamcam.delete.0"))
+        assert s.project.doc.beam_pins.len() == 7 && s.project.doc.beam_pins[0].name == "Before the lens" && s.cam.ticked == [0u64]
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.beam_pins.len() == 8
+        // Escape takes the ticks off, and then the tool.
+        press(mut s, .Back)
+        assert s.tool == .Camera && s.cam.ticked.len() == 0
+        press(mut s, .Back)
+        assert s.tool == .Select
+    }
+}
+
+test "the pointer on a beam tells how high it runs" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = made_up()?
+        press(mut s, .Run("view.top"))
+        let i = s.trace.segments.find_index({ g => g.source == 15 }) ?? 0
+        let p = s.camera.place(s.trace.segments[i].start.lerp(s.trace.segments[i].end, 0.5), s.size()) ?? math.DVec2.ZERO
+        press(mut s, .OnBeam { x: p.x, y: p.y })
+        assert spoken(s).any({ x => x.contains("Beam 75 mm above Table") })
+        press(mut s, .OffBeam)
+        assert !spoken(s).any({ x => x.contains("above Table") })
+    }
+}
+
+test "Compare with lists the changes and finds their parts" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = State.new(lab_file.open("testdata/beams.changed.labsetup")?.doc.clone(), lab_catalog.load_builtin().catalog.parts.clone())
+        s.resized(1440.0, 860.0)
+        lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["testdata/beams.labsetup"]))
+        press(mut s, .Run("file.compare"))
+        assert s.in_front("compare") && s.comparing.title.contains("beams") && s.comparing.lines.len() > 6
+        let d = lab_draw.compare(lab_file.open("testdata/beams.labsetup")?.doc, s.project.doc, s.parts)
+        assert s.comparing.lines.len() == d.count() && s.picked.nodes().len() == d.touched().len()
+        let i = s.comparing.lines.find_index({ l => l.kind == "Moved" }) ?? 99
+        press(mut s, .Compared(i))
+        assert s.selected() == s.comparing.lines[i].node && s.selected() != 0 && seen(s, "Moved: ", "")
+        press(mut s, .Run("compare.highlight"))
+        assert s.picked.nodes().len() == d.touched().len()
+        // The same file has no differences; a file that cannot be read changes nothing.
+        lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["testdata/beams.changed.labsetup"]))
+        press(mut s, .Run("compare.choose"))
+        assert s.comparing.lines.len() == 0 && s.comparing.summary == "Identical — no differences." && !can_run(s, "compare.highlight")
+        compare_file(mut s, "testdata/missing.labsetup")
+        assert s.message.starts_with("Couldn't compare: ") && s.comparing.summary == "Identical — no differences."
+    }
+}
+
+test "stock and prices are kept, and only what is missing is ordered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = made_up()?
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            s.folders.library = "own/library"
+            press(mut s, .Run("view.parts_list"))
+            let i = s.bom.find_index({ r => r.quantity == 3 }) ?? 0
+            assert s.bom[i].quantity == 3 && order_words(s).contains("unpriced")
+            for t in ["3", "1"] {
+                press(mut s, .Type(.Stock(i), t.clone()))
+                press(mut s, .Commit)
+                assert saved_text(s, .Stock(i)) == t
+            }
+            press(mut s, .Type(.Price(i), "$12.5"))
+            press(mut s, .Commit)
+            let c = lab_draw.order_costs(s.bom, s.stock)
+            assert c.total_cost == 37.5 && c.order_cost == 25.0 && !s.is_changed()
+            assert order_words(s).starts_with("Total: $37.50 · To order (")
+            // What is no number is not taken.
+            press(mut s, .Type(.Price(i), "many"))
+            press(mut s, .Commit)
+            assert lab_draw.order_costs(s.bom, s.stock).total_cost == 37.5
+            // The file is the user's own, beside the library, and it is read again.
+            let text = std.sys.Fs.read_text("own/stock.json")?
+            assert lab_draw.stock_from_json(text).get(s.bom[i].stock_key()).on_hand == 1
+            s.stock = lab_draw.StockBook {}
+            s.read_stock()
+            assert lab_draw.order_costs(s.bom, s.stock).total_cost == 37.5
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("order"))
+            press(mut s, .Run("parts.export_order"))
+            assert std.sys.Fs.read_text("order.csv")? == lab_draw.order_csv(s.bom, s.stock)
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("modes"))
+            press(mut s, .Run("file.export_modes"))
+            assert std.sys.Fs.read_text("modes.json")? == lab_draw.export_modes(s.project.doc, s.parts)
+            // A click on a line selects its parts.
+            press(mut s, .Line(i))
+            assert s.picked.nodes().len() == 3
+        }
+    }
+}
+
+test "two windows keep each other's stock, and a damaged stock file is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = made_up()?
+        let other = made_up()?
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            s.folders.library = "own/library"
+            other.folders.library = "own/library"
+            press(mut s, .Run("view.parts_list"))
+            press(mut s, .Type(.Stock(0), "5"))
+            press(mut s, .Commit)
+            press(mut other, .Run("view.parts_list"))
+            assert saved_text(other, .Stock(0)) == "5"
+            // Both lists are open now.
+            press(mut other, .Type(.Stock(1), "3"))
+            press(mut other, .Commit)
+            press(mut s, .Type(.Price(0), "7"))
+            press(mut s, .Commit)
+            let book = lab_draw.stock_from_json(std.sys.Fs.read_text("own/stock.json")?)
+            assert book.get(s.bom[0].stock_key()) == lab_draw.StockEntry { on_hand: 5, unit_price: .Some(7.0) } && book.get(s.bom[1].stock_key()).on_hand == 3
+            std.sys.Fs.write("own/stock.json", std.bytes.of_str("{\"cut"))?
+            press(mut s, .Type(.Stock(0), "6"))
+            press(mut s, .Commit)
+            assert std.sys.Fs.read_text("own/stock.json.corrupt")? == "{\"cut" && s.message.contains("stock.json.corrupt")
+            assert lab_draw.stock_from_json(std.sys.Fs.read_text("own/stock.json")?).get(s.bom[0].stock_key()).on_hand == 6
+        }
+    }
+}

@@ -1,0 +1,68 @@
+namespace lab_cli
+
+// These tests compare with files that the Rust LabSetup wrote (which version: see testdata/README.md).
+
+priv fn numbers(line: str) -> Vec<str> { [c.clone() for c in std.text.split(line, "\t")] }
+
+/// The largest difference between this trace and LabSetup's, over places, sizes, power and path.
+priv fn largest_difference(name: str) -> (f64, u64) needs { std.sys.Fs, std.sys.Env } fails { lab_file.FileError, std.sys.IoError, std.Malformed } {
+    let doc = lab_file.open("testdata/$name.labsetup")?.doc
+    let t = lab_optics.trace_document(doc, lab_catalog.load_builtin().catalog.parts)
+    let lines: Vec<str> = [l.clone() for l in std.text.lines(std.sys.Fs.read_text("testdata/$name.segments.tsv")?) if l != ""]
+    assert t.segments.len() == lines.len()
+    let worst: f64 = 0.0
+    for i in 0..lines.len() {
+        let c = numbers(lines[i])
+        let s = t.segments[i].clone()
+        let pol = s.polarization()
+        assert "${s.source}" == c[0] && "${s.depth}" == c[14]
+        let hit = if s.hit is .Some(h) { "${h.node} ${h.port}" } else { "0 -" }
+        assert hit == "${c[15]} ${c[16]}"
+        let ours: Vec<f64> = [s.start.x, s.start.y, s.start.z, s.end.x, s.end.y, s.end.z, s.w_start, s.w_end, s.power, s.path_start]
+        for k in 0..ours.len() { worst = worst.max((ours[k] - std.num.parse_f64(c[k + 1])?).abs()) }
+        // An angle just under 180 is the same as 0.
+        let turn = (pol.azimuth_deg - std.num.parse_f64(c[11])?).abs()
+        worst = worst.max(turn.min(180.0 - turn))
+        worst = worst.max((pol.ellipticity_deg - std.num.parse_f64(c[12])?).abs())
+    }
+    (worst, lines.len())
+}
+
+test "the demo beams match LabSetup within a millionth of a millimetre" {
+    provide { std.sys.Host } {
+        let r = largest_difference("demo")?
+        assert r.1 == 7 && r.0 < 1e-6
+    }
+}
+
+test "a line with every kind of optic on a turned table matches LabSetup" {
+    provide { std.sys.Host } {
+        let r = largest_difference("mixed")?
+        assert r.1 == 14 && r.0 < 1e-6
+    }
+}
+
+test "this program writes the same project text as LabSetup" {
+    provide { std.sys.Host } {
+        for name in ["demo", "new", "mixed"] {
+            let theirs = std.sys.Fs.read_text("testdata/$name.json")?
+            let p = lab_file.open("testdata/$name.labsetup")?
+            assert p.lossless && p.repairs.len() == 0
+            assert p.doc.to_pretty_json() == theirs
+        }
+        // The demo made here differs only in the last digit of a few sines.
+        let made = lab_core.demo_document()
+        let theirs = lab_file.open("testdata/demo.labsetup")?.doc
+        for i in 0..made.nodes.len() {
+            let a = made.nodes[i].clone()
+            let b = theirs.nodes[i].clone()
+            assert a.position.distance(b.position) < 1e-9
+            assert (a.rotation.x - b.rotation.x).abs() < 1e-12 && (a.rotation.y - b.rotation.y).abs() < 1e-12
+            assert (a.rotation.z - b.rotation.z).abs() < 1e-12 && (a.rotation.w - b.rotation.w).abs() < 1e-12
+            made.nodes[i].position = b.position
+            made.nodes[i].rotation = b.rotation
+        }
+        assert made.content_eq(theirs)
+        assert lab_core.default_document().to_pretty_json() == std.sys.Fs.read_text("testdata/new.json")?
+    }
+}

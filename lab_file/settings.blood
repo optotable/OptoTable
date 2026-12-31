@@ -1,0 +1,171 @@
+/// What the user chose for this program, kept in a file of its own data folder and never in a project. The names in
+/// the file are those of LabSetup's `settings.json`.
+namespace lab_file
+
+@derive(Copy, Eq)
+pub enum Quality { Auto, High, Balanced, Low }
+@derive(Copy, Eq)
+pub enum Smooth { Auto, Off, X4 }
+/// Who draws the 3D view.
+@derive(Copy, Eq)
+pub enum Painter { Auto, Processor, Cuda }
+
+pub const MAX_RECENT: u64 = 10
+
+@derive(Eq)
+pub struct Settings {
+    inch: bool = false
+    /// "Auto", "Always" or "Hidden".
+    walls: str = "Auto"
+    last_dir: str = ""
+    /// "dark", "light" or "high_contrast".
+    theme: str = "dark"
+    show_beams: bool = true
+    /// The projects that were opened or saved last, newest first.
+    recent: Vec<str> = []
+    reopen_last: bool = true
+    show_builtin: bool = true
+    quality: Quality = .Auto
+    smooth: Smooth = .Auto
+    shadows: Option<bool> = .None
+    painter: Painter = .Auto
+    /// Off until the user turns it on, or had it on in LabSetup 0.0.27.
+    check_updates: bool = false
+    /// Seconds since 1970.
+    last_check: u64 = 0
+    last_seen: str = ""
+    allow_agents: bool = false
+    /// The settings of LabSetup 0.0.27 were looked for. That is done once.
+    taken_over: bool = false
+    /// Keys that this version does not know, as they were.
+    rest: Vec<(str, str)> = []
+}
+
+pub fn Settings.push_recent(mut s: Settings, path: str) {
+    let p = lab_system.plain(path)
+    s.recent.retain({ r => !lab_system.here().same(r, p) })
+    let _ = try s.recent.insert(0, move p)
+    while s.recent.len() > MAX_RECENT { let _ = try s.recent.pop() }
+}
+
+priv fn quality_name(q: Quality) -> str { match q { .Auto => "Auto", .High => "High", .Balanced => "Balanced", .Low => "Low" } }
+
+pub fn settings_json(s: Settings) -> str {
+    let f: Vec<(str, str)> = [
+        ("display_unit", if s.inch { "\"Inch\"" } else { "\"Millimetre\"" }), ("wall_display", std.json.encode(s.walls)), ("last_dir", if s.last_dir == "" { "null" } else { std.json.encode(s.last_dir) }),
+        ("theme", std.json.encode(s.theme)), ("show_beams", "${s.show_beams}"), ("recent_files", "[${std.text.join([std.json.encode(r) for r in s.recent], ",")}]"), ("reopen_last", "${s.reopen_last}"),
+        ("show_builtin_parts", "${s.show_builtin}"), ("render_quality", "\"${quality_name(s.quality)}\""), ("msaa", match s.smooth { .Auto => "\"Auto\"", .Off => "\"Off\"", .X4 => "\"X4\"" }),
+        ("shadows", if s.shadows is .Some(b) { "$b" } else { "null" }), ("painter", match s.painter { .Auto => "\"Auto\"", .Processor => "\"Processor\"", .Cuda => "\"Cuda\"" }), ("check_updates", "${s.check_updates}"), ("last_update_check", "${s.last_check}"), ("last_seen_version", std.json.encode(s.last_seen)), ("allow_agents", "${s.allow_agents}"), ("taken_over", "${s.taken_over}"),
+    ]
+    for r in s.rest { f.push(r.clone()) }
+    let text = "{${std.text.join(["${std.json.encode(x.0)}:${x.1}" for x in f], ",")}}"
+    (try std.json.format_pretty(text)).ok() ?? text
+}
+
+/// None when the text is not a settings file. A value that cannot be used falls back to the usual one.
+pub fn settings_from(text: str) -> Option<Settings> {
+    let clean = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    let .Some(v) = (try std.json.Value.parse(clean)).ok() else { return .None }
+    let s = Settings {}
+    let .Object { keys, .. } = v else { return .None }
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let .Some(x) = v.get_view(k) else { continue }
+        let word = if x is .Str(t) { t.clone() } else { "" }
+        let on: Option<bool> = if x is .Bool(b) { .Some(b) } else { .None }
+        match k {
+            "display_unit" => s.inch = word == "Inch"
+            "wall_display" => if word == "Always" || word == "Hidden" { s.walls = move word }
+            "last_dir" => s.last_dir = move word
+            "theme" => if word == "light" || word == "high_contrast" { s.theme = move word }
+            "show_beams" => s.show_beams = on ?? true
+            "recent_files" => if x is .List(items) { for j in 0..items.len() { if items[j] is .Str(p) && s.recent.len() < MAX_RECENT { s.recent.push(p.clone()) } } }
+            "reopen_last" => s.reopen_last = on ?? true
+            "show_builtin_parts" => s.show_builtin = on ?? true
+            "render_quality" => s.quality = match word { "High" => .High, "Balanced" => .Balanced, "Low" => .Low, _ => .Auto }
+            "msaa" => s.smooth = match word { "Off" => .Off, "X2" | "X4" | "X8" => .X4, _ => .Auto }
+            "shadows" => s.shadows = on
+            "painter" => s.painter = match word { "Processor" => .Processor, "Cuda" => .Cuda, _ => .Auto }
+            "check_updates" => s.check_updates = on ?? false
+            "last_update_check" => s.last_check = x.as_u64() ?? 0
+            "last_seen_version" => s.last_seen = move word
+            "allow_agents" => s.allow_agents = on ?? false
+            "taken_over" => s.taken_over = on ?? false
+            _ => s.rest.push((move k, x.encode()))
+        }
+    }
+    .Some(move s)
+}
+
+/// Takes the choices of LabSetup 0.0.27 where this program still has the usual ones. Agents are not let in by that: who
+/// wants them here says so here.
+pub fn Settings.take_over(mut s: Settings, old: Settings) {
+    let usual = Settings {}
+    if s.inch == usual.inch { s.inch = old.inch }
+    if s.walls == usual.walls { s.walls = old.walls.clone() }
+    if s.last_dir == "" { s.last_dir = lab_system.plain(old.last_dir) }
+    if s.theme == usual.theme { s.theme = old.theme.clone() }
+    if s.show_beams == usual.show_beams { s.show_beams = old.show_beams }
+    if s.recent.len() == 0 { for i in 0..old.recent.len() { s.push_recent(old.recent[old.recent.len() - 1 - i]) } }
+    if s.reopen_last == usual.reopen_last { s.reopen_last = old.reopen_last }
+    if s.show_builtin == usual.show_builtin { s.show_builtin = old.show_builtin }
+    if s.quality == usual.quality { s.quality = old.quality }
+    if s.smooth == usual.smooth { s.smooth = old.smooth }
+    if s.shadows.is_none() { s.shadows = old.shadows }
+    if s.check_updates == usual.check_updates { s.check_updates = old.check_updates }
+}
+
+/// The settings in a file; the usual ones without it. A damaged file is put aside as `NAME.corrupt`.
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    if path == "" { return Settings {} }
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return Settings {} }
+    if settings_from((try std.text.from_utf8_slice(bytes.view_of())).ok() ?? "") is .Some(s) { return move s }
+    let aside = "$path.corrupt"
+    let _ = try std.sys.Fs.remove(aside)
+    let _ = try std.sys.Fs.rename(path, aside)
+    Settings {}
+}
+
+/// The settings of a file; none when it is not there or damaged. The file is only read.
+pub fn settings_there(path: str) -> Option<Settings> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    settings_from((try std.text.from_utf8_slice(bytes.view_of())).ok() ?? "")
+}
+
+/// `file` with only what changed from `was` to `now`: another window may have written its own choices meanwhile.
+pub fn Settings.with_changes(move file: Settings, was: Settings, now: Settings) -> Settings {
+    if now.inch != was.inch { file.inch = now.inch }
+    if now.walls != was.walls { file.walls = now.walls.clone() }
+    if now.last_dir != was.last_dir { file.last_dir = now.last_dir.clone() }
+    if now.theme != was.theme { file.theme = now.theme.clone() }
+    if now.show_beams != was.show_beams { file.show_beams = now.show_beams }
+    if now.recent != was.recent {
+        // The projects that came to the front, the newest last.
+        let new: Vec<str> = []
+        for i in 0..now.recent.len() { if was.recent.len() > 0 && now.recent[i] == was.recent[0] { break }; new.push(now.recent[i].clone()) }
+        for i in 0..new.len() { file.push_recent(new[new.len() - 1 - i]) }
+    }
+    if now.reopen_last != was.reopen_last { file.reopen_last = now.reopen_last }
+    if now.show_builtin != was.show_builtin { file.show_builtin = now.show_builtin }
+    if now.quality != was.quality { file.quality = now.quality }
+    if now.smooth != was.smooth { file.smooth = now.smooth }
+    if now.shadows != was.shadows { file.shadows = now.shadows }
+    if now.painter != was.painter { file.painter = now.painter }
+    if now.check_updates != was.check_updates { file.check_updates = now.check_updates }
+    if now.last_check != was.last_check { file.last_check = now.last_check }
+    if now.last_seen != was.last_seen { file.last_seen = now.last_seen.clone() }
+    if now.allow_agents != was.allow_agents { file.allow_agents = now.allow_agents }
+    if now.taken_over != was.taken_over { file.taken_over = now.taken_over }
+    move file
+}
+
+/// Writes what this window changed since it read or wrote the file the last time.
+pub fn save_changes(path: str, was: Settings, now: Settings) needs { std.sys.Fs } fails { FileError } {
+    let file = settings_there(path) ?? was.clone()
+    save_settings(path, (move file).with_changes(was, now))?
+}
+
+pub fn save_settings(path: str, s: Settings) needs { std.sys.Fs } fails { FileError } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")
+    write_whole(path, std.bytes.of_str(settings_json(s)))?
+}

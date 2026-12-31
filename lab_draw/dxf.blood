@@ -1,0 +1,324 @@
+namespace lab_draw
+
+/// Points are joined into one chain when their ends are this close, in mm.
+priv const JOIN_MM: f64 = 0.05
+/// Largest distance between an arc and its chords, in mm.
+priv const ARC_TOL_MM: f64 = 0.1
+/// A loop whose points all lie this close (relative) to one radius is a circle zone.
+priv const ROUND: f64 = 0.02
+priv const MOST_CORNERS: u64 = 128
+priv const TAU: f64 = 6.283185307179586
+priv const PI: f64 = 3.141592653589793
+
+/// The drawing cannot be read; the text says why.
+pub struct DxfError { text: str }
+
+/// What a DXF file holds: the outline, centred on its box, and the zones inside it, in mm.
+@derive(Eq)
+pub struct DxfOutline {
+    pub corners: Vec<math.DVec2> = []
+    pub zones: Vec<lab_core.ExclusionZone> = []
+    pub size: math.DVec2 = math.DVec2 { x: 0.0, y: 0.0 }
+    /// What the user should know: loops left out, units assumed.
+    pub notes: Vec<str> = []
+}
+
+/// One drawn piece: a polyline, with arcs already made of chords, and whether it closes on itself.
+struct DxfPiece { points: Vec<math.DVec2> = [], closed: bool = false }
+
+struct DxfItem { kind: str = "", codes: Vec<(i64, str)> = [] }
+
+priv fn dxf_pairs(text: str) -> Vec<(i64, str)> {
+    let lines = text.lines()
+    let out: Vec<(i64, str)> = []
+    for i in 0..lines.len() / 2 {
+        if (try std.num.parse_i64(lines[2 * i].trim())).ok() is .Some(code) { out.push((code, lines[2 * i + 1].trim().clone())) }
+    }
+    move out
+}
+
+priv fn dxf_num(v: str) -> f64 { let x = (try std.num.parse_f64(v)).ok() ?? 0.0; if x.is_finite() { x } else { 0.0 } }
+
+priv fn first_num(g: Vec<(i64, str)>, code: i64) -> f64 { for c in g { if c.0 == code { return dxf_num(c.1) } }; 0.0 }
+
+priv fn finite2(p: math.DVec2) -> bool { p.x.is_finite() && p.y.is_finite() }
+
+/// Points of an arc from one angle to the other, counter-clockwise, with both ends.
+priv fn dxf_arc(c: math.DVec2, r: f64, a0: f64, a1: f64) -> Vec<math.DVec2> {
+    if !r.is_finite() || r <= 1e-9 || !finite2(c) || !a0.is_finite() || !a1.is_finite() { return [] }
+    let sweep = (a1 - a0) % TAU
+    if sweep < 0.0 { sweep += TAU }
+    if sweep == 0.0 { sweep = TAU }
+    let step = 2.0 * (1.0 - (ARC_TOL_MM / r.max(ARC_TOL_MM)).min(1.0)).acos()
+    let n = (sweep / step.max(0.02)).ceil().max(1.0).min(2048.0).to_u64()
+    let out: Vec<math.DVec2> = []
+    for i in 0..n + 1 {
+        let a = a0 + sweep * i.to_f64() / n.to_f64()
+        out.push(c.add(math.DVec2.new(a.cos(), a.sin()).scale(r)))
+    }
+    move out
+}
+
+/// The points after `a` up to `b` of a polyline segment with `bulge`, the tangent of a quarter of its angle.
+fn bulge_points(a: math.DVec2, b: math.DVec2, bulge: f64) -> Vec<math.DVec2> {
+    let chord = b.sub(a)
+    if !bulge.is_finite() || !finite2(a) || !finite2(b) || bulge.abs() < 1e-9 || chord.length() < 1e-9 { return [b] }
+    let half = 2.0 * bulge.atan()
+    let radius = chord.length() / (2.0 * half.sin().abs())
+    if !radius.is_finite() || radius <= 1e-9 { return [b] }
+    let side: f64 = if bulge > 0.0 { 1.0 } else { -1.0 }
+    let height = radius * half.cos() * side / chord.length()
+    let c = a.add(b).scale(0.5).add(math.DVec2.new(-chord.y * height, chord.x * height))
+    let a0 = (a.y - c.y).atan2(a.x - c.x)
+    let a1 = (b.y - c.y).atan2(b.x - c.x)
+    let pts = if bulge > 0.0 { dxf_arc(c, radius, a0, a1) } else { dxf_arc(c, radius, a1, a0) }
+    if bulge < 0.0 { pts.reverse() }
+    if pts.len() < 2 { return [b] }
+    [pts[i] for i in 1..pts.len()]
+}
+
+priv fn dxf_polyline(verts: Vec<(math.DVec2, f64)>, closed: bool) -> DxfPiece {
+    if verts.len() == 0 { return DxfPiece { closed } }
+    let first = verts[0].0
+    let points: Vec<math.DVec2> = [first]
+    for i in 0..verts.len() {
+        if i + 1 == verts.len() && !closed { break }
+        let next = if i + 1 < verts.len() { verts[i + 1].0 } else { first }
+        for p in bulge_points(verts[i].0, next, verts[i].1) { points.push(p) }
+    }
+    if closed && points.len() > 1 && points[points.len() - 1].distance(first) < 1e-9 { let _ = try points.pop() }
+    DxfPiece { points: move points, closed }
+}
+
+/// True for an arc or circle drawn on the back side; any other tilt is read as flat, with a note.
+priv fn faces_down(g: Vec<(i64, str)>, mut notes: Vec<str>) -> bool {
+    let up: f64 = if g.any({ c => c.0 == 230 }) { first_num(g, 230) } else { 1.0 }
+    if first_num(g, 210).abs() < 1e-6 && first_num(g, 220).abs() < 1e-6 { return up < 0.0 }
+    let told = "An arc or circle has a tilted extrusion direction; it was read as flat."
+    if !notes.any({ n => n == told }) { notes.push(told) }
+    false
+}
+
+/// The pieces, in mm, and the notes of a DXF text.
+fn read_dxf(text: str) -> (Vec<DxfPiece>, Vec<str>) fails { DxfError } {
+    let all = if text.contains("\0") { [] } else { dxf_pairs(text) }
+    if !all.any({ c => c.0 == 0 && c.1 == "SECTION" }) { fail DxfError { text: "This is not an ASCII DXF file (binary DXF is not supported)." } }
+    let notes: Vec<str> = []
+    if !all.any({ c => c.0 == 0 && c.1 == "EOF" }) { notes.push("The file has no end mark, so a part of the drawing may be missing.") }
+    let scale: f64 = 1.0
+    if all.find_index({ c => c.0 == 9 && c.1 == "$$INSUNITS" }) is .Some(i) {
+        let units: i64 = 0
+        for k in i + 1..all.len() {
+            if all[k].0 == 9 || all[k].0 == 0 { break }
+            if all[k].0 == 70 { units = dxf_num(all[k].1).max(-1e6).min(1e6).to_i64(); break }
+        }
+        scale = match units {
+            0 | 4 => 1.0
+            1 => 25.4
+            2 => 304.8
+            5 => 10.0
+            6 => 1000.0
+            3 => fail DxfError { text: "The DXF units are miles; use mm, cm, m, inch or feet." }
+            _ => fail DxfError { text: "The DXF units (code $units) are not supported; use mm, cm, m, inch or feet." }
+        }
+        if units == 0 { notes.push("The DXF has no units; read as millimetres.") }
+    } else { notes.push("The DXF has no $$INSUNITS; read as millimetres.") }
+    let start = all.len()
+    for i in 1..all.len() { if all[i - 1].0 == 0 && all[i - 1].1 == "SECTION" && all[i].0 == 2 && all[i].1 == "ENTITIES" { start = i + 1; break } }
+    if start == all.len() && !(all[start - 1].0 == 2 && all[start - 1].1 == "ENTITIES") { fail DxfError { text: "The DXF has no ENTITIES section." } }
+    let items: Vec<DxfItem> = []
+    for i in start..all.len() {
+        if all[i].0 == 0 {
+            if all[i].1 == "ENDSEC" { break }
+            items.push(DxfItem { kind: all[i].1.clone() })
+        } else if items.len() > 0 {
+            // Coordinates, radii, bulges and angles.
+            if all[i].0 >= 10 && all[i].0 <= 59 && !((try std.num.parse_f64(all[i].1)).ok() ?? std.f64.NAN).is_finite() { fail DxfError { text: "The DXF is damaged: “${all[i].1}” stands where a number belongs." } }
+            let n = items.len() - 1
+            items[n].codes.push(all[i].clone())
+        }
+    }
+    let pieces: Vec<DxfPiece> = []
+    let k: u64 = 0
+    while k < items.len() {
+        let g = items[k].codes.clone()
+        let kind = items[k].kind.clone()
+        k += 1
+        let c = math.DVec2.new(first_num(g, 10), first_num(g, 20)).scale(scale)
+        let shut = first_num(g, 70).to_i64() % 2 != 0
+        if kind == "LINE" {
+            let b = math.DVec2.new(first_num(g, 11), first_num(g, 21)).scale(scale)
+            if finite2(c) && finite2(b) { pieces.push(DxfPiece { points: [c, b] }) }
+        } else if kind == "ARC" {
+            let a0 = first_num(g, 50) * PI / 180.0
+            let a1 = first_num(g, 51) * PI / 180.0
+            // Drawn on the back: a point at angle t lands at pi - t.
+            let down = faces_down(g, mut notes)
+            let points = if down { dxf_arc(math.DVec2.new(-c.x, c.y), first_num(g, 40) * scale, PI - a1, PI - a0) } else { dxf_arc(c, first_num(g, 40) * scale, a0, a1) }
+            if points.len() >= 2 { pieces.push(DxfPiece { points: move points }) }
+        } else if kind == "CIRCLE" {
+            let x = if faces_down(g, mut notes) { -c.x } else { c.x }
+            let points = dxf_arc(math.DVec2.new(x, c.y), first_num(g, 40) * scale, 0.0, TAU)
+            if points.len() >= 4 { let _ = try points.pop(); pieces.push(DxfPiece { points: move points, closed: true }) }
+        } else if kind == "LWPOLYLINE" {
+            let verts: Vec<(math.DVec2, f64)> = []
+            for v in g {
+                if v.0 == 10 { verts.push((math.DVec2.new(dxf_num(v.1) * scale, 0.0), 0.0)) }
+                let n = verts.len()
+                if n > 0 && v.0 == 20 { verts[n - 1] = (math.DVec2.new(verts[n - 1].0.x, dxf_num(v.1) * scale), verts[n - 1].1) }
+                if n > 0 && v.0 == 42 { verts[n - 1] = (verts[n - 1].0, dxf_num(v.1)) }
+            }
+            pieces.push(dxf_polyline([v for v in verts if finite2(v.0)], shut))
+        } else if kind == "POLYLINE" {
+            let verts: Vec<(math.DVec2, f64)> = []
+            while k < items.len() && items[k].kind != "SEQEND" {
+                if items[k].kind == "VERTEX" {
+                    let p = math.DVec2.new(first_num(items[k].codes, 10), first_num(items[k].codes, 20)).scale(scale)
+                    if finite2(p) { verts.push((p, first_num(items[k].codes, 42))) }
+                }
+                k += 1
+            }
+            pieces.push(dxf_polyline(verts, shut))
+        }
+    }
+    (move pieces, move notes)
+}
+
+priv fn join_cell(p: math.DVec2) -> (i64, i64) { ((p.x / JOIN_MM).floor().max(-9e15).min(9e15).to_i64(), (p.y / JOIN_MM).floor().max(-9e15).min(9e15).to_i64()) }
+
+/// Joins open pieces end to end into closed loops, and counts the chains that do not close. The ends
+/// are looked up in cells as wide as the joining distance, so the time grows with the number of pieces only.
+fn dxf_loops(pieces: Vec<DxfPiece>) -> (Vec<Vec<math.DVec2>>, u64) {
+    let done: Vec<Vec<math.DVec2>> = []
+    let pool: Vec<Vec<math.DVec2>> = []
+    for p in pieces {
+        if p.points.len() < 2 { continue }
+        if p.closed && p.points.len() >= 3 { done.push(p.points.clone()) } else { pool.push(p.points.clone()) }
+    }
+    // An end is twice the number of its piece, plus one for the last point; `after` is the next in its cell.
+    let head: Map<(i64, i64), u64> = Map.new()
+    let after: Vec<u64> = [pool.len() * 2 for _ in 0..pool.len() * 2]
+    for i in 0..after.len() {
+        let e = after.len() - 1 - i
+        let q = pool[e / 2]
+        let c = join_cell(if e % 2 == 1 { q[q.len() - 1] } else { q[0] })
+        after[e] = head.get(c) ?? after.len()
+        let _ = head.insert(c, e)
+    }
+    let used = [false for _ in 0..pool.len()]
+    let dangling: u64 = 0
+    for back in 0..pool.len() {
+        let first = pool.len() - 1 - back
+        if used[first] { continue }
+        used[first] = true
+        let chain = pool[first].clone()
+        loop {
+            let end = chain[chain.len() - 1]
+            if chain.len() >= 3 && chain[0].distance(end) < JOIN_MM { let _ = try chain.pop(); done.push(move chain); break }
+            let c = join_cell(end)
+            let found = after.len()
+            for near in 0..9i64 {
+                let e = head.get((c.0 + near / 3 - 1, c.1 + near % 3 - 1)) ?? after.len()
+                while e < after.len() {
+                    let q = pool[e / 2]
+                    if !used[e / 2] && (if e % 2 == 1 { q[q.len() - 1] } else { q[0] }).distance(end) < JOIN_MM { found = e; break }
+                    e = after[e]
+                }
+                if found < after.len() { break }
+            }
+            if found == after.len() { dangling += 1; break }
+            used[found / 2] = true
+            let n = pool[found / 2].len()
+            for i in 1..n { chain.push(pool[found / 2][if found % 2 == 1 { n - 1 - i } else { i }]) }
+        }
+    }
+    (move done, dangling)
+}
+
+/// Drops repeated points and those on a straight line, then thins the loop until it fits the corner limit.
+priv fn thin_loop(from: Vec<math.DVec2>) -> Vec<math.DVec2> {
+    let p = from.clone()
+    if p.len() < 3 { return p }
+    let tol: f64 = 0.01
+    loop {
+        if tol > 1e9 { return [p[i] for i in 0..std.num.min(p.len(), MOST_CORNERS)] }
+        let n = p.len()
+        let keep: Vec<math.DVec2> = []
+        for i in 0..n {
+            let a = p[(i + n - 1) % n]
+            let b = p[i]
+            let ac = p[(i + 1) % n].sub(a)
+            let ab = b.sub(a)
+            if ab.length() >= 1.0 && (ac.x * ab.y - ac.y * ab.x).abs() / ac.length().max(1e-12) > tol { keep.push(b) }
+        }
+        if keep.len() == n && n <= MOST_CORNERS { return keep }
+        if keep.len() < 3 {
+            if n <= MOST_CORNERS { return p }
+            let step = std.num.max(n / MOST_CORNERS, 1)
+            return [p[i * step] for i in 0..MOST_CORNERS if i * step < n]
+        }
+        p = keep
+        tol *= 1.5
+    }
+}
+
+/// Reads a DXF text: its largest closed loop is the outline, and the loops inside it are zones without holes.
+pub fn outline_from_dxf(text: str) -> DxfOutline fails { DxfError } {
+    let got = read_dxf(text)?
+    let notes = got.1.clone()
+    let joined = dxf_loops(got.0)
+    if joined.1 > 0 { notes.push("${joined.1} open line chain(s) did not close and were left out.") }
+    let found = [l.clone() for l in joined.0 if l.len() >= 3 && l.all({ p => finite2(p) })]
+    if found.len() == 0 { fail DxfError { text: "No closed outline found: draw it as a closed polyline, or lines and arcs that join end to end." } }
+    let order = [(lab_geom.signed_area(found[i]).abs(), i) for i in 0..found.len()]
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let outer = found[order[0].1].clone()
+    let box = lab_geom.bounds(outer)
+    let centre = box.0.add(box.1).scale(0.5)
+    let corners = thin_loop([p.sub(centre) for p in outer])
+    if lab_geom.signed_area(corners) < 0.0 { corners.reverse() }
+    let shape = lab_core.Outline.Polygon([lab_geom.FilletCorner { point: p } for p in corners])
+    try { let _ = shape.flatten()? } catch { lab_core.PlatformError { text } => fail DxfError { text } }
+    let zones: Vec<lab_core.ExclusionZone> = []
+    let left: u64 = 0
+    for n in 1..order.len() {
+        let inner = found[order[n].1].clone()
+        let sum = math.DVec2.ZERO
+        for p in inner { sum = sum.add(p) }
+        let mid = sum.scale(1.0 / inner.len().to_f64())
+        if !lab_geom.point_in_polygon(outer, mid) || zones.len() >= lab_core.MAX_ZONES { left += 1; continue }
+        let b = lab_geom.bounds(inner)
+        let size = b.1.sub(b.0)
+        let total: f64 = 0.0
+        for p in inner { total += p.distance(mid) }
+        let mean = total / inner.len().to_f64()
+        if !mean.is_finite() || mean <= 1e-6 || size.x <= 1e-3 || size.y <= 1e-3 { continue }
+        let round = inner.len() >= 8
+        for p in inner { if (p.distance(mid) - mean).abs() > ROUND * mean { round = false } }
+        let form: lab_core.ZoneShape = if round { .Circle { center: mid.sub(centre), radius: mean } } else { .Rect { center: b.0.add(b.1).scale(0.5).sub(centre), size } }
+        zones.push(lab_core.ExclusionZone { name: "Cut-out ${zones.len() + 1}", shape: form })
+    }
+    if left > 0 { notes.push("$left loop(s) outside the outline or past the ${lab_core.MAX_ZONES}-zone limit were left out.") }
+    DxfOutline { corners: move corners, zones: move zones, size: box.1.sub(box.0), notes: move notes }
+}
+
+pub fn first_chars(name: str, most: u64) -> str {
+    if name.char_count() <= most { return name.clone() }
+    let end: u64 = 0
+    for _ in 0..most { end += 1; while !name.is_char_boundary(end) { end += 1 } }
+    name[0..end].clone()
+}
+
+/// The edit that adds the outline of a drawing as a new custom platform.
+pub fn add_dxf_platform(d: lab_core.Document, o: DxfOutline, name: str) -> lab_core.Command fails { DxfError } {
+    let .Some(preset) = lab_core.preset("custom") else { fail DxfError { text: "The custom preset is missing." } }
+    let p = lab_core.platform_from_preset(d, preset, d.next_id, .None)
+    p.kind = .Custom
+    if name != "" { p.name = first_chars(name, 128) }
+    p.outline = .Polygon([lab_geom.FilletCorner { point: q } for q in o.corners])
+    let grid = p.hole_grid.clone() ?? lab_core.HoleGrid.metric()
+    grid.exclusions = o.zones.clone()
+    p.hole_grid = .Some(move grid)
+    p.position = lab_core.free_position(d, p)
+    .AddPlatform { platform: move p, index: .None }
+}

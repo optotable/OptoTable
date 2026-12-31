@@ -1,0 +1,226 @@
+/// The connection on Windows: a named pipe with four places.
+namespace lab_pipe
+
+/// Functions of Windows, and two of Linux and macOS.
+pub shareable extern service Os {
+    @target(os = "windows")
+    fn create(@ptr name: [u16], open: u32, mode: u32, most: u32, out_size: u32, in_size: u32, wait: u32, @ptr rights: [u64]) -> u64 = "CreateNamedPipeW"
+    @target(os = "windows")
+    fn connect(pipe: u64, over: u64) -> i32 = "ConnectNamedPipe"
+    @target(os = "windows")
+    fn disconnect(pipe: u64) -> i32 = "DisconnectNamedPipe"
+    @target(os = "windows")
+    fn peek(pipe: u64, buf: u64, size: u32, read: u64, mut there: u32, left: u64) -> i32 = "PeekNamedPipe"
+    @target(os = "windows")
+    fn wait_for(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW"
+    @target(os = "windows")
+    fn open(@ptr name: [u16], access: u32, share: u32, rights: u64, how: u32, flags: u32, model: u64) -> u64 = "CreateFileW"
+    @target(os = "windows")
+    fn read(pipe: u64, @ptr mut buf: [u8], size: u32, mut got: u32, over: u64) -> i32 = "ReadFile"
+    @target(os = "windows")
+    fn write(pipe: u64, @ptr buf: [u8], size: u32, mut put: u32, over: u64) -> i32 = "WriteFile"
+    @target(os = "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    @target(os = "windows")
+    fn last_error() -> u32 = "GetLastError"
+    @target(os = "windows")
+    fn first_file(@ptr pattern: [u16], @ptr mut found: [u32]) -> u64 = "FindFirstFileW"
+    @target(os = "windows")
+    fn next_file(find: u64, @ptr mut found: [u32]) -> i32 = "FindNextFileW"
+    @target(os = "windows")
+    fn close_find(find: u64) -> i32 = "FindClose"
+    @target(os = "windows")
+    fn free(p: u64) -> u64 = "LocalFree"
+    @target(os = "windows")
+    fn copy_text(@ptr mut to: [u16], from: u64, most: i32) -> u64 = "lstrcpynW"
+    @target(os = "windows")
+    fn this_process() -> u64 = "GetCurrentProcess"
+    @target(os = "windows")
+    fn token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    @target(os = "windows")
+    fn token_info(token: u64, what: i32, @ptr mut out: [u64], size: u32, mut used: u32) -> i32 = "GetTokenInformation"
+    @target(os = "windows")
+    fn sid_text(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
+    @target(os = "windows")
+    fn rights_from(@ptr text: [u16], revision: u32, mut rights: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    @target(os = "windows")
+    fn owner_of(handle: u64, kind: i32, what: u32, mut owner: u64, group: u64, list: u64, audit: u64, mut rights: u64) -> u32 = "GetSecurityInfo"
+    @target(os = "windows")
+    fn this_number() -> u32 = "GetCurrentProcessId"
+    @target(os = "windows")
+    fn program(module: u64, @ptr mut path: [u16], most: u32) -> u32 = "GetModuleFileNameW"
+    @target(os = "windows")
+    fn user(@ptr mut name: [u16], mut size: u32) -> i32 = "GetUserNameW"
+    /// The number of the user, and of this process.
+    @target(os = "linux", os = "macos")
+    fn user_number() -> u32 = "geteuid"
+    @target(os = "linux", os = "macos")
+    fn own_number() -> i32 = "getpid"
+}
+
+const BUF: u32 = 65536
+const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv fn wide(s: str) -> Vec<u16> { let v = std.utf16.utf8_to_utf16(s); v.push(0); move v }
+
+/// Text up to its end sign.
+priv fn text_of(w: [u16]) -> str {
+    let n: u64 = 0
+    while n < w.len && w[n] != 0 { n += 1 }
+    (try std.sys.utf16_slice_to_utf8(w[0..n])).ok() ?? ""
+}
+
+priv fn named_program() -> str needs { Os } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    if Os.program(0, mut buf, 4095) == 0 { return "" }
+    text_of(buf)
+}
+
+/// The name of the Windows user, with only letters that a pipe name can have.
+priv fn user_name() -> str needs { Os } {
+    let buf: [u16; 260] = [0; 260]
+    let n: u32 = 260
+    if Os.user(mut buf, mut n) == 0 { return "" }
+    clean_name(text_of(buf))
+}
+
+/// `\\.\pipe\labsetup-blood-USER-PID`
+priv fn pipe_of(pid: u64) -> str needs { Os } { "\\\\.\\pipe\\labsetup-blood-${user_name()}-$pid" }
+
+priv fn sid_string(sid: u64) -> str needs { Os } {
+    let p: u64 = 0
+    if sid == 0 || Os.sid_text(sid, mut p) == 0 { return "" }
+    let buf: [u16; 256] = [0; 256]
+    let _ = Os.copy_text(mut buf, p, 256)
+    let _ = Os.free(p)
+    text_of(buf)
+}
+
+/// The security number of the user who runs this program, or empty.
+priv fn own_sid() -> str needs { Os } {
+    let t: u64 = 0
+    if Os.token(Os.this_process(), 8, mut t) == 0 { return "" }
+    let info: [u64; 64] = [0; 64]
+    let used: u32 = 0
+    let ok = Os.token_info(t, 1, mut info, 512, mut used)
+    let _ = Os.close(t)
+    // The first field is the address of the number, which lies in `info` itself.
+    let s = if ok == 0 { "" } else { sid_string(info[0]) }
+    keep(info)
+    move s
+}
+
+priv fn keep(_v: [u64; 64]) {}
+
+/// Opens the pipe. Its first place must be new, so nobody else can have taken the name before.
+priv fn open_named(name: str) -> Server needs { Os } fails { PipeError } {
+    let sid = own_sid()
+    if sid == "" { fail PipeError { text: "the Windows user could not be read" } }
+    let rights: u64 = 0
+    if Os.rights_from(wide("O:${sid}D:P(A;;GA;;;$sid)"), 1, mut rights, 0) == 0 { fail PipeError { text: "the rights of the pipe could not be made" } }
+    let s = Server { name: name.clone() }
+    let n = wide(name)
+    let given: [u64; 3] = [24, rights, 0]
+    let why: u32 = 0
+    for i in 0..LANES {
+        let h = Os.create(n, if i == 0 { 0x80003 } else { 3 }, 9, 4, BUF, BUF, 0, given)
+        if h == NO_HANDLE { why = Os.last_error(); break }
+        s.lanes.push(Lane { pipe: h })
+    }
+    let _ = Os.free(rights)
+    if s.lanes.len() < LANES { for l in s.lanes { let _ = Os.close(l.pipe) }; fail PipeError { text: "Windows error $why" } }
+    move s
+}
+
+/// Whether somebody came to a place that was free.
+priv fn come_in(pipe: u64) -> bool needs { Os } {
+    if Os.connect(pipe, 0) != 0 { return false }
+    let e = Os.last_error()
+    if e == 232 { let _ = Os.disconnect(pipe) }
+    e == 535
+}
+
+/// What a client has sent by now; none when it has left.
+priv fn take_in(pipe: u64, mut buf: [u8]) -> Option<u64> needs { Os } {
+    let got: u32 = 0
+    if Os.read(pipe, mut buf, BUF, mut got, 0) == 0 { return if Os.last_error() == 232 { .Some(0) } else { .None } }
+    .Some(got.to_u64())
+}
+
+/// How much of `bytes` was taken; none when the client has left.
+priv fn put_out(pipe: u64, bytes: [u8]) -> Option<u64> needs { Os } {
+    let put: u32 = 0
+    if Os.write(pipe, bytes, bytes.len().to_u32(), mut put, 0) == 0 { .None } else { .Some(put.to_u64()) }
+}
+
+priv fn named_pipes() -> Vec<(u64, str)> needs { Os } {
+    let start = "labsetup-blood-${user_name()}-"
+    let out: Vec<(u64, str)> = []
+    let d: [u32; 160] = [0; 160]
+    let h = Os.first_file(wide("\\\\.\\pipe\\*"), mut d)
+    if h == NO_HANDLE { return move out }
+    loop {
+        // The name begins 44 bytes in, two letters to a number.
+        let w: Vec<u16> = []
+        for i in 11..141 { w.push((d[i] & 0xFFFF).to_u16()); w.push((d[i] / 65536).to_u16()) }
+        let n = text_of(w)
+        if n.starts_with(start) { if (try std.text.parse_u64(n[start.len()..])).ok() is .Some(pid) { out.push((pid, "\\\\.\\pipe\\$n")) } }
+        if Os.next_file(h, mut d) == 0 { break }
+    }
+    let _ = Os.close_find(h)
+    move out
+}
+
+/// The process that owns the other end must be the same user's.
+priv fn is_ours(pipe: u64) -> bool needs { Os } {
+    let owner: u64 = 0
+    let rights: u64 = 0
+    if Os.owner_of(pipe, 6, 1, mut owner, 0, 0, 0, mut rights) != 0 { return false }
+    let s = sid_string(owner)
+    let _ = Os.free(rights)
+    s != "" && s == own_sid()
+}
+
+priv fn ask_named(name: str, line: str, connect_ms: u64, reply_ms: u64) -> str needs { Os, std.sys.Clock } fails { PipeError } {
+    let n = wide(name)
+    let until = now_ms() + connect_ms
+    let h = NO_HANDLE
+    loop {
+        // The server may see who asks, but not act in their name.
+        h = Os.open(n, 0xC0000000, 0, 0, 3, 0x110000, 0)
+        if h != NO_HANDLE { break }
+        let e = Os.last_error()
+        if e == 5 { fail PipeError { text: "access was denied" } }
+        if e != 231 || now_ms() >= until { fail PipeError { text: if e == 2 { "" } else { "Windows error $e" } } }
+        let _ = Os.wait_for(n, 50)
+    }
+    defer { let _ = Os.close(h) }
+    if !is_ours(h) { fail PipeError { text: "pipe is not owned by the current user" } }
+    let deadline = now_ms() + reply_ms
+    let msg: Vec<u8> = []
+    msg.append_copy(std.bytes.of_str(line))
+    msg.push('\n')
+    let sent: u64 = 0
+    while sent < msg.len() {
+        let size = std.num.min(msg.len() - sent, 16384u64)
+        let put: u32 = 0
+        if Os.write(h, msg[sent..sent + size], size.to_u32(), mut put, 0) == 0 { fail PipeError { text: "Windows error ${Os.last_error()}" } }
+        sent += put.to_u64()
+    }
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(BUF.to_u64(), 0u8)
+    loop {
+        let there: u32 = 0
+        if Os.peek(h, 0, 0, 0, mut there, 0) == 0 { fail PipeError { text: "pipe closed before a reply" } }
+        if there == 0 {
+            if now_ms() >= deadline { fail PipeError { text: "no reply from OptoTable in time" } }
+            std.sys.Clock.sleep(std.time.millis(3))
+            continue
+        }
+        let got: u32 = 0
+        if Os.read(h, mut buf, BUF, mut got, 0) == 0 { fail PipeError { text: "pipe closed before a reply" } }
+        out.push_bytes(buf[0..got.to_u64()])
+        if out.find_index({ b => b == '\n' }) is .Some(at) { return std.text.from_utf8_lossy(out[0..at]) }
+        if out.len() > 16 * MAX_LINE { fail PipeError { text: "reply too long" } }
+    }
+}

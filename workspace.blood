@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.27"
+    members: ["lab_system", "lab_geom", "lab_step", "lab_core", "lab_mates", "lab_optics", "lab_parts", "lab_draw", "lab_live", "lab_agent", "lab_pipe", "lab_file", "lab_catalog", "lab_import", "lab_render", "lab_cuda", "lab_view", "lab_cli", "lab_dialogs", "lab_frame", "lab_widgets", "lab_app", "examples/step_to_glb", "examples/one_picture", "examples/one_window", "examples/step_viewer"]
+}

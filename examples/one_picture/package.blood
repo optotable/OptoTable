@@ -1,0 +1,12 @@
+Package {
+    name: "one_picture"
+    version: "0.1.0"
+    entry: "one_picture.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "lab_geom", source: .Path { path: "../../lab_geom" } }
+        Dep { name: "lab_render", source: .Path { path: "../../lab_render" }, caps: [.Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "math", source: .Blood }
+    ]
+}

@@ -1,0 +1,63 @@
+/// Where this program keeps what belongs to its user. Never in the folders of LabSetup.
+namespace lab_catalog
+
+/// Folders of the user. An empty text means that there is none, as in the tests.
+pub struct Folders {
+    /// Imported parts and their meshes, bundles, and pictures of the parts.
+    library: str = ""
+    /// Catalog files of vendors, added by the user.
+    catalogs: str = ""
+    /// The settings and the places of the panels; empty when they are beside `library`.
+    settings: str = ""
+    /// What can be made or downloaded again.
+    cache: str = ""
+    /// The library of the user's own LabSetup. It is only read.
+    theirs: str = ""
+    theirs_catalogs: str = ""
+}
+
+/// The user's folders. Which they are on each system is in `lab_system`; `LABSETUP_BLOOD_DATA`, `LABSETUP_BLOOD_CACHE`
+/// and `LABSETUP_BLOOD_THEIRS` name others.
+pub fn user_folders() -> Folders needs { std.sys.Env } {
+    let p = lab_system.places()
+    Folders {
+        library: inside(p.data, "library"), catalogs: inside(p.data, "catalogs"), settings: p.config.clone(), cache: p.cache.clone()
+        theirs: inside(p.theirs, "library"), theirs_catalogs: inside(p.theirs, "catalogs")
+    }
+}
+
+priv fn inside(dir: str, name: str) -> str { if dir == "" { "" } else { "$dir/$name" } }
+
+/// Where a file of settings is, or nothing.
+pub fn Folders.settings_file(f: Folders, name: str) -> str { if f.settings != "" { "${f.settings}/$name" } else if f.library == "" { "" } else { "${std.path.parent(f.library) ?? f.library}/$name" } }
+
+/// The parts that come with the program, those of the user's LabSetup, and the user's own. The user's own win.
+pub fn load_all(f: Folders) -> Loaded needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<LibraryDir> = [LibraryDir { path: builtin_dir(), origin: .BuiltIn }]
+    if f.theirs != "" { dirs.push(LibraryDir { path: f.theirs.clone(), origin: .LabSetup }) }
+    if f.library != "" { dirs.push(LibraryDir { path: f.library.clone(), origin: .User }) }
+    load(dirs)
+}
+
+/// A name that Windows takes for a file, without folders.
+pub fn safe_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' { out.push("_") } else if i == 0 || b / 64 != 2 {
+            let to = i + 1
+            while to < name.len() && name.byte(to) / 64 == 2 { to += 1 }
+            out.push(name[i..to])
+        }
+    }
+    while out.contains("..") { out = out.replace("..", ".") }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
+    while to > from && (out.byte(to - 1) == '.' || out.byte(to - 1) == ' ') { to -= 1 }
+    // Names of devices, such as CON and LPT1, are no files on Windows.
+    let kept = out[from..to].clone()
+    let stem = std.text.upper(std.text.split(kept, ".")[0])
+    if ["CON", "PRN", "AUX", "NUL"].any({ w => w == stem }) || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && std.text.is_ascii_digit(stem.byte(3))) { return "_$kept" }
+    if from == to { "download" } else { kept }
+}

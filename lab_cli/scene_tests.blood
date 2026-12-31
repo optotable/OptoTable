@@ -1,0 +1,15 @@
+namespace lab_cli
+
+test "the demo scene has the table, the parts and the beams" {
+    provide { std.sys.Host } {
+        let d = lab_file.open("testdata/demo.labsetup")?.doc
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let s = lab_view.build_scene(d, parts, lab_optics.trace_document(d, parts))
+        assert s.missing == 0
+        for n in d.nodes { assert s.view.faces.any({ t => t.node.to_u64() == n.id }) }
+        // The top of the table is at 800 mm, and the beams run 75 mm above it.
+        assert s.view.faces.any({ t => t.table != 0 && t.grid == 1 && t.a.z == 800.0 }) && s.view.faces.any({ t => t.node == 0 && t.table == 0 && t.a.z == 0.0 }) && s.view.walls.len() > 0
+        let beams = [t.a.z for t in s.view.faces if !s.view.stuffs[t.stuff.to_u64()].lit]
+        assert beams.len() > 7 && beams.all({ z => (z - 875.0).abs() < 5.0 })
+    }
+}

@@ -1,0 +1,127 @@
+namespace lab_cli
+
+/// Two files are the same drawing when all words are equal and no number is further off than `room`.
+/// With `loose`, outlines of parts may have other corners: on a turned table, rounding decides which
+/// points of an almost straight edge stay, and the names stand in the middle of these points.
+priv fn same_drawing(ours: str, theirs: str, room: f64, loose: bool) -> str {
+    let a = std.text.lines(ours)
+    let b = std.text.lines(theirs)
+    if a.len() != b.len() { return "${a.len()} lines, not ${b.len()}" }
+    for i in 0..a.len() {
+        let x = parts_of(without_twins(a[i]))
+        let y = parts_of(without_twins(b[i]))
+        if loose && a[i].starts_with("<path") && b[i].starts_with("<path") { continue }
+        if x.len() != y.len() { return "line ${i + 1}: ${a[i]}" }
+        for k in 0..x.len() {
+            if x[k] == y[k] { continue }
+            let p = (try std.num.parse_f64(x[k])).ok() ?? 1e9
+            let q = (try std.num.parse_f64(y[k])).ok() ?? -1e9
+            if (p - q).abs() > room { return "line ${i + 1}: ${x[k]}, not ${y[k]}" }
+        }
+    }
+    ""
+}
+
+/// The line without corners that lie within a fifth of a millimetre of the one before: rounding makes them.
+priv fn without_twins(line: str) -> str {
+    let out: Vec<str> = []
+    let last = math.DVec2.new(1e9, 1e9)
+    for p in std.text.split(line, " L") {
+        let bare = p.clone()
+        if out.len() == 0 && (try p.find("d=\"M")).ok() is .Some(i) { bare = p[i + 4..].clone() }
+        let words = std.text.split(bare, " ")
+        let at = if words.len() > 1 { math.DVec2.new((try std.num.parse_f64(words[0])).ok() ?? 1e8, (try std.num.parse_f64(words[1])).ok() ?? 1e8) } else { math.DVec2.new(1e7, 1e7) }
+        if at.distance(last) < 0.2 { continue }
+        out.push(p.clone())
+        last = at
+    }
+    std.text.join(out, " L")
+}
+
+/// The numbers and the text between them.
+priv fn parts_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let number = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        let part = std.text.is_ascii_digit(c) || c == '.' || c == '-'
+        if part != number { if i > from { out.push(line[from..i].clone()) }; from = i; number = part }
+    }
+    if from < line.len() { out.push(line[from..].clone()) }
+    move out
+}
+
+test "the drawings of the demo equal those of LabSetup" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        for name in ["demo", "mixed"] {
+            let d = lab_file.open("testdata/$name.labsetup")?.doc
+            let t = lab_optics.trace_document(d, parts)
+            let plain = lab_draw.top_view_svg(d, parts, t, lab_core.PageSettings {})
+            assert same_drawing(plain, std.sys.Fs.read_text("testdata/cli/$name.outline.svg")?, if name == "demo" { 0.11 } else { 2.0 }, name != "demo") == ""
+            let signs = lab_draw.top_view_svg(d, parts, t, lab_core.PageSettings { symbols: true, arrows: true, holes: true, crop: false, theme: .Dark })
+            assert same_drawing(signs, std.sys.Fs.read_text("testdata/cli/$name.symbols.svg")?, if name == "demo" { 0.11 } else { 2.0 }, name != "demo") == ""
+        }
+    }
+}
+
+test "the demo page holds every optic, the beams and the scale bar" {
+    provide { std.sys.Host } {
+        let d = lab_file.open("testdata/demo.labsetup")?.doc
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let t = lab_optics.trace_document(d, parts)
+        let p = lab_draw.page(d, parts, t, lab_core.PageSettings {}, lab_draw.PageOptions { aspect: 1.5 })
+        assert std.text.join(p.texts, "|") == "M1|M2|L1|HWP|PBS|Laser|D1|D2|Demo — Rb-87 beam path|780 nm|Beam width ×10|200 mm"
+        assert (p.size.x / p.size.y - 1.5).abs() < 1e-9 && p.auto_ratio == 5.0
+        // A click on the middle of an optic and on its name finds it; a click beside the page finds nothing.
+        for h in p.hits { if h.label is .Some(b) { assert p.part_at(b.0.lerp(b.1, 0.5)) == .Some(h.node) } }
+        assert p.part_at(p.lo) == .None
+        // Blood's own SVG reader draws it, and the picture is not empty.
+        let picture = svg.render(std.bytes.of_str(p.svg), 300, 200)?
+        let red = 0u64
+        for i in 0..picture.width * picture.height { if picture.pixels[4 * i].to_u64() > picture.pixels[4 * i + 1].to_u64() + 20 { red += 1 } }
+        assert red > 300
+        let thin = lab_draw.page(d, parts, t, lab_core.PageSettings { wide: false }, lab_draw.PageOptions {})
+        assert !thin.svg.contains("Beam width") && thin.svg.contains("<line x1=\"-337.5\"")
+    }
+}
+
+test "every theme and option draws the line with every kind of optic" {
+    provide { std.sys.Host } {
+        let d = lab_file.open("testdata/mixed.labsetup")?.doc
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let t = lab_optics.trace_document(d, parts)
+        for theme in [lab_core.PageTheme.Light, .Dark, .BlackWhite] {
+            let text = lab_draw.top_view_svg(d, parts, t, lab_core.PageSettings { theme, arrows: true, symbols: theme == .Light, labels: theme != .Dark })
+            assert !text.contains("NaN") && !text.contains("inf")
+            let _ = svg.render(std.bytes.of_str(text), 200, 150)?
+        }
+    }
+}
+
+test "a page drawn by hand in LabSetup keeps everything, and its drawing is the same byte for byte" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let p = lab_file.open("testdata/page27.labsetup")?
+        let set = p.doc.drawing()
+        // Every kind of thing is on it.
+        for k in [lab_core.NoteShape.Rect, .Ellipse, .Line, .Symbol, .Beam] { assert set.notes.any({ n => n.shape == k }) }
+        for k in [lab_core.NoteKind.Text, .Arrow, .Dimension] { assert set.notes.any({ n => n.shape == .None && n.kind == k }) }
+        assert set.notes.any({ n => n.group != 0 }) && set.notes.any({ n => n.behind && n.dash && n.fill == .Solid }) && set.pages.len() == 2 && set.parts.any({ e => e.label_dx != 0.0 }) && set.parts.any({ e => e.dy != 0.0 && e.rotation == 90.0 })
+        let t = lab_optics.trace_document(p.doc, parts)
+        let mine = lab_draw.top_view_svg(p.doc, parts, t, set)
+        assert mine == std.sys.Fs.read_text("testdata/cli/page27.symbols.svg")?
+        set.symbols = false
+        assert same_drawing(lab_draw.top_view_svg(p.doc, parts, t, set), std.sys.Fs.read_text("testdata/cli/page27.outline.svg")?, 2.0, true) == ""
+        // Saved and opened again it says the same.
+        let was = p.doc.svg_export.clone()
+        let had = p.doc.drawing()
+        provide { std.sys.MemFs } {
+            p.path = "again.labsetup"
+            lab_file.save(p)?
+            let q = lab_file.open("again.labsetup")?
+            assert q.doc.content_eq(p.doc) && q.doc.drawing() == had && q.doc.svg_export == was
+        }
+    }
+}

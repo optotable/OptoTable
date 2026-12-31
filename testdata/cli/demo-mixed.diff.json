@@ -1,0 +1,804 @@
+{
+  "added": [],
+  "changed": [
+    {
+      "changes": [
+        {
+          "from": "Laser (ECDL, 780 nm)",
+          "key": "name",
+          "to": "generic:laser-head row"
+        },
+        {
+          "from": "Painted { rgb: [58, 64, 74] }",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "beam_m2",
+          "to": "1.3"
+        },
+        {
+          "from": "(default)",
+          "key": "beam_pol_angle_deg",
+          "to": "12"
+        },
+        {
+          "from": "(default)",
+          "key": "beam_waist_mm",
+          "to": "0.35"
+        },
+        {
+          "from": "(default)",
+          "key": "beam_wavelength_nm",
+          "to": "852"
+        }
+      ],
+      "id": 2,
+      "name": "generic:laser-head row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M1 · base",
+          "key": "name",
+          "to": "generic:isolator row"
+        },
+        {
+          "from": "thorlabs:BA1/M",
+          "key": "part",
+          "to": "generic:isolator"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "iso_angle_deg",
+          "to": "10"
+        }
+      ],
+      "id": 3,
+      "name": "generic:isolator row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M1 · post holder",
+          "key": "name",
+          "to": "generic:hwp-1in row"
+        },
+        {
+          "from": "thorlabs:PH40/M",
+          "key": "part",
+          "to": "generic:hwp-1in"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "wp_angle_deg",
+          "to": "17"
+        }
+      ],
+      "id": 4,
+      "name": "generic:hwp-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M1 · post",
+          "key": "name",
+          "to": "generic:lens-1in row"
+        },
+        {
+          "from": "generic:post-12.7-36",
+          "key": "part",
+          "to": "generic:lens-1in"
+        },
+        {
+          "from": "Stainless",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "focal_length_mm",
+          "to": "-150"
+        }
+      ],
+      "id": 5,
+      "name": "generic:lens-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M1 · mount",
+          "key": "name",
+          "to": "generic:pbs-cube-1in row"
+        },
+        {
+          "from": "generic:kinematic-mount-1in",
+          "key": "part",
+          "to": "generic:pbs-cube-1in"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        }
+      ],
+      "id": 6,
+      "name": "generic:pbs-cube-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M1",
+          "key": "name",
+          "to": "generic:qwp-1in row"
+        },
+        {
+          "from": "generic:mirror-1in",
+          "key": "part",
+          "to": "generic:qwp-1in"
+        },
+        {
+          "from": "Mirror",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "wp_angle_deg",
+          "to": "30"
+        }
+      ],
+      "id": 7,
+      "name": "generic:qwp-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M2 · base",
+          "key": "name",
+          "to": "generic:aom row"
+        },
+        {
+          "from": "thorlabs:BA1/M",
+          "key": "part",
+          "to": "generic:aom"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        }
+      ],
+      "id": 8,
+      "name": "generic:aom row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M2 · post holder",
+          "key": "name",
+          "to": "generic:dichroic-1in row"
+        },
+        {
+          "from": "thorlabs:PH40/M",
+          "key": "part",
+          "to": "generic:dichroic-1in"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "dichroic_cutoff_nm",
+          "to": "800"
+        }
+      ],
+      "id": 9,
+      "name": "generic:dichroic-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M2 · post",
+          "key": "name",
+          "to": "generic:polarizer-1in row"
+        },
+        {
+          "from": "generic:post-12.7-36",
+          "key": "part",
+          "to": "generic:polarizer-1in"
+        },
+        {
+          "from": "Stainless",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "pol_angle_deg",
+          "to": "25"
+        }
+      ],
+      "id": 10,
+      "name": "generic:polarizer-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M2 · mount",
+          "key": "name",
+          "to": "generic:bs-cube-1in row"
+        },
+        {
+          "from": "generic:kinematic-mount-1in",
+          "key": "part",
+          "to": "generic:bs-cube-1in"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        },
+        {
+          "from": "(default)",
+          "key": "bs_reflect",
+          "to": "0.3"
+        }
+      ],
+      "id": 11,
+      "name": "generic:bs-cube-1in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "M2",
+          "key": "name",
+          "to": "generic:mirror-2in row"
+        },
+        {
+          "from": "generic:mirror-1in",
+          "key": "part",
+          "to": "generic:mirror-2in"
+        },
+        {
+          "from": "Mirror",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        }
+      ],
+      "id": 12,
+      "name": "generic:mirror-2in row"
+    },
+    {
+      "changes": [
+        {
+          "from": "L1 (f = 100 mm) · base",
+          "key": "name",
+          "to": "thorlabs:PDA36A/M row"
+        },
+        {
+          "from": "thorlabs:BA1/M",
+          "key": "part",
+          "to": "thorlabs:PDA36A/M"
+        },
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [44, 48, 56] }"
+        }
+      ],
+      "id": 13,
+      "name": "thorlabs:PDA36A/M row"
+    }
+  ],
+  "constraints": [],
+  "moved": [
+    {
+      "distance_mm": 46.12357172931167,
+      "from": {
+        "position_mm": [
+          -437.5,
+          -237.5,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 2,
+      "name": "generic:laser-head row",
+      "to": {
+        "position_mm": [
+          -402.43506901908324,
+          -207.53611366373676,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 17.188733853924816
+    },
+    {
+      "distance_mm": 120.37368018085623,
+      "from": {
+        "position_mm": [
+          -137.5,
+          -237.5,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          -135.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 3,
+      "name": "generic:isolator row",
+      "to": {
+        "position_mm": [
+          -163.6009467376818,
+          -133.65606199840187,
+          855.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 62.1887338539247
+    },
+    {
+      "distance_mm": 146.27102996908516,
+      "from": {
+        "position_mm": [
+          -137.5,
+          -237.5,
+          810.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 4,
+      "name": "generic:hwp-1in row",
+      "to": {
+        "position_mm": [
+          -96.72739249888937,
+          -112.9696475321081,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -71.81126614607531,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 71.8112661460753
+    },
+    {
+      "distance_mm": 161.86240398616127,
+      "from": {
+        "position_mm": [
+          -137.5,
+          -237.5,
+          838.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 5,
+      "name": "generic:lens-1in row",
+      "to": {
+        "position_mm": [
+          -58.513932933865135,
+          -101.14883926565452,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 72.81126614607534
+    },
+    {
+      "distance_mm": 214.88661029739092,
+      "from": {
+        "position_mm": [
+          -130.7824855787278,
+          -244.2175144212722,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          135.0,
+          90.0,
+          0.0
+        ]
+      },
+      "id": 6,
+      "name": "generic:pbs-cube-1in row",
+      "to": {
+        "position_mm": [
+          8.359621304927288,
+          -80.46242479936075,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 160.43199462692832
+    },
+    {
+      "distance_mm": 268.0040383577393,
+      "from": {
+        "position_mm": [
+          -137.5,
+          -237.5,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          45.000000000000014,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 7,
+      "name": "generic:qwp-1in row",
+      "to": {
+        "position_mm": [
+          65.67981065246364,
+          -62.73121239968037,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -70.81126614607531,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 115.81126614607531
+    },
+    {
+      "distance_mm": 337.55221818260947,
+      "from": {
+        "position_mm": [
+          -137.5,
+          162.5,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          45.000000000000014,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 8,
+      "name": "generic:aom row",
+      "to": {
+        "position_mm": [
+          123.0,
+          -45.0,
+          855.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 117.81126614607534
+    },
+    {
+      "distance_mm": 410.48914328846547,
+      "from": {
+        "position_mm": [
+          -137.5,
+          162.5,
+          810.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 9,
+      "name": "generic:dichroic-1in row",
+      "to": {
+        "position_mm": [
+          228.08701380381666,
+          -12.492777267252649,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -27.81126614607531,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 27.811266146075262
+    },
+    {
+      "distance_mm": 460.65344513266945,
+      "from": {
+        "position_mm": [
+          -137.5,
+          162.5,
+          838.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 10,
+      "name": "generic:polarizer-1in row",
+      "to": {
+        "position_mm": [
+          294.9605680426091,
+          8.19363719904112,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 72.81126614607534
+    },
+    {
+      "distance_mm": 508.4326710048396,
+      "from": {
+        "position_mm": [
+          -144.2175144212722,
+          169.2175144212722,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -45.00000000000001,
+          90.0,
+          0.0
+        ]
+      },
+      "id": 11,
+      "name": "generic:bs-cube-1in row",
+      "to": {
+        "position_mm": [
+          342.72739249888934,
+          22.969647532108098,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 93.31098165141492
+    },
+    {
+      "distance_mm": 586.1706323871019,
+      "from": {
+        "position_mm": [
+          -137.5,
+          162.5,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -135.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 12,
+      "name": "generic:mirror-2in row",
+      "to": {
+        "position_mm": [
+          438.26104141145,
+          52.521668198242054,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -67.81126614607531,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 67.18873385392467
+    },
+    {
+      "distance_mm": 471.8660067818955,
+      "from": {
+        "position_mm": [
+          62.5,
+          162.5,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          180.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 13,
+      "name": "thorlabs:PDA36A/M row",
+      "to": {
+        "position_mm": [
+          524.2413254327546,
+          79.11848679776261,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          -72.8112661460753,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 107.1887338539247
+    }
+  ],
+  "platforms": [
+    {
+      "detail": "moved 130.97 mm, height +0.00 mm, turned 17.19°",
+      "id": 1,
+      "kind": "moved",
+      "name": "Table A"
+    },
+    {
+      "detail": "Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 120.0 } → Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 150.0 }",
+      "id": 1,
+      "kind": "changed",
+      "name": "Table A"
+    }
+  ],
+  "removed": [
+    {
+      "id": 14,
+      "name": "L1 (f = 100 mm) · post holder",
+      "part": "thorlabs:PH40/M"
+    },
+    {
+      "id": 15,
+      "name": "L1 (f = 100 mm) · post",
+      "part": "generic:post-12.7-36"
+    },
+    {
+      "id": 16,
+      "name": "L1 (f = 100 mm) · mount",
+      "part": "generic:ring-mount-1in"
+    },
+    {
+      "id": 17,
+      "name": "L1 (f = 100 mm)",
+      "part": "generic:lens-1in"
+    },
+    {
+      "id": 18,
+      "name": "HWP · base",
+      "part": "thorlabs:BA1/M"
+    },
+    {
+      "id": 19,
+      "name": "HWP · post holder",
+      "part": "thorlabs:PH40/M"
+    },
+    {
+      "id": 20,
+      "name": "HWP · post",
+      "part": "generic:post-12.7-33"
+    },
+    {
+      "id": 21,
+      "name": "HWP · mount",
+      "part": "generic:ring-mount-1in"
+    },
+    {
+      "id": 22,
+      "name": "HWP",
+      "part": "generic:hwp-1in"
+    },
+    {
+      "id": 23,
+      "name": "PBS · base",
+      "part": "thorlabs:BA1/M"
+    },
+    {
+      "id": 24,
+      "name": "PBS · post holder",
+      "part": "thorlabs:PH40/M"
+    },
+    {
+      "id": 25,
+      "name": "PBS · post",
+      "part": "generic:post-12.7-37"
+    },
+    {
+      "id": 26,
+      "name": "PBS · platform",
+      "part": "generic:prism-platform"
+    },
+    {
+      "id": 27,
+      "name": "PBS",
+      "part": "generic:pbs-cube-1in"
+    },
+    {
+      "id": 28,
+      "name": "D1 (transmitted) · base",
+      "part": "thorlabs:BA1/M"
+    },
+    {
+      "id": 29,
+      "name": "D1 (transmitted) · post holder",
+      "part": "thorlabs:PH40/M"
+    },
+    {
+      "id": 30,
+      "name": "D1 (transmitted) · post",
+      "part": "generic:post-12.7-30"
+    },
+    {
+      "id": 31,
+      "name": "D1 (transmitted)",
+      "part": "thorlabs:PDA36A/M"
+    },
+    {
+      "id": 32,
+      "name": "D2 (reflected) · base",
+      "part": "thorlabs:BA1/M"
+    },
+    {
+      "id": 33,
+      "name": "D2 (reflected) · post holder",
+      "part": "thorlabs:PH40/M"
+    },
+    {
+      "id": 34,
+      "name": "D2 (reflected) · post",
+      "part": "generic:post-12.7-30"
+    },
+    {
+      "id": 35,
+      "name": "D2 (reflected)",
+      "part": "thorlabs:PDA36A/M"
+    }
+  ],
+  "sources": [
+    {
+      "detail": "wavelength_nm 780 → 852; waist_mm 0.5 → 0.35; m2 1 → 1.3; polarization_deg 0 → 12; moved 66.92 mm; turned 17.19°",
+      "id": 2,
+      "kind": "changed",
+      "name": "generic:laser-head row"
+    }
+  ]
+}

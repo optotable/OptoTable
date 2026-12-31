@@ -1,0 +1,9 @@
+Moved (2):
+  7 M1: moved 59.58 mm, (-137.50, -237.50, 875.00) → (-135.38, -239.62, 815.50); turned 90.00°
+  14 L1 (f = 100 mm) · post holder: turned 30.00°
+Platforms (2):
+  1 Table A changed: Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 120.0 } → Table A OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [ExclusionZone { name: "Zone 1", shape: Rect { center: DVec2(200.0, -300.0), size: DVec2(150.0, 100.0) } }, ExclusionZone { name: "Zone 2", shape: Circle { center: DVec2(-400.0, 250.0), radius: 60.0 } }] }) Legs { size: 120.0, inset: 120.0 }
+  36 plate_with_cutout added: 
+Constraints (2):
+  7 M1 added: Mate (offset 12.50 mm, angle 0.00°)
+  14 L1 (f = 100 mm) · post holder added: Concentric (offset 0.00 mm, angle 30.00°)

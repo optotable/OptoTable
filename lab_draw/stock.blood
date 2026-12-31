@@ -1,0 +1,88 @@
+/// What the user has of each part, what it costs, and what must be ordered. It is never part of a project.
+namespace lab_draw
+
+pub const MOST_ON_HAND: u64 = 4294967295
+
+@derive(Copy, Eq)
+pub struct StockEntry { unit_price: Option<f64> = .None, on_hand: u64 = 0 }
+
+/// Entries by the key of their part, sorted by it.
+pub struct StockBook { entries: Vec<(str, StockEntry)> = [] }
+
+pub struct CostSummary { total_cost: f64 = 0.0, order_cost: f64 = 0.0, order_units: u64 = 0, unpriced_rows: u64 = 0 }
+
+priv fn price_ok(p: f64) -> bool { p.is_finite() && p >= 0.0 }
+
+pub fn StockBook.get(b: StockBook, key: str) -> StockEntry { for e in b.entries { if e.0 == key { return e.1 } }; StockEntry {} }
+
+/// Notes a part. An entry that says nothing is taken out.
+pub fn StockBook.set(mut b: StockBook, key: str, e: StockEntry) {
+    b.entries.retain { x => x.0 != key }
+    if e.unit_price.is_none() && e.on_hand == 0 { return }
+    let at: u64 = 0
+    while at < b.entries.len() && b.entries[at].0.cmp(key) == .Less { at += 1 }
+    let _ = try b.entries.insert(at, (key.clone(), e))
+}
+
+/// Whether the text of the file can be read at all.
+pub fn stock_is_whole(text: str) -> bool { if (try std.json.Value.parse(text.replace("\u{feff}", ""))).ok() is .Some(v) { v.is_object() } else { false } }
+
+/// Reads the file. What makes no sense in it is left out.
+pub fn stock_from_json(text: str) -> StockBook {
+    let out = StockBook {}
+    let .Some(v) = (try std.json.Value.parse(text.replace("\u{feff}", ""))).ok() else { return move out }
+    let .Object { keys, .. } = v else { return move out }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let .Some(x) = v.get_view(key) else { continue }
+        let e = StockEntry {}
+        if x.get_view("unit_price") is .Some(p) && p.as_f64() is .Some(n) && price_ok(n) { e.unit_price = .Some(n) }
+        if x.get_view("on_hand") is .Some(p) && p.as_u64() is .Some(n) { e.on_hand = std.num.min(n, MOST_ON_HAND) }
+        out.set(key, e)
+    }
+    move out
+}
+
+pub fn StockBook.to_json(b: StockBook) -> str {
+    let rows = ["${lab_core.json_text(e.0)}:{${if e.1.unit_price is .Some(p) { "\"unit_price\":${lab_core.json_number(p)}," } else { "" }}\"on_hand\":${e.1.on_hand}}" for e in b.entries]
+    let raw = "{${std.text.join(rows, ",")}}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+pub fn to_order(needed: u64, on_hand: u64) -> u64 { if needed > on_hand { needed - on_hand } else { 0 } }
+
+/// What everything costs, and what must still be bought.
+pub fn order_costs(rows: [BomRow], book: StockBook) -> CostSummary {
+    let out = CostSummary {}
+    for r in rows {
+        let e = book.get(r.stock_key())
+        let order = to_order(r.quantity, e.on_hand)
+        out.order_units += order
+        if e.unit_price is .Some(p) {
+            out.total_cost += p * r.quantity.to_f64()
+            out.order_cost += p * order.to_f64()
+        } else { out.unpriced_rows += 1 }
+    }
+    move out
+}
+
+priv fn order_order(a: BomRow, b: BomRow) -> Ordering {
+    for o in [a.vendor.cmp(b.vendor), a.part_number.cmp(b.part_number), a.name.cmp(b.name), a.spec.cmp(b.spec)] { if o != .Equal { return o } }
+    .Equal
+}
+
+/// The parts to order, as CSV for a spreadsheet, sorted by vendor and part number.
+pub fn order_csv(rows: [BomRow], book: StockBook) -> str {
+    let list: Vec<BomRow> = [r.clone() for r in rows if to_order(r.quantity, book.get(r.stock_key()).on_hand) > 0]
+    list.sort_by { a, b => order_order(a, b) }
+    let out = "\u{feff}Vendor,Part number,Name,Spec,Needed,On hand,To order,Unit price,Order cost,URL\r\n"
+    for r in list {
+        let e = book.get(r.stock_key())
+        let order = to_order(r.quantity, e.on_hand)
+        let price = if e.unit_price is .Some(p) { two_digits(p) } else { "" }
+        let cost = if e.unit_price is .Some(p) { two_digits(p * order.to_f64()) } else { "" }
+        out.push(std.text.join([csv_field(x) for x in [r.vendor.clone(), r.part_number.clone(), r.name.clone(), r.spec.clone(), "${r.quantity}", "${e.on_hand}", "$order", price, cost, r.url.clone()]], ","))
+        out.push("\r\n")
+    }
+    move out
+}

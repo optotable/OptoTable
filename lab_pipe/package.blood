@@ -1,0 +1,16 @@
+/// The connection that AI agents and `optotable-cli` use to talk to a running window. It is open to the same user only. On
+/// Linux and macOS it is a Unix socket of Blood's library. That library has no named pipes, so for Windows its functions
+/// are called directly. The one small C file here has nothing to do with the connection: it tells the user of an old
+/// processor why the program does not start, which must happen before any code of Blood runs. Both programs use this package.
+Package {
+    name: "lab_pipe"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Process]
+    deps: [Dep { name: "lab_system", caps: [.Env, .Fs] }]
+    ffi: Ffi {
+        symbols: ["CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "PeekNamedPipe", "WaitNamedPipeW", "CreateFileW", "ReadFile", "WriteFile", "CloseHandle", "GetLastError", "FindFirstFileW", "FindNextFileW", "FindClose", "LocalFree", "lstrcpynW", "GetCurrentProcess", "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSidW", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetSecurityInfo", "GetUserNameW", "GetCurrentProcessId", "GetModuleFileNameW", "geteuid", "getpid"]
+        windows: Link { c_sources: ["old_processor.c"], libs: ["kernel32", "advapi32", "user32"] }
+    }
+}

@@ -1,0 +1,102 @@
+namespace lab_geom
+
+priv const ARC_MAX_SEGMENTS: f64 = 64.0
+priv const MERGE_DISTANCE: f64 = 1e-6
+
+@derive(Copy, Eq)
+pub struct FilletCorner { point: math.DVec2, radius: f64 = 0.0 }
+
+/// What stopped a corner from being rounded.
+@derive(Eq, Show)
+pub enum FilletError {
+    NegativeRadius { corner: u64 }
+    TooLarge { corner: u64, max_radius: f64 }
+    Polygon { why: str }
+}
+
+@derive(Copy)
+priv struct Rounded { p: math.DVec2, u: math.DVec2, v: math.DVec2, theta: f64, radius: f64, t: f64, sharp: bool }
+
+priv fn push_merged(mut out: Vec<math.DVec2>, p: math.DVec2) {
+    if out.len() > 0 && out[out.len() - 1].distance(p) <= MERGE_DISTANCE { return }
+    out.push(p)
+}
+
+/// Rounds each corner with its radius and flattens the arcs so no chord is further than
+/// `tolerance` from its arc. Corners on a straight line, or with radius 0, stay sharp.
+pub fn flatten_fillets(corners: [FilletCorner], tolerance: f64, max_points: u64, limits: PolygonLimits) -> Vec<math.DVec2> fails { FilletError } {
+    let n = corners.len()
+    let pts: Vec<math.DVec2> = [c.point for c in corners]
+    try { validate_simple_polygon(pts, limits)? } catch { PolygonError { text } => fail FilletError.Polygon(text) }
+    for i in 0..n {
+        if corners[i].radius < 0.0 { fail FilletError.NegativeRadius(i) }
+    }
+    let geo: Vec<Rounded> = []
+    for i in 0..n {
+        let p = pts[i]
+        let u = pts[(i + n - 1) % n].sub(p).normalize_or_zero()
+        let v = pts[(i + 1) % n].sub(p).normalize_or_zero()
+        let theta = std.f64.acos(u.dot(v).clamp(-1.0, 1.0))
+        let radius = corners[i].radius
+        let sharp = radius == 0.0 || theta >= std.f64.PI - 1e-9
+        let t: f64 = if sharp { 0.0 } else { radius / std.f64.tan(theta / 2.0) }
+        geo.push(Rounded { p, u, v, theta, radius, t, sharp })
+    }
+    for e in 0..n {
+        let j = (e + 1) % n
+        let length = pts[e].distance(pts[j])
+        let te = geo[e].t
+        let tj = geo[j].t
+        if te + tj <= length + 1e-9 { continue }
+        let pick_j = tj.is_nan() || (!te.is_nan() && tj > te)
+        let corner = if pick_j { j } else { e }
+        let neighbour = if pick_j { te } else { tj }
+        let most = (length - neighbour) * std.f64.tan(geo[corner].theta / 2.0)
+        fail FilletError.TooLarge { corner, max_radius: if most.is_finite() && most > 0.0 { most } else { 0.0 } }
+    }
+    let segments: Vec<f64> = []
+    let arcs: f64 = 0.0
+    let sum: f64 = 0.0
+    for c in geo {
+        if c.sharp {
+            segments.push(0.0)
+            continue
+        }
+        let step = 2.0 * std.f64.acos((1.0 - tolerance / c.radius).clamp(-1.0, 1.0))
+        let wanted = (std.f64.PI - c.theta) / step
+        let s = if wanted.is_finite() { wanted.ceil().clamp(2.0, ARC_MAX_SEGMENTS) } else { ARC_MAX_SEGMENTS }
+        segments.push(s)
+        arcs += 1.0
+        sum += s
+    }
+    let sharp_count = n.to_f64() - arcs
+    if sharp_count + sum + arcs > max_points.to_f64() && arcs > 0.0 {
+        let factor = (max_points.to_f64() - sharp_count - arcs).max(0.0) / sum
+        for s in mut segments { if s > 0.0 { s = (s * factor).floor().max(2.0) } }
+    }
+    let out: Vec<math.DVec2> = []
+    for i in 0..n {
+        let c = geo[i]
+        if c.sharp {
+            push_merged(mut out, c.p)
+            continue
+        }
+        let t1 = c.p.add(c.u.scale(c.t))
+        let t2 = c.p.add(c.v.scale(c.t))
+        let centre = c.p.add(c.u.add(c.v).normalize_or_zero().scale(c.radius / std.f64.sin(c.theta / 2.0)))
+        let a1 = t1.sub(centre)
+        let a2 = t2.sub(centre)
+        let sweep = std.f64.atan2(cross2(a1, a2), a1.dot(a2))
+        push_merged(mut out, t1)
+        for k in 1..segments[i].to_u64() {
+            let sc = std.f64.sin_cos(sweep * k.to_f64() / segments[i])
+            push_merged(mut out, centre.add(math.DVec2.new(sc.1 * a1.x - sc.0 * a1.y, sc.0 * a1.x + sc.1 * a1.y)))
+        }
+        push_merged(mut out, t2)
+    }
+    if out.len() > 1 && out[out.len() - 1].distance(out[0]) <= MERGE_DISTANCE { out.truncate(out.len() - 1) }
+    if first_self_intersection(out) is .Some(hit) {
+        fail FilletError.Polygon("edges ${hit.0 + 1} and ${hit.1 + 1} cross")
+    }
+    move out
+}

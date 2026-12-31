@@ -1,0 +1,107 @@
+/// The colours and text faces of a window: dark, light and high contrast.
+/// The numbers are LabSetup's own (crates/lab-ui/ui/theme.slint and chrome.slint).
+namespace lab_widgets
+
+@derive(Copy, Eq)
+pub enum Mode { Dark, Light, Contrast }
+
+/// The numbers of the four weights of Inter. `FACES` says how heavy each one is.
+pub const REGULAR: u8 = 16
+pub const MEDIUM: u8 = 17
+pub const SEMIBOLD: u8 = 18
+pub const BOLD: u8 = 19
+/// Give each of these to `ui.app.Runner.font(number, file, weight)` before the first picture, with the file of a font.
+pub const FACES: [(u8, u8); 4] = [(REGULAR, 0), (MEDIUM, 1), (SEMIBOLD, 2), (BOLD, 3)]
+/// On Linux: a font with Thai letters. There the toolkit takes what a font lacks from DejaVu Sans alone, which has none.
+/// Windows and macOS find such letters themselves.
+pub const THAI: u8 = 20
+
+/// The font for a text: this one, or the one for Thai when the text needs it.
+pub fn fit(font: ui.Font, text: str) -> ui.Font { if std.os.target() is .Linux && has_thai(text) { let f = font; f.face = THAI; f } else { font } }
+
+fn has_thai(text: str) -> bool {
+    // The letters from U+0E00 to U+0E7F begin with these two bytes.
+    for i in 1..text.len() { if text.byte(i - 1) == 0xE0 && (text.byte(i) == 0xB8 || text.byte(i) == 0xB9) { return true } }
+    false
+}
+
+@derive(Copy)
+pub struct Look {
+    window: ui.Color, dock: ui.Color, chrome: ui.Color, ribbon: ui.Color, hairline: ui.Color
+    control: ui.Color, control_up: ui.Color, control_hover: ui.Color, control_high: ui.Color, tile: ui.Color, thumb: ui.Color, thumb_text: ui.Color
+    text: ui.Color, soft: ui.Color, faint: ui.Color
+    accent: ui.Color, accent_soft: ui.Color, accent_text: ui.Color, on_accent: ui.Color
+    ok: ui.Color, danger: ui.Color, danger_soft: ui.Color, warning: ui.Color
+    field: ui.Color, field_border: ui.Color, scrim: ui.Color, sheet: ui.Color, sheet_border: ui.Color
+    panel: ui.Color, panel_border: ui.Color, toast: ui.Color
+    /// The view cube: a side in the shade, one in the light, and the lines between them.
+    cube_shade: ui.Color, cube_light: ui.Color, cube_line: ui.Color
+    /// Borders are twice as thick in high contrast.
+    line: f32
+    dark: bool
+}
+
+priv fn pick(m: Mode, dark: u32, light: u32, contrast: u32) -> ui.Color { paint(match m { .Dark => dark, .Light => light, .Contrast => contrast }) }
+
+/// A see-through colour of LabSetup as it looks on a panel. The window blends in linear light, which makes
+/// see-through white much brighter than in LabSetup, so the mix is made here.
+priv fn on_panel(m: Mode, dark: u32, light: u32, contrast: u32) -> ui.Color {
+    let top = pick(m, dark, light, contrast)
+    ui.Color.over_srgb(pick(m, 0x16171AFF, 0xF7F7F9FF, 0x000000FF), top.with_alpha(1.0), top.a)
+}
+
+pub fn clear() -> ui.Color { ui.Color.clear() }
+
+pub fn look(m: Mode) -> Look {
+    Look {
+        window: pick(m, 0x0B0C0EFF, 0xF5F5F7FF, 0x000000FF)
+        dock: pick(m, 0x16171AFF, 0xF7F7F9FF, 0x000000FF)
+        chrome: pick(m, 0x121316FF, 0xECECF0FF, 0x000000FF)
+        ribbon: pick(m, 0x1A1B1FFF, 0xF7F7F9FF, 0x000000FF)
+        hairline: on_panel(m, 0xFFFFFF12, 0x0000001A, 0xFFFFFFFF)
+        control: on_panel(m, 0xFFFFFF0F, 0x0000000A, 0x1A1A1AFF)
+        control_hover: on_panel(m, 0xFFFFFF14, 0x00000012, 0x333333FF)
+        control_up: on_panel(m, 0xFFFFFF16, 0x0000000A, 0x1A1A1AFF)
+        control_high: on_panel(m, 0xFFFFFF22, 0x00000018, 0x333333FF)
+        tile: on_panel(m, 0xFFFFFF0A, 0x0000000A, 0x0D0D0DFF)
+        thumb: pick(m, 0x3A3B40FF, 0xD1D1D6FF, 0xFFFFFFFF)
+        thumb_text: pick(m, 0xF5F5F7FF, 0x1D1D1FFF, 0x000000FF)
+        text: pick(m, 0xF5F5F7FF, 0x1D1D1FFF, 0xFFFFFFFF)
+        soft: pick(m, 0xA1A1A6FF, 0x6E6E73FF, 0xFFFFFFFF)
+        faint: pick(m, 0x6E6E73FF, 0xAEAEB2FF, 0xD9D9D9FF)
+        accent: pick(m, 0x0A84FFFF, 0x0A84FFFF, 0xFFD60AFF)
+        accent_soft: on_panel(m, 0x0A84FF33, 0x0A84FF33, 0xFFD60A4D)
+        accent_text: pick(m, 0x5EB0FFFF, 0x0062CCFF, 0xFFD60AFF)
+        on_accent: pick(m, 0xFFFFFFFF, 0xFFFFFFFF, 0x000000FF)
+        ok: pick(m, 0x30D158FF, 0x248A3DFF, 0x30D158FF)
+        danger: pick(m, 0xFF453AFF, 0xD70015FF, 0xFF6961FF)
+        danger_soft: on_panel(m, 0xFF453A26, 0xD7001526, 0xFF69614D)
+        warning: pick(m, 0xFFD60AFF, 0xB25000FF, 0xFFD60AFF)
+        field: on_panel(m, 0xFFFFFF0D, 0x0000000A, 0x000000FF)
+        field_border: on_panel(m, 0xFFFFFF1F, 0x00000026, 0xFFFFFFFF)
+        scrim: pick(m, 0x00000099, 0x00000066, 0x000000CC)
+        sheet: pick(m, 0x232428FF, 0xFFFFFFFF, 0x000000FF)
+        sheet_border: on_panel(m, 0xFFFFFF1A, 0x00000026, 0xFFFFFFFF)
+        panel: pick(m, 0x1A1B1EFF, 0xFFFFFFFF, 0x000000FF)
+        panel_border: on_panel(m, 0xFFFFFF14, 0x0000001A, 0xFFFFFFFF)
+        toast: pick(m, 0x2C2D31FF, 0xFFFFFFFF, 0x000000FF)
+        cube_shade: pick(m, 0x1B1D21FF, 0xBFC3CBFF, 0x000000FF)
+        cube_light: pick(m, 0x484C55FF, 0xFFFFFFFF, 0x000000FF)
+        cube_line: pick(m, 0x5C616CFF, 0xA9AEB8FF, 0xFFFFFFFF)
+        line: if m == .Contrast { 2.0 } else { 1.0 }
+        dark: m != .Light
+    }
+}
+
+/// The colours behind a 3D picture, from the middle to the corners, as stored values from 0 to 255.
+pub fn sky_of(m: Mode) -> [math.Vec3; 3] {
+    if m == .Light { [math.Vec3.new(201.0, 204.0, 209.0), math.Vec3.new(171.0, 174.0, 180.0), math.Vec3.new(143.0, 146.0, 152.0)] }
+    else { [math.Vec3.new(42.0, 45.0, 51.0), math.Vec3.new(22.0, 24.0, 28.0), math.Vec3.new(11.0, 12.0, 14.0)] }
+}
+
+/// Text faces.
+pub fn body() -> ui.Font { ui.Font.sized(13.0, REGULAR) }
+pub fn caption() -> ui.Font { ui.Font.sized(11.0, REGULAR) }
+
+/// A colour from 0xRRGGBBAA.
+pub fn paint(rgba: u32) -> ui.Color { ui.Color.from_rgb(rgba / 256, (rgba % 256).to_f32() / 255.0) }

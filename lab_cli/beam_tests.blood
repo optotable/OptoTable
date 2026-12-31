@@ -1,0 +1,171 @@
+/// Mode files and comparisons equal to those of LabSetup v0.0.27: the same texts, and numbers within 1e-6.
+namespace lab_cli
+
+priv fn told_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("testdata/cli/$name")? }
+priv fn doc_of(name: str) -> lab_core.Document needs { std.sys.Fs } fails { lab_file.FileError } { lab_file.open("testdata/$name.labsetup")?.doc.clone() }
+
+/// Where two JSON texts differ first, or empty.
+priv fn json_differs(a: std.json.Value, b: std.json.Value, at: str) -> str {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return if (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0) { "" } else { "$at: $x and $y" } }
+    match a {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if a.get_view(k) is .Some(x) && b.get_view(k) is .Some(y) { let d = json_differs(x, y, "$at/$k"); if d != "" { return move d } } else { return "$at/$k is missing" }
+            }
+            if a.len() == b.len() { "" } else { "$at has other keys" }
+        }
+        .List { .. } => {
+            if a.len() != b.len() { return "$at: ${a.len()} and ${b.len()} entries" }
+            for i in 0..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) { let d = json_differs(x, y, "$at/$i"); if d != "" { return move d } } }
+            ""
+        }
+        _ => if a.encode() == b.encode() { "" } else { "$at: ${a.encode()} and ${b.encode()}" }
+    }
+}
+
+priv fn texts_differ(a: str, b: str) -> str fails { std.json.Bad } { json_differs(std.json.Value.parse(a)?, std.json.Value.parse(b)?, "") }
+
+test "the modes of a setup are those of v0.0.27" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        for name in ["demo", "mixed", "bench", "beams", "beams.changed"] {
+            let ours = lab_draw.export_modes(doc_of(name)?, parts)
+            assert texts_differ(ours, told_text("$name.modes.json")?)? == ""
+        }
+    }
+}
+
+test "two versions of a project differ as in v0.0.27" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        for p in [("beams", "beams.changed"), ("demo", "mixed"), ("demo", "bench")] {
+            let d = lab_draw.compare(doc_of(p.0)?, doc_of(p.1)?, parts)
+            assert d.to_text() == told_text("${p.0}-${p.1}.diff.txt")?
+            assert texts_differ(d.to_json(), told_text("${p.0}-${p.1}.diff.json")?)? == ""
+        }
+        let same = lab_draw.compare(doc_of("beams")?, doc_of("beams")?, parts)
+        assert same.count() == 0 && same.to_text() == "No differences.\n" && same.touched().len() == 0
+        let d = lab_draw.compare(doc_of("beams")?, doc_of("beams.changed")?, parts)
+        assert d.touched().contains(20) && d.touched().contains(7) && !d.touched().contains(13)
+    }
+}
+
+test "info and list as JSON are LabSetup's, byte for byte, and validate tells the same as in words" {
+    provide { std.sys.Host } {
+        for name in ["demo", "beams"] {
+            let path = "testdata/$name.labsetup"
+            assert run(.Info { path: path.clone(), json: true }).out == told_text("$name.info.json")?
+            assert run(.List { path: path.clone(), json: true }).out == told_text("$name.list.json")?
+            assert run(.Bom { path: path.clone(), out: "" }).out == told_text("$name.bom.txt")?
+            let words = run(.Validate { path: path.clone(), physics: true })
+            let v = run(.Validate { path, physics: true, json: true })
+            let j = std.json.Value.parse(v.out)?
+            assert v.code == words.code && v.err == ""
+            let .Some(list) = j.get_view("problems") else { assert false; return }
+            let told: u64 = 0
+            for l in std.text.lines(words.err) { if l != "" { told += 1 } }
+            assert list.len() == told
+            let .Some(ok) = j.get_view("ok") else { assert false; return }
+            assert ok.as_bool() == .Some(v.code == 0)
+        }
+    }
+}
+
+test "the new commands read their arguments as labsetup-cli does" {
+    assert why(["export-modes", "a"]) == "'export-modes' needs -o <file.json>"
+    assert why(["export-modes"]) == "'export-modes' needs a project file"
+    assert why(["diff"]) == "'diff' needs two project files"
+    assert why(["diff", "a"]) == "'diff' needs a second project file"
+    assert why(["diff", "a", "b", "c"]) == "unexpected argument 'c'"
+    assert why(["bom", "a", "--json"]) == "unknown option '--json' for 'bom'"
+    assert try { parse(["diff", "a", "b", "--json"])? is .Diff { older: a, newer: b, json } && a == "a" && b == "b" && json } catch { _ => false }
+    assert try { parse(["export-modes", "a", "-o", "b"])? is .ExportModes { path, out } && path == "a" && out == "b" } catch { _ => false }
+}
+
+test "a fiber coupler tells how much light goes in" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let d = doc_of("beams")?
+        let t = lab_optics.trace_document(d, parts)
+        let lines = lab_draw.coupling_readout(d, parts, t, 8)
+        assert lines.len() == 1 && lines[0].starts_with("Coupling ") && lines[0].contains(" % into a 1.30 mm fiber mode · best focal length for L1: ")
+        assert lab_draw.coupling_readout(d, parts, t, 17)[0].contains("0.80 mm fiber mode")
+        assert lab_draw.coupling_readout(d, parts, t, 10).len() == 0
+        assert (lab_draw.best_coupling(d, parts, t) ?? 0.0) > 0.0
+        let s = t.segments[0].clone()
+        let .Some(h) = lab_draw.beam_height(d, t, s.start.lerp(s.end, 0.5)) else { assert false; return }
+        assert (h.0 - 75.0).abs() < 1e-6 && h.1 == "Table"
+        assert lab_draw.beam_height(d, t, s.start.add(math.DVec3.new(0.0, 0.0, 500.0))).is_none()
+    }
+}
+
+priv fn js(s: str) -> str { lab_core.json_text(s) }
+priv fn jn(x: f64) -> str { lab_core.json_number(x) }
+priv fn jl(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn optic_text(o: lab_draw.PathOptic) -> str {
+    let kind = if o.kind is .Some(k) { js(std.text.replace(std.text.replace("$k", "PortKind", ""), ".", "")) } else { "null" }
+    "{\"aperture\":${jn(o.aperture)},\"diameter\":${jn(o.diameter)},\"fill\":${jn(o.fill())},\"kind\":$kind,\"label\":${js(o.label)},\"node\":${o.node},\"z\":${jn(o.z)}}"
+}
+
+priv fn row_text(r: lab_draw.PathRow) -> str {
+    let kind = match r.kind { .Source => "source", .Branch => "branch", .Leaf => "end" }
+    let more = if r.kind == .Leaf { ",\"path\":${js(r.key)},\"weak\":${r.weak}" } else { "" }
+    "{\"detail\":${js(r.detail)},\"kind\":\"$kind\",\"level\":${r.level},\"source\":${r.source},\"text\":${js(r.text)}$more}"
+}
+
+/// As v0.0.27 thins the points out: `n` of them and the last.
+priv fn profile_text(v: lab_draw.PathView, n: u64) -> str {
+    let step = (v.points.len().to_f64() / n.to_f64()).max(1.0)
+    let points: Vec<str> = ["[${jn(v.points[(k.to_f64() * step).to_u64()].x)},${jn(v.points[(k.to_f64() * step).to_u64()].y)}]" for k in 0..if n < v.points.len() { n } else { v.points.len() }]
+    let last = v.points[v.points.len() - 1]
+    let end = "[${jn(last.x)},${jn(last.y)}]"
+    if points[points.len() - 1] != end { points.push(move end) }
+    let waists = jl(["{\"w0\":${jn(w.w0)},\"z\":${jn(w.z)},\"zr\":${jn(w.zr)}}" for w in v.waists])
+    let power = jl(["{\"from\":${jn(p.z0)},\"polarization\":${js(p.pol)},\"share\":${jn(p.share)},\"to\":${jn(p.z1)}}" for p in v.power])
+    let stubs = jl(["{\"path\":${js(s.key)},\"text\":${js(s.text)},\"z\":${jn(s.z)}}" for s in v.stubs])
+    let tight = if v.tightest() is .Some(i) { optic_text(v.optics[i]) } else { "null" }
+    "{\"length\":${jn(v.length)},\"optics\":${jl([optic_text(o) for o in v.optics])},\"other_outputs\":$stubs,\"passes\":${jl([jn(z) for z in v.passes])},\"path\":${js(v.key)},\"power\":$power,\"samples\":${jl(points)},\"source\":${v.source},\"tightest\":$tight,\"title\":${js(v.title)},\"waists\":$waists,\"wavelength_nm\":${jn(v.wavelength_nm)}}"
+}
+
+/// A reading along a way together with what the Beam Camera sees there.
+priv fn reading_text(d: lab_core.Document, t: lab_optics.Trace, v: lab_draw.PathView, z: f64) -> str {
+    let .Some(r) = v.reading(t, z) else { return "null" }
+    let .Some(s) = lab_draw.beam_camera(t, r.at) else { return "null" }
+    let .Some(h) = lab_draw.beam_height(d, t, r.at) else { return "null" }
+    let bend = if r.r.is_finite() { jn(r.r) } else { "null" }
+    "{\"at\":[${jn(r.at.x)},${jn(r.at.y)},${jn(r.at.z)}],\"curvature\":$bend,\"diameter\":${jn(2.0 * r.w)},\"distance\":${jn(z)},\"height\":${jn(h.0)},\"on_beam\":true,\"pass\":${r.pass},\"passes\":${s.passes},\"path\":${js(v.key)},\"peak\":${jn(s.peak)},\"power\":${jn(r.share)},\"source\":${s.source},\"table\":${js(h.1)},\"wavelength_nm\":${jn(s.wavelength_nm)},\"z\":${jn(z)}}"
+}
+
+test "the caustic, waists, power and readings of a beam are those of v0.0.27" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let told = std.json.Value.parse(told_text("beam_numbers.json")?)?
+        for name in ["demo", "bench", "beams", "beams.changed"] {
+            let d = doc_of(name)?
+            let t = lab_optics.trace_document(d, parts)
+            let ports = lab_optics.scene(d, parts).ports
+            let views: Vec<lab_draw.PathView> = []
+            for w in lab_draw.beam_paths(t) { if lab_draw.beam_profile(d, t, ports, w) is .Some(v) { views.push(move v) } }
+            let .Some(want) = told.get_view(name) else { assert false; return }
+            let .Some(rows) = want.get_view("paths") else { assert false; return }
+            assert json_differs(std.json.Value.parse(jl([row_text(r) for r in lab_draw.path_rows(d, t, ports, [])]))?, rows, name) == ""
+            let .Some(profiles) = want.get_view("profiles") else { assert false; return }
+            assert profiles.len() == views.len()
+            let .Some(at) = want.get_view("at") else { assert false; return }
+            let ours: Vec<str> = []
+            for i in 0..at.len() {
+                let .Some(a) = at.at_view(i) else { continue }
+                let .Some(zv) = a.get_view("z") else { continue }
+                let .Some(kv) = a.get_view("path") else { continue }
+                for v in views { if v.key == (kv.as_str() ?? "") { ours.push(reading_text(d, t, v, zv.as_f64() ?? 0.0)); break } }
+            }
+            // The two fiber ways of Laser A share a key, and v0.0.27 answers with the first; so do the readings.
+            let texts: Vec<str> = []
+            for v in views { for w in views { if w.key == v.key { texts.push(profile_text(w, 24)); break } } }
+            assert json_differs(std.json.Value.parse(jl(texts))?, profiles, "$name profiles") == ""
+            assert json_differs(std.json.Value.parse(jl(ours))?, at, "$name at") == ""
+        }
+    }
+}

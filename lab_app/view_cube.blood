@@ -1,0 +1,25 @@
+/// The view cube over the 3D view, with its Home button, and the button for the AI's activity.
+namespace lab_app
+
+pub fn over_view(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    let faces = lab_widgets.cube_faces(s.camera.turn, if s.camera.flat { lab_render.STEEPEST } else { s.camera.tilt }, lab_widgets.CUBE.to_f64())
+    // The place under the pointer is lit.
+    let lit: Option<(f64, f64)> = if s.cube is .Some(p) { lab_widgets.cube_hit(faces, p.0, p.1) } else { .None }
+    if !s.split && !s.camera.flat { v.col("cube place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (w - 16.0 - lab_widgets.CUBE).max(0.0), top: 12.0 } }) { mut v =>
+        lab_widgets.view_cube(mut v, t, faces, lit) { e => match e { .Down { x, y } => .CubeDown { x, y }, .Move { x, y } => .CubeMove { x, y }, .Up { x, y } => .CubeUp { x, y }, .Leave => .CubeLeave } }
+        gap(mut v, "gap", 7.0)
+        v.row("home place", ui.Box { w: .Fixed(lab_widgets.CUBE), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+            v.row("home", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), hover_bg: .Some(t.control_high), radius: 13.0, border_w: t.line, border: .Some(t.panel_border) }), w: .Hug, h: .Fixed(26.0), gap: 5.0, align: .Center, justify: .Center, pad: ui.Insets { left: 9.0, right: 11.0 } }) { mut v =>
+                lab_widgets.icon(mut v, "icon", "home", 14.0, t.text)
+                lab_widgets.ink_text(mut v, "label", "Home", 12.0, lab_widgets.SEMIBOLD, t.text)
+            }
+            v.describe_label("Home")
+            lab_widgets.act(mut v, true, false, "", .Run("view.home"))
+        }
+    } }
+    v.col("activity place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (w - 16.0 - 34.0).max(0.0), top: (h - 18.0 - 34.0).max(0.0) } }) { mut v =>
+        v.row("activity", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), hover_bg: .Some(t.control_hover), radius: 8.0, border_w: t.line, border: .Some(t.panel_border) }), w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v => lab_widgets.icon(mut v, "icon", "bug", 20.0, t.text) }
+        v.describe_label("Report a bug")
+        lab_widgets.act(mut v, true, false, "", .Run("bug.report"))
+    }
+}

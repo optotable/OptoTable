@@ -1,0 +1,86 @@
+/// The part box: one part of the project alone in a small panel over the picture, with its own camera.
+namespace lab_app
+
+pub const BOX_W: f32 = 336.0
+pub const BOX_H: f32 = 372.0
+pub const BOX_PICTURE: f32 = 320.0
+/// The place for its pixels; `main` fills it.
+pub const BOX_SLOT: u32 = 3
+const BOX_TURN: f64 = 0.008
+
+pub enum BoxStep {
+    /// Where the title was taken, inside the panel, and where the pointer is in the window.
+    Take(f32, f32)
+    Pull(f32, f32)
+    Turn(f64, f64)
+    Zoom { up: f64, x: f64, y: f64 }
+    Close
+}
+
+pub struct PartBox { node: u64 = 0, scene: lab_view.Scene3, camera: lab_render.Camera, at: (f32, f32), grip: (f32, f32), rev: u64 = 0 }
+
+/// Opens the box for a part of the project.
+pub fn open_part_box(mut s: State, id: u64) {
+    if s.project.doc.node(id).is_none() { return }
+    show(mut s, .Space)
+    let p = s.picture_place()
+    let at = if s.box is .Some(b) { b.at } else { (p.0 + 16.0, p.1 + 16.0) }
+    s.box = .Some(PartBox { node: id, scene: lab_view.Scene3 {}, camera: lab_render.Camera.orbit_view(), at, grip: (0.0, 0.0) })
+    s.fill_box(true)
+}
+
+/// Draws the part in the box again; it closes when the part is gone.
+pub fn State.fill_box(mut s: State, look: bool) {
+    let .Some(b) = std.mem.replace(mut s.box, .None) else { return }
+    let .Some(n) = s.project.doc.node(b.node) else { return }
+    let .Some(d) = s.parts.get(n.part) else { return }
+    let model: Option<u64> = if d.geometry is .Mesh { asset } { s.shelf.models.find_index({ m => m.0 == asset }) } else { .None }
+    b.scene = lab_view.inspect_part(d, n.params, if model is .Some(i) { .Some(s.shelf.models[i].1) } else { .None }, [])
+    if look { b.camera = b.scene.view.portrait() }
+    b.rev += 1
+    s.box = .Some(move b)
+}
+
+pub fn box_step(mut s: State, m: BoxStep) {
+    let .Some(b) = std.mem.replace(mut s.box, .None) else { return }
+    match m {
+        .Take(x, y) => b.grip = (x, y)
+        .Pull(x, y) => b.at = ((x - b.grip.0).clamp(0.0, s.window_w - BOX_W), (y - b.grip.1).clamp(0.0, s.window_h - BOX_H))
+        .Turn(dx, dy) => { b.camera.orbit(-dx * BOX_TURN, dy * BOX_TURN, b.scene.view.lo.lerp(b.scene.view.hi, 0.5)); b.rev += 1 }
+        .Zoom { up, x, y } => { b.camera.zoom(std.f64.exp(up.clamp(-400.0, 400.0) * 0.0025), x, y); b.rev += 1 }
+        .Close => { close_constrain(mut s, true); return }
+    }
+    s.box = .Some(move b)
+}
+
+pub fn part_box(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Some(b) = s.box else { return }
+    if s.shown != .Space { return }
+    v.col("part box place", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Hug, h: .Hug, pad: ui.Insets { left: b.at.0, top: b.at.1 } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 10.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        v.col("part box", ui.Box { style: st, w: .Fixed(BOX_W), h: .Fixed(BOX_H) }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+                v.row("grip", ui.Box { w: .Fixed(BOX_W - 54.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, s.name_of(b.node), ui.Font.sized(13.0, lab_widgets.SEMIBOLD), BOX_W - 60.0), 13.0, lab_widgets.SEMIBOLD, t.text) }
+                v.describe_label("Move the part box")
+                let at = b.at
+                v.on_drag { ev => match ev.kind { .Start => .Some(.Box(.Take(ev.x - at.0, ev.y - at.1))), .Move => .Some(.Box(.Pull(ev.x, ev.y))), _ => .None } }
+                lab_widgets.round_button(mut v, "close", "x", "Close the part box", t, 24.0, 14.0, true, .Box(.Close))
+            }
+            v.row("picture place", ui.Box { w: .Fill, h: .Fixed(BOX_PICTURE), pad: ui.Insets { left: 8.0 } }) { mut v =>
+                v.stack("picture", ui.Box { style: v.style(ui.Style { clip_children: true, radius: 6.0 }), w: .Fixed(BOX_PICTURE), h: .Fixed(BOX_PICTURE) }) { mut v => lab_widgets.slot_image(mut v, "pixels", BOX_PICTURE, BOX_PICTURE, BOX_SLOT); sign_lines(s, mut v, b.camera, BOX_PICTURE, BOX_PICTURE, true) }
+                v.describe_label("The part alone")
+                let last = s.box_last
+                v.on_input { move e =>
+                    match e.kind {
+                        .Down { button: _, clicks: _ } => .Send(.BoxAt(.Some((e.x, e.y))))
+                        .Move => if last is .Some(p) { .Send(.BoxDrag(e.x, e.y, (e.x - p.0).to_f64(), (e.y - p.1).to_f64())) } else if s.joining.is_some() { .Send(.BoxHover(e.x, e.y)) } else { .Pass }
+                        .Up { button: _ } => .Send(.BoxUp(e.x, e.y))
+                        .Cancel => .Send(.BoxAt(.None))
+                        .Wheel { dx: _, dy, precise: _ } => .Send(.Box(.Zoom { up: -dy.to_f64(), x: (e.x / BOX_PICTURE).to_f64() - 0.5, y: 0.5 - (e.y / BOX_PICTURE).to_f64() }))
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+    }
+}

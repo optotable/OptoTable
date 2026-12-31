@@ -1,0 +1,41 @@
+namespace lab_view
+
+const L: Option<Lattice> = .Some(Lattice { origin: math.DVec2 { x: 12.5, y: 12.5 }, pitch: math.DVec2 { x: 25.0, y: 25.0 } })
+priv fn at(x: f64, y: f64) -> math.DVec2 { math.DVec2.new(x, y) }
+priv fn box_at(x: f64, y: f64, w: f64, h: f64) -> Option<lab_core.ZoneShape> { .Some(.Rect { center: at(x, y), size: at(w, h) }) }
+
+test "a drawn zone has its edges between the holes, and Alt leaves them free" {
+    let a = gap_at(L, at(3.0, -4.0))
+    assert a == at(0.0, 0.0)
+    assert reshape_zone(.Draw(a), .None, false, at(96.0, 52.0), L) == box_at(50.0, 25.0, 100.0, 50.0)
+    assert reshape_zone(.Draw(gap_at(.None, at(0.4, 0.0))), .None, false, at(96.2, 52.0), .None) == box_at(48.0, 26.0, 96.0, 52.0)
+    // A drag that has not left the first gap draws nothing yet.
+    assert reshape_zone(.Draw(a), .None, false, at(5.0, 5.0), L) == .None
+}
+
+test "a round zone is around a hole, in steps of half a pitch" {
+    let c = hole_at(L, at(14.0, 10.0))
+    assert c == at(12.5, 12.5)
+    let z = reshape_zone(.Draw(c), .None, true, at(52.5, 12.5), L)
+    assert z == .Some(.Circle { center: c, radius: 37.5 })
+    assert reshape_zone(.Radius, z, true, at(12.5, 14.5), L) == .Some(.Circle { center: c, radius: 12.5 })
+}
+
+test "handles make a zone larger and its body moves it" {
+    let z = box_at(50.0, 25.0, 100.0, 50.0)
+    assert reshape_zone(.Corner(2), z, false, at(148.0, 77.0), L) == box_at(75.0, 37.5, 150.0, 75.0)
+    assert reshape_zone(.Edge(3), z, false, at(-27.0, 999.0), L) == box_at(37.5, 25.0, 125.0, 50.0)
+    assert reshape_zone(.Whole(at(10.0, 10.0)), z, false, at(33.0, 12.0), L) == box_at(75.0, 25.0, 100.0, 50.0)
+    // An edge that is dragged past the other one turns the zone over.
+    assert reshape_zone(.Edge(1), z, false, at(-50.0, 0.0), L) == box_at(-25.0, 25.0, 50.0, 50.0)
+}
+
+test "a press holds the handles of the chosen zone first, then a zone" {
+    let zones: Vec<lab_core.ZoneShape> = [.Rect { center: at(50.0, 25.0), size: at(100.0, 50.0) }, .Circle { center: at(300.0, 0.0), radius: 40.0 }]
+    assert grab_zone(zones, .Some(0), at(101.0, 51.0), 3.0) == .Some((0, .Corner(2)))
+    assert grab_zone(zones, .Some(0), at(50.0, -1.0), 3.0) == .Some((0, .Edge(0)))
+    assert grab_zone(zones, .None, at(101.0, 51.0), 3.0) == .None
+    assert grab_zone(zones, .None, at(310.0, 5.0), 3.0) == .Some((1, .Whole(at(310.0, 5.0))))
+    assert grab_zone(zones, .Some(1), at(340.0, 0.0), 3.0) == .Some((1, .Radius))
+    assert grab_zone(zones, .None, at(200.0, 200.0), 3.0) == .None
+}

@@ -1,0 +1,330 @@
+/// What's New, the question whether there is a newer OptoTable, and its installation. Nothing is asked or fetched before
+/// the user says so or has switched the daily check on, and nothing about the user or the project is sent.
+namespace lab_app
+
+/// Where releases come from. The tests give an address on this PC.
+@derive(Eq)
+pub struct Source {
+    list: str = "https://api.github.com/repos/narongrit1053/OptoTable/releases?per_page=20"
+    /// How the address of an installer begins. Any other one is refused.
+    files: str = "https://github.com/narongrit1053/OptoTable/releases/download/"
+    scheme: str = "https"
+}
+
+pub const HOME: str = "github.com/narongrit1053/OptoTable"
+pub const RELEASE_PAGE: str = "https://github.com/narongrit1053/OptoTable/releases"
+/// A new report. The page is only opened: what is sent is for the person to write.
+pub fn bug_page() -> str { "https://github.com/narongrit1053/OptoTable/issues/new?body=OptoTable%20${lab_system.VERSION}%0A%0AWhat%20happened%3A%0A" }
+/// Seconds between two checks that nobody asked for.
+const DAY_S: u64 = 86400
+/// An installer is never larger than this.
+const MOST_INSTALLER: u64 = 1000000000
+/// A file that only the installer puts beside the program. A copy without it is not updated in place.
+pub const INSTALLED: str = "installed-by-msi.txt"
+pub const INSTALLER: str = "C:\\Windows\\System32\\msiexec.exe"
+
+/// Lines on a sheet: a heading, or words under it.
+@derive(Eq)
+pub struct Page { title: str, lines: Vec<(bool, str)> = [] }
+
+/// A release: its version, its notes, and its installer for Windows. Without an address, a size and a digest that can be
+/// used `file` is empty.
+@derive(Eq)
+pub struct Release { version: str = "", notes: str = "", file: str = "", size: u64 = 0, sha256: str = "" }
+
+@derive(Eq)
+pub enum UpgradeStage { Offered, Fetching, Ready(str), Failed(str) }
+
+/// How far the update is.
+pub struct Upgrade {
+    source: Source = Source {}
+    /// This copy was put here by the installer.
+    installed: bool = false
+    stage: UpgradeStage = .Offered
+    ticket: u64 = 0
+    far: f64 = 0.0
+    words: str = ""
+    /// The installer that the main loop has to start.
+    start: str = ""
+}
+
+/// "v1.2.3" as one number that grows with the version. None for anything else, such as "1.2.3-beta".
+pub fn version_number(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let p = std.text.split(if t.starts_with("v") { t[1..].clone() } else { t }, ".")
+    if p.len() != 3 { return .None }
+    let n: u64 = 0
+    for x in p { let .Some(k) = (try std.num.parse_u64(x)).ok() else { return .None }; if k > 99999 { return .None }; n = n * 100000 + k }
+    .Some(n)
+}
+
+priv fn word_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) && x is .Str(w) { w.clone() } else { "" } }
+
+/// The installer of a release, when everything about it is as it has to be: its address, size and digest.
+priv fn installer_of(r: std.json.Value, from: Source) -> Option<(str, u64, str)> {
+    let .Some(all) = r.get_view("assets") else { return .None }
+    for i in 0..all.len() {
+        let .Some(a) = all.at_view(i) else { continue }
+        if !std.text.lower(word_at(a, "name")).ends_with(".msi") { continue }
+        let url = word_at(a, "browser_download_url")
+        let size = if a.get_view("size") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        let digest = std.text.lower(word_at(a, "digest"))
+        if !good_address(url, from) || size == 0 || size > MOST_INSTALLER || !digest.starts_with("sha256:") || digest.len() != 71 { return .None }
+        let hex = digest[7..].clone()
+        for k in 0..hex.len() { let b = hex.byte(k); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None } }
+        return .Some((url, size, hex))
+    }
+    .None
+}
+
+/// An installer of this repository: nothing in the address leads out of it.
+priv fn good_address(url: str, from: Source) -> bool {
+    if !url.starts_with(from.files) || url.len() == from.files.len() || !std.text.lower(url).ends_with(".msi") { return false }
+    let rest = url[from.files.len()..].clone()
+    for i in 0..rest.len() { let b = rest.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-' || b == '_' || b == '/') { return false } }
+    !rest.contains("..")
+}
+
+/// The newest release that is newer than `current`, with its notes and installer. None when there is none.
+pub fn newer_release(json: str, current: str, from: Source = Source {}) -> Option<Release> fails { lab_import.ImportError } {
+    let .Some(v) = (try std.json.Value.parse(json)).ok() else { fail lab_import.ImportError { text: "GitHub sent an answer that cannot be read." } }
+    if !v.is_array() { fail lab_import.ImportError { text: "GitHub sent an answer that cannot be read." } }
+    let best = version_number(current) ?? 0
+    let out: Option<Release> = .None
+    for i in 0..v.len() {
+        let .Some(r) = v.at_view(i) else { continue }
+        if r.get_view("draft") is .Some(d) && d is .Bool(b) && b { continue }
+        let tag = word_at(r, "tag_name")
+        let .Some(n) = version_number(tag) else { continue }
+        if n <= best { continue }
+        best = n
+        let made = Release { version: if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }, notes: word_at(r, "body") }
+        if installer_of(r, from) is .Some(f) { made.file = f.0.clone(); made.size = f.1; made.sha256 = f.2.clone() }
+        out = .Some(move made)
+    }
+    move out
+}
+
+/// Notes in Markdown as lines: "## x" is a heading and "- x" a point.
+pub fn page_lines(text: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for l in std.text.split(text.replace("\r", ""), "\n") {
+        let t = l.trim().clone()
+        if t == "" || t.starts_with("# ") { continue }
+        let head = t.starts_with("## ")
+        let words = if head { t[3..].clone() } else if t.starts_with("- ") { "• ${t[2..]}" } else { t.clone() }
+        out.push((head, words.replace("*", "").replace("`", "")))
+    }
+    move out
+}
+
+/// What is new, from the list that lies beside the part library.
+pub fn changelog(library: str) -> Page needs { std.sys.Fs } {
+    let title = "What's new in OptoTable ${lab_system.VERSION}"
+    let .Some(text) = (try std.sys.Fs.read_text("$library/CHANGELOG.md")).ok() else { return Page { title, lines: [(false, "The list of changes was not found beside the part library.")] } }
+    Page { title, lines: page_lines(text) }
+}
+
+/// Asks GitHub.
+pub fn ask_release(folder: str, from: Source, stop: || -> bool) -> (Option<Release>, str) needs { std.sys.Fs, std.sys.Process } {
+    let to = "$folder/releases.json"
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let got = try {
+        fetch_from(from.list, to, "", 20000000, from.scheme, false, stop)?
+        let .Some(text) = (try std.sys.Fs.read_text(to)).ok() else { fail lab_import.ImportError { text: "GitHub sent no answer." } }
+        (newer_release(text, lab_system.VERSION, from)?, "")
+    } catch { lab_import.ImportError { text } => (Option<Release>.None, text) }
+    let _ = try std.sys.Fs.remove(to)
+    move got
+}
+
+// ---- the installer ----
+
+/// The place of the installer of a release in the cache folder.
+pub fn installer_file(cache: str, r: Release) -> str { "$cache/updates/OptoTable-${r.version}.msi" }
+
+/// How large a file is now, also while curl writes it: the folder tells that too late.
+priv fn grown(path: str) -> u64 needs { std.sys.Fs } {
+    try { let f = std.sys.Fs.open(path, .Read)?; let n = (try std.sys.Fs.size(f)).ok() ?? 0; std.sys.Fs.close_quiet(move f); n } catch { _ => 0 }
+}
+
+/// Whether a file is the whole installer of a release. One without a size or a digest never is.
+pub fn is_whole(path: str, r: Release) -> bool needs { std.sys.Fs } {
+    if r.size == 0 || r.sha256.len() != 64 || grown(path) != r.size { return false }
+    let .Some(b) = (try std.sys.Fs.read(path)).ok() else { return false }
+    std.enc.hex_str(std.crypto.sha256(b)) == r.sha256
+}
+
+/// Fetches the installer, however long that takes, and gives its path. It grows in a file `.part`, which outlives a
+/// failure, Cancel and the end of the program, so that the next try goes on from there. `tell` hears how much there is.
+pub fn fetch_installer(r: Release, cache: str, from: Source, stop: || -> bool, tell: |u64| -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { lab_import.ImportError } {
+    if r.size == 0 || r.sha256.len() != 64 || !good_address(r.file, from) { fail lab_import.ImportError { text: "The release has no installer that can be checked." } }
+    let path = installer_file(cache, r)
+    if is_whole(path, r) { return path }
+    let part = "$path.part"
+    if (try std.sys.Fs.make_dir_all("$cache/updates")).ok().is_none() { fail lab_import.ImportError { text: "$cache/updates could not be made." } }
+    // Two windows must not write to the same file.
+    let lock = try { std.sys.Fs.try_lock_path(part)? } catch { _ => .None }
+    let .Some(held) = lock else { fail lab_import.ImportError { text: "Another OptoTable window is fetching the update." } }
+    let trouble = try {
+        loop {
+            let start = grown(part)
+            if start >= r.size { break }
+            let why = try { fetch_from(r.file, part, "", r.size, from.scheme, start > 0, { => tell(grown(part)); stop() })?; "" } catch { lab_import.ImportError { text } => text }
+            if why == "" { break }
+            // The server cannot go on in the middle: from the start again.
+            if start > 0 && why.contains("(33)") { std.sys.Fs.remove(part)?; continue }
+            // A connection that broke after it brought something is tried again at once.
+            if grown(part) > start && !stop() { std.sys.Clock.sleep(std.time.seconds(1)); continue }
+            fail lab_import.ImportError { text: if grown(part) > 0 && !stop() { "$why\nThe part that arrived is kept. Try again goes on from there." } else { why } }
+        }
+        if !is_whole(part, r) { let _ = try std.sys.Fs.remove(part); fail lab_import.ImportError { text: "The installer that arrived is damaged and was deleted. Try again fetches it from the start." } }
+        let _ = try std.sys.Fs.remove(path)
+        std.sys.Fs.rename(part, path)?
+        ""
+    } catch { lab_import.ImportError { text } => text, e => "The installer could not be saved: $e" }
+    held.release()
+    let _ = try std.sys.Fs.remove("$cache/updates/.OptoTable-${r.version}.msi.part.lock")
+    if trouble != "" { fail lab_import.ImportError { text: move trouble } }
+    path
+}
+
+priv fn megabytes(b: u64) -> str { std.text.fmt_f64_fixed(b.to_f64() / 1000000.0, 1) }
+
+/// "23.4 of 62.3 MB · 480 KB/s · about 2 min left"; `speed` in bytes for each second.
+pub fn fetching_words(done: u64, all: u64, speed: f64) -> str {
+    let rest = if speed < 1000.0 { "waiting for the connection" } else {
+        let rate = if speed < 1000000.0 { "${std.text.fmt_f64_fixed(speed / 1000.0, 0)} KB/s" } else { "${std.text.fmt_f64_fixed(speed / 1000000.0, 1)} MB/s" }
+        let left = if all > done { std.f64.ceil((all - done).to_f64() / speed / 60.0).to_u64() } else { 0 }
+        if left <= 1 { "$rate · less than a minute left" } else if left < 120 { "$rate · about $left min left" } else { "$rate · about ${(left + 59) / 60} hours left" }
+    }
+    "${megabytes(done)} of ${megabytes(all)} MB · $rest"
+}
+
+/// Starts the installer of Windows, which asks for the rights that it needs and outlives this window. The file is
+/// checked once more: it may have waited here for days. Gives what went wrong, or nothing.
+pub fn start_installer(program: str, path: str, r: Release) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !is_whole(path, r) { return "The installer is not the one of the release any more, so it was not started." }
+    let cmd = std.sys.command(program)
+    cmd.args = ["/i", lab_system.shown(path)]
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    how.stdout = .Null
+    how.stderr = .Null
+    how.detached = true
+    try { let c = std.sys.spawn_io(cmd, how)?; match move c.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child, error: _ }) => child.abort() }; "" } catch { e => "The installer could not be started: $e" }
+}
+
+// ---- in the window ----
+
+/// Begins a check. One that the user asked for tells how it ends.
+pub fn State.check_release(mut s: State, asked: bool) needs { std.sys.Clock } {
+    s.settings.last_check = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    if asked { s.layer = .Page(Page { title: "Checking for updates…" }) }
+    s.jobs.push(.Release { asked, folder: if s.folders.cache == "" { "build" } else { s.folders.cache.clone() }, from: s.upgrade.source.clone() })
+}
+
+pub fn State.take_release(mut s: State, asked: bool, found: Option<Release>, trouble: str) {
+    // A download that runs keeps its release.
+    if found is .Some(f) && f != s.newest && s.upgrade.stage != .Fetching { s.newest = f.clone(); s.upgrade.stage = .Offered }
+    if !asked || !(s.layer is .Page(_)) { return }
+    if trouble != "" { s.layer = .Page(Page { title: "Couldn't check for updates", lines: [(false, trouble.clone())] }); return }
+    if found is .Some(_) { s.show_release() } else { s.layer = .Page(Page { title: "OptoTable ${lab_system.VERSION} is up to date" }) }
+}
+
+pub fn State.show_release(mut s: State) { if s.newest.version != "" { s.layer = .Update } }
+
+/// Whether this copy can fetch and start the installer of the newest release itself.
+pub fn State.can_install(s: State) -> bool { s.upgrade.installed && s.newest.file != "" && s.folders.cache != "" }
+
+/// "Download and install", "Install" and "Try again".
+pub fn State.install_release(mut s: State) {
+    if !s.can_install() { return }
+    if s.upgrade.stage is .Ready(path) { s.upgrade.start = path.clone(); s.layer = .Update; return }
+    s.layer = .Update
+    if s.upgrade.stage == .Fetching { return }
+    s.upgrade.ticket += 1
+    s.upgrade.stage = .Fetching
+    s.upgrade.far = 0.0
+    s.upgrade.words = "Connecting…"
+    s.jobs.push(.Installer { ticket: s.upgrade.ticket, release: s.newest.clone(), cache: s.folders.cache.clone(), from: s.upgrade.source.clone() })
+}
+
+/// "Cancel download": what arrived stays for the next try.
+pub fn State.cancel_release(mut s: State) {
+    s.dead[3] = s.upgrade.ticket
+    s.upgrade.stage = .Offered
+    s.layer = .None
+}
+
+/// The installer is there, or not. It starts at once when the user still looks at the sheet; else it waits.
+pub fn State.take_installer(mut s: State, ticket: u64, path: str, trouble: str) {
+    if ticket != s.upgrade.ticket || s.upgrade.stage != .Fetching { return }
+    s.upgrade.stage = if trouble == "" { .Ready(path.clone()) } else { .Failed(trouble.clone()) }
+    if trouble == "" && s.layer == .Update { s.upgrade.start = path.clone() }
+}
+
+/// Starts the installer that waits, then the window closes with the usual question about unsaved changes.
+pub fn State.run_installer(mut s: State, program: str) needs { std.sys.Fs, std.sys.Process } {
+    let path = std.mem.replace(mut s.upgrade.start, "")
+    let why = start_installer(program, path, s.newest)
+    if why == "" { s.layer = .None; s.filing.follow = "window.close" } else { s.upgrade.stage = .Failed(why); s.layer = .Update }
+}
+
+/// What the button above the picture says about the newer release.
+pub fn State.release_label(s: State) -> str {
+    match s.upgrade.stage {
+        .Offered => "Update to v${s.newest.version}"
+        .Fetching => if s.upgrade.far > 0.0 { "Downloading ${(s.upgrade.far * 100.0).to_u64()}%" } else { "Downloading…" }
+        .Ready(_) => "Install v${s.newest.version}"
+        .Failed(_) => "Update stopped"
+    }
+}
+
+/// After the first picture: What's New once for each version, and the daily check when it is switched on.
+pub fn State.first_steps(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let first = s.settings.last_seen != lab_system.VERSION
+    s.settings.last_seen = lab_system.VERSION
+    if first && s.filing.found.len() == 0 && s.layer == .None { s.layer = .Page(changelog(s.library)) }
+    if s.settings.check_updates && (std.sys.Clock.wall().ns / 1000000000).to_u64() >= s.settings.last_check + DAY_S { s.check_release(false) }
+}
+
+priv fn notes_list(mut v: ui.View<Msg>, t: lab_widgets.Look, title: str, lines: Vec<(bool, str)>) {
+    let high = (v.height() - 200.0).min(520.0)
+    lab_widgets.ink_text(mut v, "title", title, 13.0, lab_widgets.BOLD, t.text)
+    if lines.len() == 0 { return }
+    let all: f32 = 0.0
+    for l in lines { all += std.f32.ceil(v.measure_text(l.1, lab_widgets.body()) / 480.0) * 18.0 + 6.0 }
+    v.scroll("list", ui.Box { h: .Fixed(high.min(all + 12.0)), gap: 6.0 }) { mut v => for i in 0..lines.len() { v.text_box("l$i", lines[i].1, .Fixed(504.0), .Hug, v.style(ui.Style { color: .Some(if lines[i].0 { t.text } else { t.soft }), font: ui.Font.sized(13.0, if lines[i].0 { lab_widgets.BOLD } else { lab_widgets.REGULAR }) })) } }
+}
+
+pub fn page_sheet(mut v: ui.View<Msg>, t: lab_widgets.Look, p: Page) {
+    sheet(mut v, t, 560.0) { mut v =>
+        notes_list(mut v, t, p.title, p.lines)
+        v.row("end", ui.Box { h: .Hug, justify: .End }) { mut v => lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Dismiss) }
+    }
+}
+
+/// The newer release: its notes, how far the download is, and what can be done.
+pub fn update_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let here = s.can_install()
+    let busy = here && s.upgrade.stage == .Fetching
+    let title = "OptoTable ${s.newest.version} is available"
+    let go = "Download and install"
+    let first = if here { "You have ${lab_system.VERSION}. Installing closes OptoTable; save your work first." } else if s.upgrade.installed { "You have ${lab_system.VERSION}. This release has no installer that OptoTable can check, so it is not fetched here. The button opens the page of the releases." } else { "You have ${lab_system.VERSION}. This copy was not put here by the Windows installer, so it does not replace itself. The button opens the page of the releases." }
+    let lines: Vec<(bool, str)> = [(false, first)]
+    if here && s.upgrade.stage is .Ready(_) { title = "OptoTable ${s.newest.version} is ready to install"; go = "Install" }
+    if here && s.upgrade.stage is .Failed(why) { title = "Couldn't install the update"; go = "Try again"; lines = [(false, w.clone()) for w in std.text.split(why, "\n")] } else { for l in page_lines(s.newest.notes) { lines.push(l.clone()) } }
+    sheet(mut v, t, 560.0) { mut v =>
+        notes_list(mut v, t, title, lines)
+        if busy {
+            lab_widgets.ink_text(mut v, "words", s.upgrade.words, 13.0, lab_widgets.REGULAR, t.soft)
+            bar(mut v, "bar", s.upgrade.far, 520.0, t)
+        }
+        v.row("end", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            if busy { lab_widgets.pill(mut v, "cancel", "Cancel download", t, true, 0, .Run("update.cancel")) }
+            lab_widgets.pill(mut v, "close", if busy { "Hide" } else { "Not now" }, t, true, 0, .Dismiss)
+            if !busy { if here { lab_widgets.pill(mut v, "go", go, t, true, 1, .Run("update.install")) } else { lab_widgets.pill(mut v, "go", "Open release page", t, true, 1, .Run("update.page")) } }
+        }
+    }
+}

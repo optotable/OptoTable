@@ -1,0 +1,176 @@
+namespace lab_step
+
+test "a mesh file comes back as it was written" {
+    let m = lab_geom.Mesh { points: [math.DVec3.new(0.0, 0.0, 0.0), math.DVec3.new(2.0, 0.0, 0.0), math.DVec3.new(0.0, 3.0, 0.5)], normals: [math.DVec3.Z, math.DVec3.Z, math.DVec3.Z], corners: [0, 1, 2] }
+    let coat = Coat { color: [0.25, 0.5, 0.75, 1.0], metal: 0.5, rough: 0.25 }
+    let bytes = write_glb([coat], [[(0, m.clone())]])
+    let back = read_glb(bytes, 0)?
+    assert back.len() == 1 && back[0].coat == .Some(coat)
+    assert back[0].mesh.points == m.points && back[0].mesh.normals == m.normals && back[0].mesh.corners == m.corners
+    // A level that is not there gives the last one.
+    assert read_glb(bytes, 5)?.len() == 1
+}
+
+/// Volume, area and the number of edges that do not join two triangles, over all parts together.
+/// Corners at one place count as one.
+fn sizes(parts: [(u64, lab_geom.Mesh)]) -> (f64, f64, u64) {
+    let v: f64 = 0.0
+    let a: f64 = 0.0
+    let place: Map<(i64, i64, i64), u32> = Map.new()
+    let edges: Map<(u32, u32), i32> = Map.new()
+    for p in parts {
+        let m = p.1
+        let ids: Vec<u32> = []
+        for q in m.points {
+            let k = ((q.x * 100000.0).round().to_i64(), (q.y * 100000.0).round().to_i64(), (q.z * 100000.0).round().to_i64())
+            let n = if place.get_view(k) is .Some(x) { x.clone() } else { place.len().to_u32() }
+            let _ = place.insert(k, n)
+            ids.push(n)
+        }
+        for t in 0..m.corners.len() / 3 {
+            let c = [m.corners[3 * t].to_u64(), m.corners[3 * t + 1].to_u64(), m.corners[3 * t + 2].to_u64()]
+            let x = m.points[c[1]].sub(m.points[c[0]]).cross(m.points[c[2]].sub(m.points[c[0]]))
+            a += x.length() / 2.0
+            v += m.points[c[0]].dot(m.points[c[1]].cross(m.points[c[2]])) / 6.0
+            for i in 0..3u64 {
+                let e = (ids[c[i]], ids[c[(i + 1) % 3]])
+                // One way counts up, the other way counts down.
+                let k = if e.0 < e.1 { e } else { (e.1, e.0) }
+                let old = if edges.get_view(k) is .Some(n) { n.clone() } else { 0 }
+                let _ = edges.insert(k, old + (if e.0 < e.1 { 1 } else { -1 }))
+            }
+        }
+    }
+    let open: u64 = 0
+    for n in edges.values_view() { if n != 0 { open += 1 } }
+    (v, a, open)
+}
+
+priv fn sample(name: str, wish: Wish) -> Made needs { std.sys.Fs } fails { std.sys.IoError, StepError } {
+    convert(std.sys.Fs.read("testdata/step/$name.step")?, wish.clone())?
+}
+
+test "shapes from STEP files have the size they should have" {
+    let pi = std.f64.PI
+    provide { std.sys.Host } {
+        let wish = Wish { y_up: false }
+        // Name, volume, area, faces.
+        for w in [
+            ("box", 8000.0f64, 2800.0f64, 6u64),
+            ("tube", pi * 30.0 * 84.0, pi * (2.0 * 84.0 + 60.0 * 14.0), 4),
+            ("cone", pi * 2000.0 / 3.0, pi * (100.0 + 10.0 * (500.0f64).sqrt()), 2),
+            ("cone_quarter", pi * 500.0 / 3.0, pi * (25.0 + 2.5 * (500.0f64).sqrt()) + 200.0, 4),
+            ("balls", 8.0 * pi * 1000.0 / 3.0, 800.0 * pi, 2),
+            ("half_ball", pi * (2000.0 / 3.0 - 45.0), pi * (300.0 + 30.0), 4),
+            ("rings", 1.25 * 2.0 * pi * pi * 500.0, 1.25 * 4.0 * pi * pi * 100.0 + 50.0 * pi, 4),
+            ("slanted", 2000.0 * pi, 400.0 * pi + 100.0 * pi * (1.0 + (2.0f64).sqrt()), 3),
+            ("quarter_rational", 750.0 * pi, 200.0 * pi + 600.0, 5),
+            ("plate_inch", 5.0 * (2300.0 - 54.0 * pi), 2.0 * (2300.0 - 54.0 * pi) + 5.0 * (240.0 + 36.0 * pi), 16),
+            ("hollow", 7000.0, 3000.0, 12),
+            ("assembly", 18000.0, 6600.0, 18),
+        ] {
+            let m = sample(w.0, wish)?
+            let s = sizes(m.parts)
+            assert m.skipped.len() == 0 && m.faces == w.3 && s.2 == 0
+            assert (s.0 / w.1 - 1.0).abs() < 0.005 && (s.1 / w.2 - 1.0).abs() < 0.005
+        }
+    }
+}
+
+test "flat faces are exact and round ones keep to the wish" {
+    provide { std.sys.Host } {
+        assert (sizes(sample("box", Wish {})?.parts).0 - 8000.0).abs() < 1e-6
+        let rough = sample("balls", Wish { fine: Fine { gap: 0.5, turn: 0.4 } })?
+        let fine = sample("balls", Wish { fine: Fine { gap: 0.01, turn: 0.1 } })?
+        assert 4 * rough.triangles() < fine.triangles()
+        // The balls stand at (0, 0) and (30, 0) with a radius of 10.
+        for p in fine.parts[0].1.points {
+            let r = p.length().min(p.sub(math.DVec3.new(30.0, 0.0, 0.0)).length())
+            assert (r - 10.0).abs() < 1e-9
+        }
+    }
+}
+
+test "a wavy top is the same as a pushed curve and as a spline surface" {
+    provide { std.sys.Host } {
+        let a = sizes(sample("wave", Wish {})?.parts)
+        for name in ["wave_surface", "wave_wrong_side"] {
+            let b = sizes(sample(name, Wish {})?.parts)
+            assert b.2 == 0 && (a.0 / b.0 - 1.0).abs() < 0.001 && (a.1 / b.1 - 1.0).abs() < 0.001
+        }
+        assert sizes(sample("vase", Wish {})?.parts).2 == 0
+    }
+}
+
+test "colours, names and the upright turn come along" {
+    provide { std.sys.Host } {
+        let m = sample("box", Wish { y_up: false })?
+        assert m.name == "box" && m.coloured && m.coats.len() == 2
+        assert m.coats.any { c => c.color == [1.0f32, 0.0, 0.0, 1.0] }
+        assert m.bounds() == (math.DVec3.ZERO, math.DVec3.new(40.0, 20.0, 10.0))
+        // y up in the file: height 20 after the turn.
+        assert sample("box", Wish {})?.bounds() == (math.DVec3.new(0.0, -10.0, 0.0), math.DVec3.new(40.0, 0.0, 20.0))
+        let a = sample("assembly", Wish { y_up: false })?
+        assert a.name == "Two blocks" && !a.coloured && a.bounds() == (math.DVec3.new(0.0, 0.0, 0.0), math.DVec3.new(110.0, 60.0, 230.0))
+    }
+}
+
+/// A ball of 100 by 100 pieces, and what is left of it.
+priv fn refused(gap: f64, turn: f64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("testdata/step/box.step")?
+    try { let _ = start(file, Wish { fine: Fine { gap, turn } })?; "" } catch { StepError { text, whole: _ } => text }
+}
+
+test "pieces that are too small, zero, negative or not a number are refused at once" {
+    provide { std.sys.Host } {
+        let nan: f64 = 0.0 / 0.0
+        for g in [0.0f64, -0.05, 1e-9, nan, 1.0 / 0.0] { assert refused(g, 0.1)?.starts_with("The gap must be") }
+        for t in [0.0f64, -0.1, 1e-6, nan, 1.0 / 0.0] { assert refused(0.05, t)?.starts_with("The turn must be") }
+        assert refused(LEAST_GAP, LEAST_TURN)? == "" && refused(0.05, 0.1)? == ""
+    }
+}
+
+test "a mesh is not handed out before every face is done" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("testdata/step/box.step")?
+        let c = start(file, Wish {})?
+        for i in 0..6u64 {
+            let early = try { let _ = c.finish()?; "no refusal" } catch { StepError { text, whole: _ } => text }
+            assert early.contains("$i of 6 faces")
+            assert c.next()?
+        }
+        // The last face is there; asking once more is not needed.
+        assert c.finish()?.triangles() == 12
+    }
+}
+
+test "a coarser ball keeps its size" {
+    let m = lab_geom.Mesh {}
+    for i in 0..101u64 { for j in 0..101u64 {
+        let t = std.f64.sin_cos(std.f64.PI * i.to_f64() / 100.0)
+        let p = std.f64.sin_cos(std.f64.PI * j.to_f64() / 50.0)
+        let n = math.DVec3.new(t.0 * p.1, t.0 * p.0, t.1)
+        m.points.push(n.scale(10.0))
+        m.normals.push(n)
+        if i < 100 && j < 100 { let a = (101 * i + j).to_u32(); for c in [a, a + 101, a + 1, a + 1, a + 101, a + 102] { m.corners.push(c) } }
+    } }
+    for share in [4u64, 20] {
+        let want = m.triangle_count() / share
+        let d = lab_geom.reduce_mesh(m, want)
+        assert d.triangle_count() <= want && d.triangle_count() > want / 2
+        assert lab_geom.reduce_mesh(m, 0).triangle_count() > 0
+        let b = d.bounds()
+        assert b.0.distance(math.DVec3.new(-10.0, -10.0, -10.0)) < 0.2 && b.1.distance(math.DVec3.new(10.0, 10.0, 10.0)) < 0.2
+        for i in 0..d.points.len() { assert d.normals[i].dot(d.points[i]) > 9.0 }
+        assert lab_geom.reduce_mesh(m, want).corners == d.corners
+    }
+}
+
+test "a coarser plate stays flat and keeps its hole" {
+    provide { std.sys.Host } {
+        let made = convert(std.sys.Fs.read("testdata/step/hollow.step")?, Wish { y_up: false })?
+        let l = lab_geom.levels_of(made.parts)
+        assert l.len() == 3 && l[2][0].1.triangle_count() <= l[1][0].1.triangle_count() && l[1][0].1.triangle_count() < l[0][0].1.triangle_count()
+        for x in l { let b = x[0].1.bounds(); let w = made.bounds(); assert b.0.distance(w.0) < 0.05 && b.1.distance(w.1) < 0.05 }
+    }
+}

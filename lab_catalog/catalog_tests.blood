@@ -1,0 +1,41 @@
+namespace lab_catalog
+
+const KM100: str = "id = \"thorlabs:KM100\"\nversion = 1\nvendor = \"Thorlabs\"\npart_number = \"KM100\"\nname = \"Kinematic Mirror Mount, Ø1\\\"\"\ncategory = \"mounts/kinematic\"\ntags = [\"mirror\", \"mount\"]\n[geometry]\nkind = \"parametric\"\ngenerator = \"kinematic_mount\"\nparams = { height = 50.8, note = \"x\", on = true }\n[[connectors]]\nname = \"base_tap\"\nkind = \"thread\"\nspec = \"8-32\"\ngender = \"female\"\nframe = { origin = [0, 0, 0], z = [0, 0, -1], x = [1, 0, 0] }\n[[connectors]]\nname = \"optic_seat\"\nkind = \"optic_bore\"\ndiameter = 25.4\ngender = \"female\"\nframe = { origin = [0, 0, 25.4], z = [0, 1, 0], x = [1, 0, 0] }\n"
+
+test "a part definition is read, and a broken one says why" {
+    let d = parse_part(KM100)?
+    assert d.connectors.len() == 2 && d.connectors[0].kind == .Thread { spec: "8-32", gender: .Female }
+    assert d.geometry is .Parametric { params, .. } && params.number("height") == .Some(50.8) && params.flag_is("on", true)
+    assert (try parse_part("id = ")).ok().is_none()
+    assert (try parse_part("id = \"a\"\nname = \"b\"\ncategory = \"c\"\n")).ok().is_none()
+}
+
+test "a user part replaces the built-in one, and search finds it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/parts/mounts")?
+        std.sys.Fs.make_dir_all("/b/parts/mounts")?
+        std.sys.Fs.write("/a/parts/mounts/km100.toml", std.bytes.of_str(KM100))?
+        std.sys.Fs.write("/a/parts/broken.toml", std.bytes.of_str("id = "))?
+        std.sys.Fs.write("/b/parts/mounts/km100.toml", std.bytes.of_str(KM100.replace("\"Kinematic", "\"User Kinematic")))?
+        let l = load([LibraryDir { path: "/a", origin: .BuiltIn }, LibraryDir { path: "/b", origin: .User }])
+        assert l.warnings.len() == 1 && l.catalog.len() == 1
+        assert l.catalog.origin("thorlabs:KM100") == .Some(.User)
+        assert l.catalog.get("thorlabs:KM100") is .Some(d) && d.name.starts_with("User Kinematic")
+        assert l.catalog.categories() == ["mounts/kinematic"]
+        assert l.catalog.in_category("mounts").len() == 1 && l.catalog.in_category("mount").len() == 0
+        for q in ["km1", "thorlabs mirror", "8-32", "kinematic", "", "lens, km1", "thorlabs lens,kinematic", "km1,", ",", "mount+ø1\"", "+", "km1, +", " + , + "] {
+            assert l.catalog.search(q, 10).len() == 1
+        }
+        for q in ["thorlabs lens", "lens, zzz", "mount+lens", "lens, +", "lens,+"] { assert l.catalog.search(q, 10).len() == 0 }
+    }
+}
+
+test "every part of the library comes back from its text" {
+    provide { std.sys.Host } {
+        let all = load_builtin()
+        assert all.catalog.len() > 20
+        for d in all.catalog.parts.defs { assert parse_part(part_text(d))? == d }
+        let cad = lab_core.PartDef { id: "imported:a\"b", name: "Ü\\n", category: "imported", geometry: .Mesh { asset: "blake3:00" }, meta: [("source", "x")] }
+        assert parse_part(part_text(cad))? == cad
+    }
+}

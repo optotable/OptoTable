@@ -1,0 +1,68 @@
+/// The status bar, and the short messages over the picture.
+namespace lab_app
+
+/// The middle of the status bar.
+pub fn pointed(s: State) -> str {
+    if s.selected() != 0 { let more = s.picked.extra.len(); return "Selected: ${s.name_of(s.selected())}${if more > 0 { " and $more more" } else { "" }}" }
+    // LabSetup names only parts here, not tables.
+    "Nothing selected"
+}
+
+priv fn many(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// "1 table, 2 breadboards, 1 custom platform".
+priv fn platforms_text(d: lab_core.Document) -> str {
+    let kinds: Vec<(lab_core.PlatformKind, str)> = [(.OpticalTable, "table"), (.Breadboard, "breadboard"), (.Custom, "custom platform")]
+    let out: Vec<str> = []
+    for k in kinds { let n: u64 = 0; for p in d.platforms { if p.kind == k.0 { n += 1 } }; if n > 0 { out.push(many(n, k.1)) } }
+    if out.len() == 0 { "0 tables" } else { std.text.join(out, ", ") }
+}
+
+pub fn counts(s: State) -> str { "${platforms_text(s.project.doc)} · ${many(s.project.doc.nodes.len(), "part")} · offline" }
+
+pub fn status_bar(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let wide = v.width()
+    v.stack("status", ui.Box { style: v.style(ui.Style { bg: .Some(t.chrome), clip_children: true }), h: .Fixed(STATUS_H) }) { mut v =>
+        // LabSetup's line runs through the middle of the bar.
+        v.col("line place", ui.Box { pad: ui.Insets { top: 12.0 } }) { mut v => lab_widgets.line_h(mut v, "line", t) }
+        v.row("row", ui.Box { h: .Fixed(STATUS_H), gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.row("state", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(if s.is_changed() { t.warning } else { t.ok }), radius: 3.5 }) })
+                lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, if s.message == "" { "Idle · ${s.frames} frames" } else { s.message.clone() }, lab_widgets.caption(), wide * 0.27), 11.0, lab_widgets.REGULAR, t.soft)
+            }
+            v.spacer("free 1", .Fill, .Fixed(1.0))
+            lab_widgets.ink_text(mut v, "view", if s.halves() { "Split view" } else if s.shown == .Space && s.camera.flat { "Top view" } else { "3D view" }, 11.0, lab_widgets.REGULAR, t.faint)
+            lab_widgets.ink_text(mut v, "part", lab_widgets.cut(mut v, pointed(s), lab_widgets.caption(), wide * 0.25), 11.0, lab_widgets.REGULAR, t.soft)
+            v.spacer("free 2", .Fill, .Fixed(1.0))
+            lab_widgets.ink_text(mut v, "counts", counts(s), 11.0, lab_widgets.REGULAR, t.faint)
+            lab_widgets.ink_text(mut v, "unit", s.unit.name(), 11.0, lab_widgets.REGULAR, t.faint)
+            // As in LabSetup: what draws the 3D view.
+            v.row("card", ui.Box { w: .Fixed(332.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, if s.drawing.card != "" { s.drawing.card.clone() } else { "Processor" }, lab_widgets.caption(), 320.0), 11.0, lab_widgets.REGULAR, t.faint) }
+        }
+    }
+}
+
+/// Results go away by themselves, errors stay until they are closed.
+pub fn toasts(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    if s.toasts.is_empty() { return }
+    let wide = v.width()
+    v.col("toasts", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill, justify: .End, align: .Center, gap: 8.0, pad: ui.Insets { bottom: STATUS_H + 24.0 } }) { mut v =>
+        for i in s.toasts.items() {
+            let bad = i.tone == .Error
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.toast), radius: 18.0, border_w: t.line, border: .Some(if bad { t.danger } else { t.sheet_border }), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4 })
+            v.row("t${i.id}", ui.Box { style: st, w: .Hug, h: .Fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, right: if bad || i.detail != "" { 8.0 } else { 16.0 } } }) { mut v =>
+                lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, i.title, lab_widgets.body(), wide - 160.0), 13.0, lab_widgets.REGULAR, if bad { t.danger } else { t.text })
+                if i.detail == "${s.history.state_id()}" && s.history.can_undo() {
+                    v.row("undo", ui.Box { style: v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.25)), hover_bg: .Some(t.accent.with_alpha(0.4)), radius: 11.0 }), w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "text", "Undo", 13.0, lab_widgets.SEMIBOLD, t.accent) }
+                    v.describe_label("Undo this step")
+                    v.on_click(.Run("edit.undo"))
+                }
+                if bad {
+                    v.row("close", ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.control_hover), radius: 10.0 }), w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => lab_widgets.icon(mut v, "icon", "x", 12.0, t.soft) }
+                    v.describe_label("Close this message")
+                    v.on_click(.Forget(i.id))
+                }
+            }
+        }
+    }
+}

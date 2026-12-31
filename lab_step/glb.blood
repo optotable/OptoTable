@@ -1,0 +1,240 @@
+/// GLB files in the small form that LabSetup stores: triangles with places and directions, one plain
+/// material each, and one scene for each level of detail. Millimetres, +Z up.
+namespace lab_step
+
+/// A surface's look. The colour is linear light, as glTF wants it.
+@derive(Copy, Eq)
+pub struct Coat { color: [f32; 4], metal: f32 = 0.1, rough: f32 = 0.5 }
+
+/// Triangles with one look. No coat when the file gives none.
+pub struct Skin { coat: Option<Coat>, mesh: lab_geom.Mesh }
+
+priv const DEEPEST_NODE: u64 = 64
+
+priv fn wrong(text: str) -> StepError { StepError { text: "The mesh file cannot be read: $text." } }
+
+priv struct Glb { json: std.json.Value, bin: Vec<u8> }
+
+priv fn u32_at(d: [u8], at: u64) -> u64 fails { StepError } {
+    if at + 4 > d.len() { fail wrong("it is cut off") }
+    d[at].to_u64() + d[at + 1].to_u64() * 256 + d[at + 2].to_u64() * 65536 + d[at + 3].to_u64() * 16777216
+}
+
+/// Opens a GLB file.
+priv fn open_glb(d: [u8]) -> Glb fails { StepError } {
+    if d.len() < 20 || d[0] != 'g' || d[1] != 'l' || d[2] != 'T' || d[3] != 'F' { fail wrong("it is not a GLB file") }
+    let n = u32_at(d, 12)?
+    if 20 + n > d.len() { fail wrong("it is cut off") }
+    let text = try { d[20..20 + n].to_str()? } catch { std.Malformed { at: _ } => fail wrong("its description is not text") }
+    let json = try { std.json.Value.parse(text)? } catch { _ => fail wrong("its description is not JSON") }
+    let bin: Vec<u8> = []
+    if d.len() >= 28 + n {
+        let m = u32_at(d, 20 + n)?
+        if 28 + n + m > d.len() { fail wrong("it is cut off") }
+        bin.push_bytes(d[28 + n..28 + n + m])
+    }
+    Glb { json: move json, bin: move bin }
+}
+
+priv fn item(v: std.json.Value, list: str, i: u64) -> std.json.Value fails { StepError } {
+    if v.get_view(list) is .Some(l) && l.at_view(i) is .Some(x) { return x.to_owned() }
+    fail wrong("$list $i is missing")
+}
+priv fn count_of(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) && x.as_u64() is .Some(n) && n < 4294967296 { return .Some(n) }
+    .None
+}
+priv fn numbers(v: std.json.Value, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if v.get_view(key) is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { out.push(n) } } }
+    move out
+}
+
+/// A number that counts something in a list.
+priv fn place_of(x: f64) -> u64 fails { StepError } { if x >= 0.0 && x < 4294967296.0 { x.to_u64() } else { fail wrong("a node in it is not there") } }
+
+priv fn Glb.scene_count(g: Glb) -> u64 { if g.json.get_view("scenes") is .Some(l) { l.len() } else { 0 } }
+
+/// The triangles of a scene, with the moves of its nodes applied.
+priv fn Glb.skins(g: Glb, scene: u64) -> Vec<Skin> fails { StepError } {
+    let out: Vec<Skin> = []
+    let steps: u64 = 0
+    for r in numbers(item(g.json, "scenes", scene)?, "nodes") { g.node(place_of(r)?, math.DMat4.IDENTITY, 0, mut steps, mut out)? }
+    move out
+}
+
+priv fn Glb.node(g: Glb, i: u64, parent: math.DMat4, depth: u64, mut steps: u64, mut out: Vec<Skin>) fails { StepError } {
+    if depth > DEEPEST_NODE { fail wrong("its nodes are nested too deeply") }
+    // A small file can name the same node billions of times.
+    steps += 1
+    if steps > 100000 || out.len() > 20000 { fail wrong("it has too many nodes") }
+    let n = item(g.json, "nodes", i)?
+    let m = numbers(n, "matrix")
+    let own = if m.len() == 16 {
+        math.DMat4.from_cols(math.DVec4.new(m[0], m[1], m[2], m[3]), math.DVec4.new(m[4], m[5], m[6], m[7]), math.DVec4.new(m[8], m[9], m[10], m[11]), math.DVec4.new(m[12], m[13], m[14], m[15]))
+    } else {
+        let t = numbers(n, "translation")
+        let r = numbers(n, "rotation")
+        let s = numbers(n, "scale")
+        math.DMat4.from_scale_rotation_translation(
+            if s.len() == 3 { math.DVec3.new(s[0], s[1], s[2]) } else { math.DVec3.ONE },
+            if r.len() == 4 { math.DQuat.from_xyzw(r[0], r[1], r[2], r[3]) } else { math.DQuat.IDENTITY },
+            if t.len() == 3 { math.DVec3.new(t[0], t[1], t[2]) } else { math.DVec3.ZERO },
+        )
+    }
+    let at = parent.mul(own)
+    if n.get_view("mesh").is_some() {
+        let .Some(k) = count_of(n, "mesh") else { fail wrong("a node names a mesh that is not there") }
+        let mesh = item(g.json, "meshes", k)?
+        let turn = (math.DMat3.from_mat4(at).try_inverse() ?? math.DMat3.IDENTITY).transpose()
+        let count = if mesh.get_view("primitives") is .Some(l) { l.len() } else { 0 }
+        for j in 0..count {
+            let p = item(mesh, "primitives", j)?
+            if (count_of(p, "mode") ?? 4) != 4 { continue }
+            let .Some(a) = p.get_view("attributes") else { continue }
+            let points = g.triples(count_of(a, "POSITION") ?? 99999999)?
+            let normals: Vec<math.DVec3> = if count_of(a, "NORMAL") is .Some(x) { g.triples(x)? } else { Vec.filled(points.len(), math.DVec3.Z) }
+            let corners: Vec<u32> = if count_of(p, "indices") is .Some(x) { g.indices(x)? } else { [q.to_u32() for q in 0..points.len()] }
+            if normals.len() != points.len() || corners.len() % 3 != 0 || (corners.any { c => c.to_u64() >= points.len() }) { fail wrong("its corners do not fit") }
+            let made = lab_geom.Mesh { corners: move corners }
+            for q in points { let w = at.transform_point3(q); if !(w.length() < 1e7) { fail wrong("a place in it is not a number that can be used") }; made.points.push(w) }
+            for q in normals { let w = turn.mul_vec3(q).normalize_or_zero(); made.normals.push(if w.length_sq() > 0.5 { w } else { math.DVec3.Z }) }
+            out.push(Skin { coat: if count_of(p, "material") is .Some(x) { .Some(g.coat(x)?) } else { .None }, mesh: move made })
+        }
+    }
+    for c in numbers(n, "children") { g.node(place_of(c)?, at, depth + 1, mut steps, mut out)? }
+}
+
+priv fn Glb.coat(g: Glb, i: u64) -> Coat fails { StepError } {
+    let m = item(g.json, "materials", i)?
+    // glTF's own values for what is left out look like raw metal. A plain colour reads as satin paint.
+    let c = Coat { color: [1.0, 1.0, 1.0, 1.0] }
+    let .Some(p) = m.get_view("pbrMetallicRoughness") else { return c }
+    let k = numbers(p, "baseColorFactor")
+    for j in 0..4u64 { if j < k.len() { c.color[j] = k[j].to_f32() } }
+    if p.get_view("metallicFactor") is .Some(x) && x.as_f64() is .Some(n) { c.metal = n.to_f32() }
+    if p.get_view("roughnessFactor") is .Some(x) && x.as_f64() is .Some(n) { c.rough = n.to_f32() }
+    c
+}
+
+/// Where the values of an accessor lie: start, distance from one to the next, count.
+priv fn Glb.view(g: Glb, i: u64, sizes: [u64]) -> (u64, u64, u64, u64) fails { StepError } {
+    let a = item(g.json, "accessors", i)?
+    let n = count_of(a, "count") ?? 4294967295
+    let kind = count_of(a, "componentType") ?? 0
+    let size: u64 = match kind { 5126 => 12, 5121 => 1, 5123 => 2, 5125 => 4, _ => 0 }
+    if !(sizes.any { s => s == size }) { fail wrong("it stores numbers in an unknown way") }
+    let v = item(g.json, "bufferViews", count_of(a, "bufferView") ?? 99999999)?
+    let start = (count_of(v, "byteOffset") ?? 0) + (count_of(a, "byteOffset") ?? 0)
+    let step = count_of(v, "byteStride") ?? size
+    if step < size { fail wrong("its values overlap") }
+    // All of these fit into 32 bits, so that this cannot overflow.
+    if n > 0 && start + step * (n - 1) + size > g.bin.len() { fail wrong("its values run past the end") }
+    (start, step, n, size)
+}
+
+priv fn Glb.triples(g: Glb, i: u64) -> Vec<math.DVec3> fails { StepError } {
+    let v = g.view(i, [12])?
+    let out: Vec<math.DVec3> = Vec.with_capacity(v.2)
+    for k in 0..v.2 {
+        let at = v.0 + k * v.1
+        let p = math.DVec3.new(float_at(g.bin, at), float_at(g.bin, at + 4), float_at(g.bin, at + 8))
+        if !p.is_finite() { fail wrong("a place in it is not a number") }
+        out.push(p)
+    }
+    move out
+}
+@inline
+priv fn float_at(d: [u8], at: u64) -> f64 {
+    std.f32.from_bits(d[at].to_u32() + d[at + 1].to_u32() * 256 + d[at + 2].to_u32() * 65536 + d[at + 3].to_u32() * 16777216).to_f64()
+}
+
+priv fn Glb.indices(g: Glb, i: u64) -> Vec<u32> fails { StepError } {
+    let v = g.view(i, [1, 2, 4])?
+    let out: Vec<u32> = Vec.with_capacity(v.2)
+    for k in 0..v.2 {
+        let at = v.0 + k * v.1
+        let x: u32 = 0
+        for j in 0..v.3 { x += g.bin[at + j].to_u32() << (8 * j).to_u32() }
+        out.push(x)
+    }
+    move out
+}
+
+/// The triangles of one level of detail of a stored mesh. A level that is not there gives the last one.
+pub fn read_glb(bytes: [u8], level: u64) -> Vec<Skin> fails { StepError } {
+    let g = open_glb(bytes)?
+    let n = g.scene_count()
+    if n == 0 { fail wrong("it has no scene") }
+    g.skins(if level < n { level } else { n - 1 })?
+}
+
+/// All levels of detail of a stored mesh, finest first. A file from another program has one level, so the
+/// coarser ones are made here.
+pub fn read_levels(bytes: [u8]) -> Vec<Vec<Skin>> fails { StepError } {
+    let g = open_glb(bytes)?
+    let n = g.scene_count()
+    if n == 0 { fail wrong("it has no scene") }
+    let out: Vec<Vec<Skin>> = []
+    for i in 0..if n < 3 { n } else { 3 } { out.push(g.skins(i)?) }
+    if n == 1 {
+        for share in [4u64, 20] {
+            let l: Vec<Skin> = [Skin { coat: k.coat, mesh: lab_geom.reduce_mesh(k.mesh, k.mesh.triangle_count() / share) } for k in out[0]]
+            out.push(move l)
+        }
+    }
+    move out
+}
+
+priv fn pad(mut d: Vec<u8>, with: u8) { while d.len() % 4 != 0 { d.push(with) } }
+priv fn push_f32(mut d: Vec<u8>, x: f64) { d.push_u32_le(x.to_f32().to_bits()) }
+
+/// Writes levels of detail as scenes of one file. Every mesh names its coat by number.
+pub fn write_glb(coats: [Coat], levels: [Vec<(u64, lab_geom.Mesh)>]) -> Vec<u8> {
+    let bin: Vec<u8> = []
+    let views = ""
+    let reads = ""
+    let count: u64 = 0
+    let meshes = ""
+    let nodes = ""
+    let scenes = ""
+    for i in 0..levels.len() {
+        let parts = ""
+        for m in levels[i] {
+            let b = m.1.bounds()
+            let n = m.1.points.len()
+            let comma = if count > 0 { "," } else { "" }
+            let at = bin.len()
+            for p in m.1.points { push_f32(mut bin, p.x); push_f32(mut bin, p.y); push_f32(mut bin, p.z) }
+            let at2 = bin.len()
+            for p in m.1.normals { push_f32(mut bin, p.x); push_f32(mut bin, p.y); push_f32(mut bin, p.z) }
+            let at3 = bin.len()
+            for c in m.1.corners { bin.push_u32_le(c) }
+            views.push("$comma{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${at2 - at},\"target\":34962},{\"buffer\":0,\"byteOffset\":$at2,\"byteLength\":${at3 - at2},\"target\":34962},{\"buffer\":0,\"byteOffset\":$at3,\"byteLength\":${bin.len() - at3},\"target\":34963}")
+            reads.push("$comma{\"bufferView\":$count,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${b.0.x.to_f32()},${b.0.y.to_f32()},${b.0.z.to_f32()}],\"max\":[${b.1.x.to_f32()},${b.1.y.to_f32()},${b.1.z.to_f32()}]},{\"bufferView\":${count + 1},\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":${count + 2},\"componentType\":5125,\"count\":${m.1.corners.len()},\"type\":\"SCALAR\"}")
+            parts.push("${if parts == "" { "" } else { "," }}{\"attributes\":{\"POSITION\":$count,\"NORMAL\":${count + 1}},\"indices\":${count + 2},\"material\":${m.0},\"mode\":4}")
+            count += 3
+        }
+        let comma = if i > 0 { "," } else { "" }
+        meshes.push("$comma{\"name\":\"lod$i\",\"primitives\":[$parts]}")
+        nodes.push("$comma{\"name\":\"lod$i\",\"mesh\":$i}")
+        scenes.push("$comma{\"nodes\":[$i]}")
+    }
+    let looks = ""
+    for c in coats { looks.push("${if looks == "" { "" } else { "," }}{\"pbrMetallicRoughness\":{\"baseColorFactor\":[${c.color[0]},${c.color[1]},${c.color[2]},${c.color[3]}],\"metallicFactor\":${c.metal},\"roughnessFactor\":${c.rough}},\"doubleSided\":false}") }
+    let text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"OptoTable\",\"extras\":{\"labsetup_units\":\"mm\",\"labsetup_up_axis\":\"+Z\"}},\"scene\":0,\"scenes\":[$scenes],\"nodes\":[$nodes],\"meshes\":[$meshes],\"materials\":[$looks],\"accessors\":[$reads],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    let js: Vec<u8> = []
+    js.push_bytes(std.bytes.of_str(text))
+    pad(mut js, ' ')
+    let out: Vec<u8> = Vec.with_capacity(28 + js.len() + bin.len())
+    out.push_bytes(b"glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28 + js.len() + bin.len()).to_u32())
+    out.push_u32_le(js.len().to_u32())
+    out.push_bytes(b"JSON")
+    out.push_bytes(js)
+    out.push_u32_le(bin.len().to_u32())
+    out.push_bytes(b"BIN\0")
+    out.push_bytes(bin)
+    move out
+}

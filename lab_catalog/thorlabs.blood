@@ -1,0 +1,237 @@
+/// The search of the Thorlabs shop: what to ask, how to read the answer, and which pages a full update needs. Nothing
+/// here reaches the network.
+namespace lab_catalog
+
+/// What an update takes from the shop, and what it leaves out.
+pub const SECTIONS: [str; 3] = ["Optomechanical Components", "Fiber", "Optical Elements"]
+const LEFT_OUT: [str; 4] = ["Enclosure Systems", "Instrumentation Shelves", "Optomechanics Kits", "Optomechanics Capabilities"]
+pub const SHOP: str = "https://www.thorlabs.com/graphql"
+/// Parts on one page of the answer, and on the smaller pages after a large one failed.
+pub const PAGE: u64 = 1000
+pub const SMALL_PAGE: u64 = 200
+/// The shop shows no more than this for one question.
+const MOST: u64 = 10000
+
+pub struct ShopPage {
+    total: u64
+    /// Parts in the answer, before any were left out.
+    raw: u64
+    items: Vec<BookItem>
+}
+
+/// The question for one page.
+pub fn shop_question(query: str, offset: u64, page: u64) -> str {
+    let ask = "query($$q:String,$$n:Int,$$a:String){ products(storeId:\"Thorlabs-Website\", cultureName:\"en-US\", query:$$q, first:$$n, after:$$a){ totalCount items { code descriptions { content reviewType } assets { name url group } imgSrc images { url name } } } }"
+    "{\"query\":${lab_core.json_text(ask)},\"variables\":{\"q\":${lab_core.json_text(query)},\"n\":$page,\"a\":\"$offset\"}}"
+}
+
+/// The question for the files of one part.
+pub fn part_question(part: str) -> str {
+    let ask = "{ products(storeId:\"Thorlabs-Website\", cultureName:\"en-US\", query:${lab_core.json_text(part)}, first:5){ items { code assets { name url group } } } }"
+    "{\"query\":${lab_core.json_text(ask)}}"
+}
+
+priv fn words(s: str) -> str {
+    let text = ""
+    let from: u64 = 0
+    let inside = false
+    for i in 0..s.len() {
+        if s.byte(i) == '<' && !inside { text.push(s[from..i]); text.push(" "); inside = true } else if s.byte(i) == '>' && inside { inside = false; from = i + 1 }
+    }
+    if !inside { text.push(s[from..]) }
+    for e in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&"), ("\n", " "), ("\t", " "), ("\r", " ")] { text = text.replace(e.0, e.1) }
+    std.text.join([w.clone() for w in std.text.split(text, " ") if w != ""], " ")
+}
+
+/// The files of a part that are of a kind: by their group, or else by the end of their name.
+priv fn step_of(item: std.json.Value) -> str {
+    let .Some(all) = item.get_view("assets") else { return "" }
+    let second = ""
+    for i in 0..all.len() {
+        let .Some(a) = all.at_view(i) else { continue }
+        if text_at(a, "group") == "Step" { return text_at(a, "url") }
+        let n = std.text.lower(text_at(a, "name"))
+        if second == "" && (n.ends_with(".step") || n.ends_with(".stp")) { second = text_at(a, "url") }
+    }
+    move second
+}
+
+priv fn drawing_of(item: std.json.Value) -> str {
+    let .Some(all) = item.get_view("assets") else { return "" }
+    for i in 0..all.len() {
+        let .Some(a) = all.at_view(i) else { continue }
+        let g = text_at(a, "group")
+        if (g.contains("CAD") || g.contains("Drawing")) && std.text.lower(text_at(a, "name")).ends_with(".pdf") { return text_at(a, "url") }
+    }
+    ""
+}
+
+priv fn is_picture(url: str) -> bool {
+    let p = std.text.lower(std.text.split(std.text.split(url, "?")[0], "#")[0])
+    p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".png") || p.ends_with(".webp")
+}
+
+/// A small picture by its name, or else the main one, or else the first.
+priv fn picture_of(item: std.json.Value) -> str {
+    let first = ""
+    if item.get_view("images") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(a) = all.at_view(i) else { continue }
+            let n = std.text.lower(text_at(a, "name"))
+            if (n.contains("thumb") || n.contains("small")) && is_picture(n) { return text_at(a, "url") }
+            if first == "" && is_picture(text_at(a, "url")) { first = text_at(a, "url") }
+        }
+    }
+    let main = text_at(item, "imgSrc")
+    if is_picture(main) { main } else { first }
+}
+
+priv fn about(item: std.json.Value, kind: str) -> str {
+    let .Some(all) = item.get_view("descriptions") else { return "" }
+    for i in 0..all.len() { if all.at_view(i) is .Some(d) && text_at(d, "reviewType") == kind { return text_at(d, "content") } }
+    ""
+}
+
+/// The path of categories from the top. The shop writes it as pairs of name and link, from the part up.
+priv fn path_of(item: std.json.Value) -> Option<Vec<str>> {
+    let raw = about(item, "Breadcrumb")
+    if raw == "" { return .None }
+    let .Some(v) = (try std.json.Value.parse(raw)).ok() else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    // The last two are "All Products" and the start.
+    if v.len() > 2 { for k in 0..v.len() - 2 { let i = v.len() - 3 - k; if v.at_view(i) is .Some(p) && p.at_view(0) is .Some(n) { out.push(n.as_str() ?? "") } } }
+    .Some(move out)
+}
+
+/// The parts of one answer that belong to a section. Fails when the answer does not look as it used to.
+pub fn read_shop_page(json: [u8], section: str) -> ShopPage fails { StoreError } {
+    let .Some(v) = (try std.json.Value.parse_bytes(json)).ok() else { fail StoreError { text: "the answer is not valid JSON" } }
+    let changed = StoreError { text: "the answer has another shape" }
+    let .Some(data) = v.get_view("data") else { fail changed }
+    let .Some(products) = data.get_view("products") else { fail changed }
+    let .Some(count) = products.get_view("totalCount") else { fail changed }
+    let .Some(total) = count.as_u64() else { fail changed }
+    let .Some(list) = products.get_view("items") else { fail changed }
+    if !list.is_array() { fail changed }
+    let out: Vec<BookItem> = []
+    let paths: u64 = 0
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(path) = path_of(item) else { continue }
+        paths += 1
+        let code = text_at(item, "code")
+        let .Some(at) = path.find_index({ c => c == section }) else { continue }
+        if code == "" || path.any({ c => LEFT_OUT.any({ x => x == c }) }) { continue }
+        let title = words(about(item, "Title"))
+        let family = about(item, "FamilyPageName")
+        let link = about(item, "ItemUrl")
+        out.push(BookItem {
+            vendor: "Thorlabs", part: code.clone(), name: if title == "" { code.clone() } else { title.clone() }, description: if family == "" { title.clone() } else { words("$family: ${about(item, "Title")}") }
+            category: [path[k].clone() for k in at..path.len()], url: "https://www.thorlabs.com${if link == "" { "/item/$code" } else { link }}", step: step_of(item), cad_pdf: drawing_of(item), image: picture_of(item)
+        })
+    }
+    if list.len() > 0 && paths == 0 { fail changed }
+    ShopPage { total, raw: list.len(), items: move out }
+}
+
+/// The link to the STEP file of a part in the answer to `part_question`.
+pub fn step_link(json: [u8], part: str) -> str fails { StoreError } {
+    let .Some(v) = (try std.json.Value.parse_bytes(json)).ok() else { fail StoreError { text: "Thorlabs answered with something unexpected." } }
+    let found = ""
+    let known = false
+    if v.get_view("data") is .Some(d) && d.get_view("products") is .Some(p) && p.get_view("items") is .Some(list) {
+        for i in 0..list.len() {
+            if known { break }
+            if list.at_view(i) is .Some(item) && std.text.lower(text_at(item, "code")) == std.text.lower(part) { known = true; found = step_of(item) }
+        }
+    }
+    if !known { fail StoreError { text: "Thorlabs has no item $part." } }
+    if found == "" { fail StoreError { text: "Thorlabs has no STEP file for $part." } }
+    move found
+}
+
+/// Which page to ask for next: each section by its own name, and when the shop has more than it shows, also each
+/// second level of it.
+pub struct Planner {
+    section: u64 = 0
+    questions: Vec<str> = ["Optomechanical Components"]
+    at: u64 = 0
+    pub offset: u64 = 0
+    total: u64 = 0
+    second: Vec<str> = []
+    known: Vec<(str, str, u64)>
+    pub page: u64 = PAGE
+    pub done: u64 = 0
+}
+
+pub fn Planner.new(known: Vec<(str, str, u64)>) -> Planner { Planner { known: known.clone() } }
+
+/// The section, the question and the offset of the next page; none when all is there.
+pub fn Planner.next(p: Planner) -> Option<(str, str, u64)> {
+    if p.section >= SECTIONS.len() { return .None }
+    .Some((SECTIONS[p.section].clone(), p.questions[p.at].clone(), p.offset))
+}
+
+fn Planner.levels(p: Planner, section: u64) -> Vec<(str, u64)> { [(k.1.clone(), k.2) for k in p.known if section < SECTIONS.len() && k.0 == SECTIONS[section]] }
+
+/// Takes note of the page that `next` asked for.
+pub fn Planner.accept(mut p: Planner, page: ShopPage) {
+    if p.next().is_none() { return }
+    p.done += 1
+    p.total = page.total
+    for i in page.items { if i.category.len() > 1 && !p.second.contains(i.category[1]) { p.second.push(i.category[1].clone()) } }
+    p.offset += page.raw
+    let many = p.at == 0 && page.total > MOST
+    let skip = many && p.levels(p.section).len() > 0
+    if !skip && page.raw > 0 && p.offset < least(page.total, MOST) { return }
+    if many {
+        let own = SECTIONS[p.section].clone()
+        for k in p.levels(p.section) { if !p.second.contains(k.0) { p.second.push(k.0.clone()) } }
+        let more: Vec<str> = [s.clone() for s in p.second if s != own]
+        more.sort()
+        p.questions.append_move(move more)
+    }
+    p.at += 1
+    p.offset = 0
+    p.total = 0
+    if p.at >= p.questions.len() {
+        p.section += 1
+        p.at = 0
+        p.second.clear()
+        p.questions = if p.section < SECTIONS.len() { [SECTIONS[p.section].clone()] } else { [] }
+    }
+}
+
+fn Planner.pages(p: Planner, n: u64) -> u64 { let k = (n + p.page - 1) / p.page; if k == 0 { 1 } else { k } }
+
+fn Planner.guess(p: Planner, section: u64) -> u64 {
+    let all = p.levels(section)
+    let sum: u64 = 0
+    let each: u64 = 1
+    for k in all { sum += k.1; each += p.pages(k.1) }
+    if sum > MOST { each } else { p.pages(sum) }
+}
+
+/// About how many pages are still to ask for. It gets firmer as the answers come.
+pub fn Planner.left(p: Planner) -> u64 {
+    if p.next().is_none() { return 0 }
+    let n: u64 = 0
+    if p.at == 0 && p.total == 0 { n = p.guess(p.section) } else {
+        let all = p.levels(p.section)
+        for q in p.at..p.questions.len() {
+            let size: u64 = 0
+            for k in all { if k.0 == p.questions[q] { size = k.1 } }
+            if q == p.at && p.total > 0 { let end = least(p.total, MOST); n += if end > p.offset { (end - p.offset + p.page - 1) / p.page } else { 0 } } else { n += p.pages(size) }
+        }
+    }
+    for s in p.section + 1..SECTIONS.len() { n += p.guess(s) }
+    n
+}
+
+/// The file that keeps the answer to a question, so that an update can go on where it stopped.
+pub fn page_file(query: str, offset: u64) -> str {
+    let out = ""
+    for i in 0..query.len() { let b = std.text.ascii_lower(query.byte(i)); if std.text.is_ascii_alnum(b) { out.push_byte(b) } else if !out.ends_with("-") { out.push("-") } }
+    "$out-${"000000"[0..6 - least(6, "$offset".len())]}$offset.json"
+}

@@ -1,0 +1,197 @@
+namespace lab_draw
+
+/// An empty page of 800 by 400 on a canvas of 800 by 400: one point is about one millimetre.
+priv struct Desk { g: Diagram, all: Vec<Symbol>, e: Editor }
+
+priv fn desk() -> Desk {
+    let all = symbols()
+    let d = lab_core.new_diagram()
+    let g = diagram(d, lab_core.Parts {}, lab_optics.trace_document(d, lab_core.Parts {}), all)
+    let e = Editor { aspect: 2.0, draft: d.drawing() }
+    e.draw(g, all)
+    Desk { g: move g, all: move all, e: move e }
+}
+
+priv fn Desk.act(mut k: Desk, what: str) -> bool { let r = k.e.action(k.g, k.all, what); k.e.draw(k.g, k.all); r }
+
+/// A drag from one place of the page to another, as the pointer makes it.
+priv fn Desk.pull(mut k: Desk, ax: f64, ay: f64, bx: f64, by: f64) {
+    let a = k.e.on_canvas(math.DVec2.new(ax, ay), 800.0, 400.0)
+    let b = k.e.on_canvas(math.DVec2.new(bx, by), 800.0, 400.0)
+    let _ = k.e.down(k.g, k.all, a.x, a.y, 800.0, 400.0)
+    k.e.draw(k.g, k.all)
+    if a.distance(b) > 0.0 { for f in [0.5f64, 1.0] { let q = a.lerp(b, f); let _ = k.e.move_to(q.x, q.y, 800.0, 400.0); k.e.draw(k.g, k.all) } }
+    let _ = k.e.up(k.g, k.all, b.x, b.y, 800.0, 400.0)
+    k.e.draw(k.g, k.all)
+}
+priv fn Desk.mark(mut k: Desk, tool: str, ax: f64, ay: f64, bx: f64, by: f64) { let _ = k.act("tool:$tool"); k.pull(ax, ay, bx, by) }
+priv fn Desk.last(k: Desk) -> lab_core.PageNote { k.e.draft.notes[k.e.draft.notes.len() - 1].clone() }
+priv fn close(a: math.DVec2, x: f64, y: f64) -> bool { a.distance(math.DVec2.new(x, y)) < 0.01 }
+
+test "every tool draws its own thing, by a drag and by a click" {
+    let k = desk()
+    for t in [("rect", lab_core.NoteShape.Rect), ("ellipse", .Ellipse), ("line", .Line), ("beam", .Beam)] {
+        k.mark(t.0, -200.0, -80.0, -90.0, 30.0)
+        let n = k.last()
+        assert n.shape == t.1 && close(n.a(), -200.0, -80.0) && close(n.b(), -90.0, 30.0) && k.e.tool == "" && k.e.note().is_some()
+        assert k.act("delete") && k.e.draft.notes.len() == 0
+    }
+    k.mark("arrow", 0.0, 0.0, 100.0, 60.0)
+    assert k.last().kind == .Arrow
+    k.mark("dimension", 0.0, 80.0, 134.0, 80.0)
+    assert k.last().kind == .Dimension && k.e.page.svg.contains("134 mm")
+    // A click gives a line around the place, a box that is not square, and a text that wants to be typed.
+    k.mark("text", -50.0, -50.0, -50.0, -50.0)
+    assert k.last().is_text() && k.last().text == "Text" && k.e.new_text
+    k.mark("rect", -200.0, 60.0, -200.0, 60.0)
+    let r = k.last()
+    assert (r.x + r.x2 + 400.0).abs() < 0.01 && ((r.y2 - r.y) / (r.x2 - r.x) - 0.6).abs() < 1e-6
+    k.mark("symbol:cavity", 200.0, 90.0, 200.0, 90.0)
+    assert k.e.draft.notes.len() == 5 && k.last().symbol == "cavity" && close(k.last().a(), 200.0, 90.0)
+    // A tool that nobody knows is no tool, and the same button puts a tool away.
+    assert k.act("tool:rect") && k.e.tool == "rect" && k.act("tool:rect") && k.e.tool == "" && k.act("tool:saw") && k.e.tool == ""
+}
+
+test "Ctrl keeps a box square and a line on steps of 45 degrees, and Shift keeps the middle" {
+    let k = desk()
+    k.e.ctrl = true
+    k.mark("rect", -100.0, -50.0, -20.0, -30.0)
+    assert close(k.last().b(), -20.0, 30.0)
+    k.mark("line", 0.0, 0.0, 100.0, 90.0)
+    assert close(k.last().b(), 95.0, 95.0)
+    k.e.ctrl = false
+    k.e.shift = true
+    k.mark("ellipse", 100.0, 0.0, 140.0, 20.0)
+    assert close(k.last().a(), 60.0, -20.0) && close(k.last().b(), 140.0, 20.0)
+    k.e.ctrl = true
+    k.mark("ellipse", 200.0, 0.0, 240.0, 20.0)
+    assert close(k.last().a(), 160.0, -40.0) && close(k.last().b(), 240.0, 40.0)
+    // Without a key a line jumps onto a step only when it is nearly there, and its end can be pulled again.
+    k.e.ctrl = false
+    k.e.shift = false
+    k.mark("line", -300.0, 100.0, -200.0, 104.0)
+    assert (k.last().y2 - 100.0).abs() < 0.01
+    k.pull(k.last().x2, k.last().y2, -200.0, 60.0)
+    assert close(k.last().b(), -200.0, 60.0) && close(k.last().a(), -300.0, 100.0)
+    k.e.shift = true
+    k.pull(-200.0, 60.0, -210.0, 50.0)
+    assert close(k.last().b(), -210.0, 50.0) && close(k.last().a(), -290.0, 110.0)
+}
+
+test "things are selected by a click, a frame, Ctrl and Shift, and belong to groups" {
+    let k = desk()
+    for x in [-200.0f64, 0.0, 200.0] { k.mark("rect", x - 20.0, -20.0, x + 20.0, 20.0) }
+    // The edge of a box selects it; its empty inside does not.
+    k.pull(0.0, 0.0, 0.0, 0.0)
+    assert k.e.sel.len() == 0
+    k.pull(-200.0, -20.0, -200.0, -20.0)
+    assert k.e.note() == .Some(0)
+    k.e.ctrl = true
+    k.pull(0.0, -20.0, 0.0, -20.0)
+    assert k.e.notes() == [0u64, 1]
+    k.pull(0.0, -20.0, 0.0, -20.0)
+    k.e.ctrl = false
+    assert k.e.notes() == [0u64]
+    // Only what lies wholly in the frame.
+    k.pull(-250.0, -50.0, 10.0, 50.0)
+    assert k.e.notes() == [0u64]
+    k.e.shift = true
+    k.pull(-30.0, -50.0, 250.0, 50.0)
+    k.e.shift = false
+    assert k.e.notes() == [0u64, 1, 2]
+    // A group goes together, and a click in it takes one again.
+    k.pull(-250.0, -50.0, 30.0, 50.0)
+    assert k.act("group") && !k.act("group") && k.e.is_group()
+    let _ = k.act("select-id:0")
+    k.pull(-200.0, -20.0, -200.0, 30.0)
+    assert k.e.notes() == [0u64, 1] && close(k.e.draft.notes[1].a(), -20.0, 30.0) && close(k.e.draft.notes[2].a(), 180.0, -20.0)
+    k.pull(0.0, 30.0, 0.0, 30.0)
+    assert k.e.notes() == [1u64]
+    // A copy of a group is a group of its own.
+    let _ = k.act("select-id:0")
+    k.pull(0.0, 30.0, 0.0, 30.0)
+    assert k.act("note-copy") && k.e.notes() == [3u64, 4] && k.e.draft.notes[3].group == k.e.draft.notes[4].group && k.e.draft.notes[3].group != k.e.draft.notes[0].group
+    assert k.act("ungroup") && !k.act("ungroup") && k.e.draft.notes[3].group == 0 && k.e.draft.notes[0].group != 0
+    assert k.act("select-all") && k.e.sel.len() == 5 && k.act("delete") && k.e.draft.notes.len() == 0
+}
+
+test "a drag moves only after a few pixels, and Escape puts everything back" {
+    let k = desk()
+    k.mark("rect", -20.0, -20.0, 20.0, 20.0)
+    let was = k.last()
+    k.pull(0.0, -20.0, 2.0, -19.0)
+    assert k.last() == was
+    k.pull(0.0, -20.0, 30.0, 10.0)
+    assert close(k.last().a(), 10.0, 10.0)
+    assert k.act("move:-1,10") && close(k.last().a(), 9.0, 20.0) && !k.act("move:a,b")
+    let a = k.e.on_canvas(math.DVec2.new(30.0, 20.0), 800.0, 400.0)
+    let saved = k.e.settings()
+    let _ = k.e.down(k.g, k.all, a.x, a.y, 800.0, 400.0)
+    let _ = k.e.move_to(a.x + 90.0, a.y, 800.0, 400.0)
+    assert k.e.settings() != saved && k.e.busy()
+    k.e.let_go()
+    k.e.reload(k.g, saved.clone())
+    assert k.e.settings() == saved && !k.e.busy()
+}
+
+test "beams go on from each other, and their shape follows the buttons" {
+    let k = desk()
+    k.mark("beam", -200.0, 0.0, 0.0, 0.0)
+    assert k.act("note-style:d2:3") && k.act("note-style:nm:532") && k.last().d2 == 3.0
+    // The next one starts at the end of the first, as wide and of the same colour.
+    k.mark("beam", 4.0, 3.0, 0.0, 120.0)
+    let n = k.last()
+    assert close(n.a(), 0.0, 0.0) && n.d1 == 3.0 && n.d2 == 3.0 && n.wavelength == 532.0 && close(n.b(), 0.0, 120.0)
+    assert k.act("note-style:d1:10") && k.act("note-style:profile:converging") && k.last().d1 == 10.0 && k.last().d2 == 2.0
+    assert k.act("note-style:profile:diverging") && k.last().d1 == 2.0 && k.last().d2 == 10.0
+    assert k.act("note-style:profile:focus") && k.last().focus == .Some(0.5) && k.last().focus_d == 1.25
+    assert k.act("note-style:focus:25") && k.last().focus == .Some(0.25) && k.act("note-style:profile:parallel") && k.last().focus.is_none() && k.last().d1 == k.last().d2
+    assert !k.act("note-style:nm:red") && k.act("note-style:nm:1") && k.last().wavelength == 100.0
+}
+
+test "colours, lines, order and turning belong to what is selected" {
+    let k = desk()
+    k.mark("rect", -60.0, -20.0, 20.0, 20.0)
+    assert k.act("note-style:color:#AB12cd") && k.last().color == "#ab12cd" && !k.act("note-style:color:red") && !k.act("note-style:color:#12345\"")
+    assert k.act("note-style:fill:solid") && k.act("note-style:width:99") && k.last().width == 10.0 && k.act("note-style:dash") && k.last().dash
+    assert k.e.page.svg.contains("stroke-dasharray") && k.act("order:behind") && k.last().behind && k.act("order:front") && !k.last().behind
+    // A box alone does not turn, a symbol does; both together turn about their middle.
+    assert !k.act("rotate:90")
+    k.mark("symbol:cavity", 100.0, 0.0, 100.0, 0.0)
+    assert k.act("rotate:90") && k.last().rotation == 90.0 && k.act("rot:-30°") && k.last().rotation == 330.0 && k.act("flip") && k.last().flip
+    assert k.act("rot:0") && k.act("select-all") && k.act("rotate:90")
+    assert k.last().rotation == 90.0 && close(k.last().a(), 20.0, 80.0)
+    for _ in 0..3 { assert k.act("rotate:90") }
+    assert close(k.last().a(), 100.0, 0.0) && close(k.e.draft.notes[0].a(), -60.0, -20.0)
+    assert !k.act("rot:45") && !k.act("nothing")
+}
+
+test "pages are added, named, framed and deleted" {
+    let k = desk()
+    assert !k.act("page:delete") && k.act("page:add") && k.e.draft.pages.len() == 2 && k.e.draft.page == 1 && k.e.draft.pages[1].name == "Page 2"
+    assert k.act("page:rename: Table B ") && k.e.draft.pages[1].name == "Table B" && !k.act("page:rename: ")
+    assert k.act("page:scale:5") && k.e.draft.pages[1].scale == 5.0 && k.act("page:area") && k.e.draft.pages[1].area.is_some() && k.act("page:fit") && k.e.draft.pages[1].area.is_none()
+    assert k.act("page:select:0") && k.e.draft.page == 0 && !k.act("page:select:7") && k.act("page:delete") && k.e.draft.pages[0].name == "Table B"
+    assert k.act("zoom:in") && k.e.zoom == 2.0 && k.act("page:select:0") && k.e.zoom == 1.0
+}
+
+test "the right button gives the menu of what is there" {
+    let k = desk()
+    let c = k.e.on_canvas(math.DVec2.new(300.0, 100.0), 800.0, 400.0)
+    k.e.pan_down(c.x, c.y, 800.0, 400.0)
+    assert k.e.menu_at(k.g, k.all, c.x, c.y, 800.0, 400.0)
+    assert [r.1.clone() for r in k.e.menu()] == ["Select all", "", "Add text", "Add rectangle", "Add ellipse", "Add line", "Add beam", "", "Fit the page", "Export…"]
+    k.mark("rect", -20.0, -20.0, 20.0, 20.0)
+    let _ = k.act("select-id:0")
+    let a = k.e.on_canvas(math.DVec2.new(0.0, -20.0), 800.0, 400.0)
+    k.e.pan_down(a.x, a.y, 800.0, 400.0)
+    assert k.e.menu_at(k.g, k.all, a.x, a.y, 800.0, 400.0) && k.e.note() == .Some(0)
+    assert [r.1.clone() for r in k.e.menu()] == ["Edit text", "Duplicate", "", "Send behind the parts", "Delete"]
+    // Pulled along with the right button, it moves a zoomed page and opens no menu.
+    let _ = k.act("zoom:in")
+    let was = k.e.page.lo
+    k.e.pan_down(400.0, 200.0, 800.0, 400.0)
+    assert k.e.move_to(440.0, 200.0, 800.0, 400.0) && !k.e.menu_at(k.g, k.all, 440.0, 200.0, 800.0, 400.0)
+    k.e.draw(k.g, k.all)
+    assert k.e.page.lo.x < was.x - 10.0
+}

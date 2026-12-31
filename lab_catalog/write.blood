@@ -1,0 +1,46 @@
+/// Part definitions as text, in LabSetup's TOML format.
+namespace lab_catalog
+
+priv fn q(s: str) -> str { toml.format_toml_string(s) }
+priv fn p3(p: math.DVec3) -> str { "[${p.x}, ${p.y}, ${p.z}]" }
+priv fn frame_text(f: lab_core.Frame) -> str { "frame = { origin = ${p3(f.origin)}, z = ${p3(f.z)}, x = ${p3(f.x)} }\n" }
+priv fn gender_text(g: lab_core.Gender) -> str { if g == .Male { "gender = \"male\"\n" } else { "gender = \"female\"\n" } }
+
+/// The text of a part definition; `parse_part` reads it back.
+pub fn part_text(d: lab_core.PartDef) -> str {
+    let out = "id = ${q(d.id)}\nversion = ${d.version}\nvendor = ${q(d.vendor)}\npart_number = ${q(d.part_number)}\nname = ${q(d.name)}\ncategory = ${q(d.category)}\ntags = ["
+    for i in 0..d.tags.len() { out.push("${if i > 0 { ", " } else { "" }}${q(d.tags[i])}") }
+    out.push("]\n\n[geometry]\n")
+    match d.geometry {
+        .Mesh { asset } => out.push("kind = \"mesh\"\nasset = ${q(asset)}\n")
+        .Parametric { generator, params } => {
+            out.push("kind = \"parametric\"\ngenerator = ${q(generator)}\n\n[geometry.params]\n")
+            for p in params.items { out.push("${q(p.key)} = ${match p.value { .Number(n) => "$n", .Text(s) => q(s), .Flag(b) => "$b" }}\n") }
+        }
+    }
+    for c in d.connectors {
+        out.push("\n[[connectors]]\nname = ${q(c.name)}\n")
+        match c.kind {
+            .Thread { spec, gender } => out.push("kind = \"thread\"\nspec = ${q(spec)}\n${gender_text(gender)}")
+            .Bore { diameter, gender, lo, hi, has_range } => out.push("kind = \"bore\"\ndiameter = $diameter\n${gender_text(gender)}${if has_range { "range = [$lo, $hi]\n" } else { "" }}")
+            .OpticBore { diameter, gender } => out.push("kind = \"optic_bore\"\ndiameter = $diameter\n${gender_text(gender)}")
+            .HoleGridSeat => out.push("kind = \"hole_grid_seat\"\n")
+            .CageRod { spacing, gender } => out.push("kind = \"cage_rod\"\nspacing = $spacing\n${gender_text(gender)}")
+            .LensTube { thread, gender } => out.push("kind = \"lens_tube\"\nthread = ${q(thread)}\n${gender_text(gender)}")
+        }
+        out.push(frame_text(c.frame))
+    }
+    for p in d.optical_ports {
+        out.push("\n[[optical_ports]]\nname = ${q(p.name)}\nkind = ${q(p.kind)}\n")
+        if p.clear_aperture is .Some(a) { out.push("clear_aperture = $a\n") }
+        out.push(frame_text(p.frame))
+    }
+    for f in d.features {
+        match f {
+            .Plane { origin, normal } => out.push("\n[[features]]\ntype = \"plane\"\norigin = ${p3(origin)}\nnormal = ${p3(normal)}\n")
+            .Axis { origin, dir, radius, hole } => out.push("\n[[features]]\ntype = \"axis\"\norigin = ${p3(origin)}\ndir = ${p3(dir)}\nradius = $radius\nhole = $hole\n")
+        }
+    }
+    if d.meta.len() > 0 { out.push("\n[meta]\n"); for m in d.meta { out.push("${q(m.0)} = ${q(m.1)}\n") } }
+    move out
+}

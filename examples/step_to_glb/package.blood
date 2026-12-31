@@ -1,0 +1,9 @@
+Package {
+    name: "step_to_glb"
+    version: "0.1.0"
+    entry: "step_to_glb.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "lab_step", source: .Path { path: "../../lab_step" } }
+    ]
+}

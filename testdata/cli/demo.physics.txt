@@ -1,0 +1,23 @@
+testdata/demo.labsetup: Not attached (note): D1 (transmitted) is not attached to anything
+testdata/demo.labsetup: Not attached (note): D1 (transmitted) · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): D1 (transmitted) · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): D2 (reflected) is not attached to anything
+testdata/demo.labsetup: Not attached (note): D2 (reflected) · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): D2 (reflected) · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): HWP is not attached to anything
+testdata/demo.labsetup: Not attached (note): HWP · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): HWP · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): L1 (f = 100 mm) is not attached to anything
+testdata/demo.labsetup: Not attached (note): L1 (f = 100 mm) · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): L1 (f = 100 mm) · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): Laser (ECDL, 780 nm) is not attached to anything
+testdata/demo.labsetup: Not attached (note): M1 is not attached to anything
+testdata/demo.labsetup: Not attached (note): M1 · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): M1 · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): M2 is not attached to anything
+testdata/demo.labsetup: Not attached (note): M2 · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): M2 · post holder is not attached to anything
+testdata/demo.labsetup: Not attached (note): PBS is not attached to anything
+testdata/demo.labsetup: Not attached (note): PBS · base is not attached to anything
+testdata/demo.labsetup: Not attached (note): PBS · post holder is not attached to anything
+testdata/demo.labsetup: ok

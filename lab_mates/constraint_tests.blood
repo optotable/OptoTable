@@ -1,0 +1,150 @@
+/// LabSetup's own tests for constraints and joints, with its expected values.
+namespace lab_mates
+
+priv fn at3(x: f64, y: f64, z: f64) -> math.DVec3 { math.DVec3.new(x, y, z) }
+priv fn axis_at(o: math.DVec3) -> lab_core.Feature { .Axis { origin: o, dir: UP, radius: 6.35, hole: false } }
+priv fn held(kind: lab_core.ConstraintKind, child: lab_core.Feature, parent: lab_core.Feature, offset: f64) -> lab_core.Constraint { lab_core.Constraint { kind, child, parent, offset } }
+/// The axis of a post at its own origin, and the bore of a holder at (10, 5).
+fn in_bore() -> lab_core.Constraint { held(.Concentric, axis_at(ZERO3), axis_at(at3(10.0, 5.0, 0.0)), 0.0) }
+fn on_bottom(offset: f64) -> lab_core.Constraint { held(.Mate, .Plane { origin: ZERO3, normal: at3(0.0, 0.0, -1.0) }, .Plane { origin: at3(10.0, 5.0, 0.0), normal: UP }, offset) }
+/// The left face of the part on an upright face at x = 20.
+fn on_side() -> lab_core.Constraint { held(.Mate, .Plane { origin: at3(-5.0, 0.0, 10.0), normal: at3(-1.0, 0.0, 0.0) }, .Plane { origin: at3(20.0, 0.0, 0.0), normal: X3 }, 0.0) }
+priv fn along_same(a: math.DVec3, b: math.DVec3) -> bool { a.normalize_or_zero().cross(b.normalize_or_zero()).length() < 1e-9 }
+priv fn near3(a: math.DVec3, b: math.DVec3, tol: f64) -> bool { a.distance(b) < tol }
+priv const Q0: math.DQuat = math.DQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+test "a concentric part comes into line and keeps its height" {
+    let p = solve((at3(0.0, 0.0, 30.0), math.DQuat.from_rotation_x(0.2)), [in_bore()])
+    assert p.1.mul_vec3(UP).cross(UP).length() < 1e-6 && near3(p.0, at3(10.0, 5.0, 30.0), 1e-6)
+}
+
+test "the offset of a Mate moves the part along the face" {
+    let a = solve((at3(3.0, 1.0, 40.0), Q0), [in_bore(), on_bottom(10.0)])
+    let b = solve(a, [in_bore(), on_bottom(20.0)])
+    assert near3(a.0, at3(10.0, 5.0, 10.0), 1e-6) && near3(b.0.sub(a.0), at3(0.0, 0.0, 10.0), 1e-6)
+    // Flush turns the part over, so that both faces look the same way.
+    let f = solve((at3(3.0, 1.0, 40.0), Q0), [held(.Flush, .Plane { origin: ZERO3, normal: at3(0.0, 0.0, -1.0) }, .Plane { origin: ZERO3, normal: UP }, 0.0)])
+    assert f.1.mul_vec3(at3(0.0, 0.0, -1.0)).dot(UP) > 1.0 - 1e-9 && f.0.z.abs() < 1e-6
+    let t = solve((at3(0.0, 0.0, 0.0), Q0), [lab_core.Constraint { angle: 0.5, ..held(.Angle, axis_at(ZERO3), axis_at(ZERO3), 0.0) }])
+    assert (std.f64.acos(t.1.mul_vec3(UP).z) - 0.5).abs() < 1e-6
+    // A locked Concentric takes its twist from the angle.
+    let k = solve((at3(10.0, 5.0, 0.0), Q0), [lab_core.Constraint { angle: 0.7, lock_rotation: true, ..in_bore() }])
+    assert (lab_core.turn_between(k.1, Q0) - 0.7).abs() < 1e-6
+}
+
+test "what constraints leave free is found" {
+    let m = free_motion((at3(25.0, 3.0, 0.0), Q0), [on_side()])
+    assert m.slides.len() == 2 && (m.slides.all { s => s.x.abs() < 1e-9 })
+    let t = m.turn.get()?
+    assert along_same(t.1, X3) && near3(t.0, at3(20.0, 3.0, 10.0), 1e-9)
+    let c = free_motion((at3(10.0, 5.0, 30.0), Q0), [in_bore()])
+    assert c.slides.len() == 1 && along_same(c.slides[0], UP)
+    let u = c.turn.get()?
+    assert along_same(u.1, UP) && near3(u.0, at3(10.0, 5.0, 0.0), 1e-9)
+    assert free_motion((ZERO3, Q0), [lab_core.Constraint { lock_rotation: true, ..in_bore() }]).turn.is_none()
+    // A post in its holder only turns.
+    let s = free_motion((at3(10.0, 5.0, 0.0), Q0), [on_bottom(0.0), in_bore()])
+    assert s.slides.len() == 0 && near3(s.turn.get()?.0, at3(10.0, 5.0, 0.0), 1e-9)
+}
+
+test "a free move stays where it was put" {
+    let from = solve((at3(25.0, 3.0, 0.0), Q0), [on_side()])
+    let t = free_motion(from, [on_side()]).turn.get()?
+    let turned = turn_about(from, t.0, math.DQuat.from_axis_angle(t.1, lab_core.to_radians(30.0)))
+    let back = solve(turned, [on_side()])
+    assert near3(back.0, turned.0, 1e-6) && lab_core.turn_between(back.1, turned.1) < 1e-6
+    assert near3(solve((at3(10.0, 5.0, 45.0), Q0), [in_bore()]).0, at3(10.0, 5.0, 45.0), 1e-6)
+}
+
+test "an upright post goes into the bore upright, whichever way its axis was found" {
+    for sign in [1.0f64, -1.0] {
+        let dir = UP.scale(sign)
+        let c = lab_core.Constraint { kind: .Concentric, child: .Axis { origin: ZERO3, dir, radius: 6.35, hole: false }, parent: .Axis { origin: at3(5.0, 0.0, 0.0), dir: UP, radius: 6.6, hole: true }, flip: least_motion_flip(Q0, dir, Q0, UP) }
+        let p = solve((at3(20.0, 3.0, 40.0), Q0), [c])
+        assert p.1.mul_vec3(UP).z > 0.999 && p.0.truncate().distance(math.DVec2.new(5.0, 0.0)) < 1e-3
+    }
+    assert default_kind(axis_at(ZERO3), axis_at(ZERO3)) == .Some(.Concentric) && default_kind(axis_at(ZERO3), .Plane { origin: ZERO3, normal: UP }).is_none()
+}
+
+priv fn hinge() -> lab_core.Joint { lab_core.Joint { kind: .Revolute, child: lab_core.Frame { origin: at3(0.0, 0.0, -3.0), z: UP, x: X3 }, parent: lab_core.Frame { origin: at3(10.0, 5.0, 20.0), z: UP, x: X3 } } }
+
+test "a revolute joint turns about its axis, and a slider moves along it, within limits" {
+    let j = hinge()
+    j.values[0] = std.f64.PI / 2.0
+    let p = joint_pose(j)
+    assert near3(p.0.add(p.1.mul_vec3(j.child.origin)), j.parent.origin, 1e-9) && near3(p.1.mul_vec3(X3), Y3, 1e-9) && near3(p.1.mul_vec3(UP), UP, 1e-9)
+    j.limits[0] = .Some(lab_core.Limit { min: 0.0, max: std.f64.PI / 2.0, rest: 0.0 })
+    j.values[0] = 2.5
+    let q = joint_pose(j)
+    assert near3(q.0, p.0, 1e-9) && lab_core.turn_between(q.1, p.1) < 1e-9
+    let s = hinge()
+    s.kind = .Slider
+    s.parent.z = X3
+    s.parent.x = Y3
+    let a = joint_pose(s)
+    s.values[0] = 10.0
+    assert near3(joint_pose(s).0.sub(a.0), at3(10.0, 0.0, 0.0), 1e-9)
+}
+
+test "joints and constraints survive the project file, and rigid joints hold a group" {
+    let d = lab_core.demo_document()
+    let j = hinge()
+    j.limits[1] = .Some(lab_core.Limit { min: 0.0, max: 1.5, rest: 0.0 })
+    j.values[0] = 0.3
+    j.seq = 4
+    d.nodes[0].attach = .Joint { joint: move j }
+    d.nodes[1].attach = .Constrained { constraints: [in_bore(), on_side()] }
+    let text = d.to_json()
+    let back = lab_core.Document.from_json(text)?
+    assert back.doc.content_eq(d) && back.doc.to_json() == text && back.lossless
+    let ids = [d.nodes[2].id, d.nodes[6].id, d.nodes[7].id]
+    let was = d.world_pose(ids[1]).get()?
+    let c = rigid_group(d, ids).get()?
+    let _ = lab_core.apply(mut d, move c)?
+    let now = d.world_pose(ids[1]).get()?
+    assert near3(was.0, now.0, 1e-9) && d.node(ids[2]).get()?.attach is .Joint { joint } && joint.seq == 6 && next_joint(d) == 7
+}
+
+test "constrained and jointed parts are dragged along what is free" {
+    let d = lab_core.demo_document()
+    let table = d.platforms[0].id
+    let id = d.nodes[0].id
+    let parts = lab_core.Parts {}
+    d.nodes[0].parent = .Platform(table)
+    let top = d.platform_pose(table).get()?.0
+    let c = with_constraints(d.nodes[0], [on_side()])
+    let _ = lab_core.apply(mut d, move c)?
+    let start = d.nodes[0].position
+    assert (start.x - 25.0).abs() < 1e-6
+    assert handles(d, parts, id, .Move) == [.Plane] && handles(d, parts, id, .Rotate) == [.Ring] && plane_normal(d, id).cross(X3).length() < 1e-9
+    let grab = top.add(start)
+    let g = begin_drag(d, parts, id, .Plane, grab).get()?
+    // A look along -X at a place 40 mm to the side and 10 mm up.
+    let look = Ray { from: grab.add(at3(500.0, 40.0, 10.0)), dir: at3(-1.0, 0.0, 0.0) }
+    let .SetAttach { attach, position, .. } = g.update(d, parts, look, true, false).get()? else { assert false; return }
+    assert attach is .Constrained { .. } && near3(position, start.add(at3(0.0, 40.0, 10.0)), 1e-6)
+    let .SetAttach { position: typed, .. } = g.exact(d, parts, 50.0, start.add(at3(0.0, 3.0, 0.0))).get()? else { assert false; return }
+    assert near3(typed, start.add(at3(0.0, 50.0, 0.0)), 1e-6)
+    // The arrow keys: sideways it goes, into the face it does not.
+    let moved = nudge(d, [id], .Fine { x: 7.0, y: 9.0 })?
+    let _ = lab_core.apply(mut d, move moved)?
+    assert near3(d.nodes[0].position, start.add(at3(0.0, 9.0, 0.0)), 1e-6) && d.nodes[0].attach is .Constrained { .. }
+    // Together with another part.
+    let other = d.nodes.len() - 1
+    d.nodes[other].parent = .Platform(table)
+    d.nodes[other].attach = .Free
+    let free = d.nodes[other].clone()
+    let lead: lab_core.Command = .SetAttach { id: free.id, parent: free.parent, attach: .Free, position: free.position.add(at3(11.0, 12.0, 0.0)), rotation: free.rotation }
+    let all = move_block(d, move lead, [id])?
+    let was = d.nodes[0].position
+    let _ = lab_core.apply(mut d, move all)?
+    assert near3(d.nodes[0].position, was.add(at3(0.0, 12.0, 0.0)), 1e-6)
+    // A hinge turns by 5 degrees.
+    d.nodes[0].attach = .Joint { joint: lab_core.Joint { kind: .Revolute, parent: lab_core.Frame { origin: at3(100.0, 0.0, 0.0), z: UP, x: X3 } } }
+    assert handles(d, parts, id, .Select) == [.Joint]
+    let o = top.add(at3(100.0, 0.0, 0.0))
+    let h = begin_drag(d, parts, id, .Joint, o.add(at3(30.0, 0.0, 0.0))).get()?
+    let to = math.DQuat.from_rotation_z(lab_core.to_radians(42.0)).mul_vec3(at3(30.0, 0.0, 0.0))
+    let .SetAttach { attach: turned, .. } = h.update(d, parts, Ray { from: o.add(to).add(at3(0.0, 0.0, 300.0)), dir: at3(0.0, 0.0, -1.0) }, false, false).get()? else { assert false; return }
+    assert turned is .Joint { joint } && (lab_core.to_degrees(joint.values[0]) - 40.0).abs() < 1e-9 && h.in_degrees()
+}

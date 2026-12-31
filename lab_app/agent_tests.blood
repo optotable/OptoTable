@@ -1,0 +1,302 @@
+/// The live commands in the window, beside the answers that LabSetup 0.0.27 gave on the same project.
+namespace lab_app
+
+/// Where two JSON values differ; empty when they are the same. Numbers may differ in what rounding leaves.
+priv fn unlike(a: std.json.Value, b: std.json.Value, at: str) -> str {
+    if a is .Number(_) && b is .Number(_) {
+        let x = a.as_f64() ?? 0.0
+        let y = b.as_f64() ?? 0.0
+        return if (x - y).abs() <= 2e-6 * x.abs().max(1.0) { "" } else { "$at: $x, not $y" }
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return "$at: ${a.len()} items, not ${b.len()}" }
+        for i in 0..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) { let d = unlike(x, y, "$at.$i"); if d != "" { return move d } } }
+        return ""
+    }
+    if a is .Object { keys, .. } && b is .Object { keys: others, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let .Some(y) = b.get_view(k) else { return "$at.$k is not in LabSetup's" }
+            if a.get_view(k) is .Some(x) { let d = unlike(x, y, "$at.$k"); if d != "" { return move d } }
+        }
+        for i in 0..others.len() { let k = others[i].clone(); if a.get_view(k).is_none() { return "$at.$k is missing" } }
+        return ""
+    }
+    if a.encode() == b.encode() { "" } else { "$at: ${lab_draw.first_chars(a.encode(), 300)}, not ${lab_draw.first_chars(b.encode(), 300)}" }
+}
+
+/// What the faces and axes of an answer say, without the narrow strips of a round side.
+priv fn plain_faces(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("result") is .Some(r) { for i in 0..r.len() { if r.at_view(i) is .Some(f) && f.get_view("description") is .Some(d) && d is .Str(w) && !w.starts_with("plane, normal (") { out.push(w.clone()) } } }
+    move out
+}
+
+/// Sends a line at a time when no other edit waits.
+priv fn asked(mut s: State, line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    s.agent_line(1, line, s.agents.last + 400000000)
+    if s.agents.replies.len() == 0 { return "" }
+    let all = std.mem.replace(mut s.agents.replies, [])
+    std.text.trim_end(all[all.len() - 1].1)
+}
+
+/// The demo as it was when the answers were taken, with the bundle that was there.
+priv fn agent_window(dir: str) -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = window_in(dir)
+    s.put(lab_file.Project { doc: lab_core.demo_document(), path: "live.labsetup", format: .Archive })
+    // A bundle as an older version wrote it: its first part still has its place on the table.
+    let nodes: Vec<lab_core.Node> = [n.clone() for n in s.project.doc.nodes if n.id >= 3 && n.id <= 7]
+    nodes[0].attach = .Free
+    s.own.bundles.push(lab_catalog.Bundle { name: "M1 set", group: "Mirrors", nodes: move nodes })
+    s.let_agents_in(true)
+    move s
+}
+
+test "the live commands answer as LabSetup 0.0.27 does on the same project" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        let bad: Vec<str> = []
+        for line in std.text.lines(std.sys.Fs.read_text("testdata/live/answers.tsv")?) {
+            let p = std.text.split(line, "\t")
+            if p.len() < 2 { continue }
+            let said = asked(mut s, p[0])
+            let ours = (try std.json.Value.parse(said)).ok() ?? std.json.Value.Null
+            let theirs = std.json.Value.parse(p[1].replace("\"version\":\"0.0.27\"", "\"version\":\"${lab_system.VERSION}\"").replace("\"version\": \"0.0.27\"", "\"version\": \"${lab_system.VERSION}\""))?
+            // On the round side of PH40/M LabSetup also finds 8 of its narrow strips as flat faces; here a round side has none.
+            let d = if p[0].contains("\"features\"") && p[0].contains("\"node\": 4}") { if plain_faces(ours) == plain_faces(theirs) && ours.get_view("result") is .Some(l) && l.len() == 11 { "" } else { "faces" } } else { unlike(ours, theirs, "") }
+            if d != "" { bad.push("${p[0]}\n    $d\n    $said") }
+        }
+        let now = std.json.Value.parse(s.project.doc.to_json())?
+        let then = lab_core.Document.from_json(std.sys.Fs.read_text("testdata/live/after.json")?)?.doc
+        let d = unlike(now, std.json.Value.parse(then.to_json())?, "project")
+        if d != "" { bad.push(d) }
+        std.sys.Fs.write("build/live-diff.txt", std.bytes.of_str(std.text.join(bad, "\n")))?
+        assert bad.len() == 0
+    }
+}
+
+priv fn tried(mut s: State, cmd: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } { asked(mut s, "{\"v\":1,\"cmd\":\"$cmd\",\"args\":$args}") }
+
+test "an agent's edits wait their turn, are one undo step each, and need the project that it read" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        let old = s.project.doc.to_json()
+        let at: u64 = 1000000000
+        let mark = s.mark()
+        let lines: Vec<str> = ["{\"v\":1,\"cmd\":\"rename\",\"doc\":\"$mark\",\"args\":{\"node\":4,\"name\":\"$n\"}}" for n in ["a", "b", "c"]]
+        for i in 0..3u64 { s.agent_line(i + 1, lines[i], at) }
+        // The first is made at once; the others follow, one each 300 ms.
+        assert s.agents.replies.len() == 1 && s.agents.queue.len() == 2 && s.agents.log[1].result == ""
+        s.agent_tick(at + 299000000)
+        assert s.agents.replies.len() == 1
+        s.agent_tick(at + 300000000)
+        s.agent_tick(at + 301000000)
+        assert s.agents.replies.len() == 2
+        s.agent_tick(at + 600000000)
+        assert s.agents.replies.len() == 3 && s.agents.log.all({ e => e.result == "ok" })
+        assert s.project.doc.node(4u64) is .Some(n) && n.name == "c"
+        for i in 0..3u64 { press(mut s, .Run("edit.undo")) }
+        assert s.project.doc.to_json() == old
+        // A mark of another project: nothing is changed.
+        assert asked(mut s, lines[0].replace("\"doc\":\"$mark\"", "\"doc\":\"77\"")).contains("doc_changed") && s.project.doc.to_json() == old
+        // Nor while the user is in the middle of something, but reading goes on.
+        press(mut s, .Run("app.settings"))
+        assert asked(mut s, lines[0]).contains("\"busy\"") && s.project.doc.to_json() == old
+        assert tried(mut s, "status", "{}").contains("\"ok\":true")
+        assert tried(mut s, "select", "{\"nodes\":[4]}").contains("\"busy\"")
+        press(mut s, .Dismiss)
+        // An edit that LabSetup refuses leaves no undo step.
+        assert tried(mut s, "rename", "{\"node\":999,\"name\":\"x\"}").contains("not_found") && !s.history.can_undo()
+        assert asked(mut s, "{").contains("bad_request") && tried(mut s, "fly", "{}").contains("\"ok\":false")
+    }
+}
+
+test "Stop refuses an agent until Resume, and the badge and the panel tell what it does" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        assert s.badge(1) == ""
+        assert tried(mut s, "list", "{}").contains("\"ok\":true")
+        assert s.badge(s.agents.seen + 1) == "Agent connected" && s.badge(s.agents.seen + BADGE_NS) == ""
+        assert tried(mut s, "note", "{\"node\":4,\"text\":\"hi\"}").contains("\"ok\":true")
+        assert s.badge(s.agents.seen + 1).starts_with("Agent: ")
+        press(mut s, .Run("agent.panel"))
+        assert s.agents.panel && tells(s, "AI agent activity") && tells(s, "note") && tells(s, "Each request an AI agent sends, newest first.")
+        // Waiting edits are refused as well.
+        for i in 0..2u64 { s.agent_line(i + 1, "{\"v\":1,\"cmd\":\"note\",\"args\":{\"node\":4,\"text\":\"$i\"}}", s.agents.last + 1) }
+        assert s.agents.queue.len() == 2
+        press(mut s, .Run("agent.stop"))
+        assert s.agents.queue.len() == 0 && s.agents.replies.len() == 2 && s.badge(1) == "Agent stopped"
+        s.agents.replies = []
+        assert tried(mut s, "status", "{}").contains("stopped by user") && tells(s, "Resume")
+        press(mut s, .Run("agent.resume"))
+        assert tried(mut s, "status", "{}").contains("\"ok\":true")
+        // Off in Settings: whoever waits is told, and later lines are refused.
+        s.agent_line(9, "{\"v\":1,\"cmd\":\"note\",\"args\":{\"node\":4,\"text\":\"z\"}}", s.agents.last + 1)
+        s.let_agents_in(false)
+        assert s.agents.replies.len() == 1 && s.agents.replies[0].1.contains("disabled") && s.badge(1) == ""
+        s.agents.replies = []
+        assert tried(mut s, "status", "{}").contains("disabled") && tells(s, "AI agents are off in Settings.")
+        for i in 0..250u64 { s.agent_line(i, "{}", 1) }
+        assert s.agents.log.len() == MOST_LOGGED
+    }
+}
+
+test "an agent touches a file only when the user allows it" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let s = agent_window(dir.path())
+        assert tried(mut s, "file_status", "{}").contains("no file request yet")
+        assert tried(mut s, "file", "{\"action\":\"export_pdf\"}").contains("no PDF export")
+        // Deny.
+        assert tried(mut s, "file", "{\"action\":\"new\"}").contains("\"state\":\"asking\"") && tells(s, "An AI agent wants to start a new project")
+        assert tried(mut s, "file", "{\"action\":\"new\"}").contains("\"busy\"") && tried(mut s, "file_status", "{}").contains("asking")
+        press(mut s, .Run("agent.deny"))
+        assert s.layer == .None && tried(mut s, "file_status", "{}").contains("the user denied it") && s.project.doc.nodes.len() == 34
+        // Escape is a no as well, and two minutes without an answer too.
+        let _ = tried(mut s, "file", "{\"action\":\"save\"}")
+        press(mut s, .Dismiss)
+        assert s.layer == .None && tried(mut s, "file_status", "{}").contains("the user denied it")
+        let _ = tried(mut s, "file", "{\"action\":\"save\"}")
+        let since = if s.agents.file is .Some(f) { f.since } else { 0 }
+        s.agent_tick(since + CONFIRM_NS - 1)
+        assert s.layer != .None
+        s.agent_tick(since + CONFIRM_NS)
+        assert s.layer == .None && tried(mut s, "file_status", "{}").contains("2 minutes")
+        // Allow: the user still chooses the file.
+        let _ = tried(mut s, "file", "{\"action\":\"save_as\"}")
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("$at/by-agent.labsetup"))
+        press(mut s, .Run("agent.allow"))
+        assert tried(mut s, "file_status", "{}").contains("\"state\":\"done\"") && (try std.sys.Fs.stat("$at/by-agent.labsetup")).ok().is_some()
+        // The user closes the file window.
+        let _ = tried(mut s, "file", "{\"action\":\"save_as\"}")
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None)
+        press(mut s, .Run("agent.allow"))
+        assert tried(mut s, "file_status", "{}").contains("the user cancelled it")
+        // A new project has a new mark.
+        let mark = s.mark()
+        let _ = tried(mut s, "file", "{\"action\":\"new\"}")
+        press(mut s, .Run("agent.allow"))
+        if s.layer is .Note(n) { press(mut s, .Run(n.buttons[1].1.clone())) }
+        assert tried(mut s, "file_status", "{}").contains("read status again") && s.mark() != mark && s.project.doc.nodes.len() == 0
+        let _ = tried(mut s, "file", "{\"action\":\"export_svg\"}")
+        press(mut s, .Run("agent.allow"))
+        assert tried(mut s, "file_status", "{}").contains("export panel is open") && s.layer != .None
+    }
+}
+
+test "an agent can turn the view, select, frame and show a beam path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        let old = s.project.doc.to_json()
+        for m in ["top", "split", "3d", "2d"] { let said = tried(mut s, "set_view", "{\"mode\":\"$m\"}"); assert said.contains("\"view\":\"$m\"") && s.view_name() == m }
+        assert tried(mut s, "frame", "{\"node\":4}").contains("works in the 3D layout")
+        assert tried(mut s, "set_view", "{\"mode\":\"side\"}").contains("mode must be")
+        let _ = tried(mut s, "set_view", "{\"mode\":\"3d\"}")
+        let far = s.camera
+        assert tried(mut s, "frame", "{\"node\":4}").contains("\"view\":\"3d\"") && s.camera != far
+        // A table is framed with its legs, as in LabSetup: its middle is half way to the floor.
+        assert tried(mut s, "frame", "{\"platform\":1}").contains("\"view\":\"3d\"") && s.camera.target.z == s.project.doc.platforms[0].top_height / 2.0
+        assert tried(mut s, "frame", "{\"node\":4,\"all\":true}").contains("one of node, platform or all")
+        assert tried(mut s, "select", "{\"nodes\":[4,5]}").contains("{\"extra\":[5],\"primary\":{\"node\":4}}") && s.picked == lab_core.Selection.of_nodes([4, 5])
+        assert tried(mut s, "select", "{\"nodes\":[3,4],\"stack\":true}").contains("the stack of one node") && tried(mut s, "select", "{\"nodes\":[3],\"stack\":true}").contains("{\"node\":3}")
+        assert tried(mut s, "select", "{\"clear\":true}").contains("\"primary\":null") && s.picked == lab_core.Selection {}
+        let paths = std.json.Value.parse(tried(mut s, "beam_paths", "{}"))?
+        let key = if paths.get_view("result") is .Some(r) && r.get_view("rows") is .Some(l) && l.at_view(2) is .Some(p) && p.get_view("path") is .Some(k) && k is .Str(w) { w.clone() } else { "" }
+        assert key != "" && tried(mut s, "show_path", "{\"path\":\"$key\",\"overlay\":true}").contains("\"overlay\":true")
+        assert tried(mut s, "recalculate_beams", "{}").contains("\"out_of_date\":[]")
+        let shot = std.json.Value.parse(tried(mut s, "snapshot", "{\"path\":${std.json.encode(lab_system.shown("${dir.path()}/a.png"))},\"width\":320,\"height\":200}"))?
+        assert shot.get_view("ok") is .Some(o) && o is .Bool(b) && b
+        // A PNG file has its size in the bytes 16 to 23.
+        let png = std.sys.Fs.read("${dir.path()}/a.png")?
+        assert png[18] == 1 && png[19] == 64 && png[23] == 200 && s.project.doc.to_json() == old
+    }
+}
+
+test "an agent searches the catalog, keeps the list of parts to import and reads the problems" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        std.sys.Fs.make_dir_all(s.folders.catalogs)?
+        std.sys.Fs.write("${s.folders.catalogs}/example.json", std.sys.Fs.read("testdata/catalog/catalog-example.json")?)?
+        let said = tried(mut s, "book", "{\"limit\":500,\"search\":\"\"}")
+        assert said.contains("\"ok\":true")
+        let all = std.json.Value.parse(said)?
+        assert all.get_view("result") is .Some(rows) && rows.len() == s.books.items.len() && rows.len() > 1
+        assert tried(mut s, "book", "{\"search\":\"no such part\"}").ends_with("\"result\":[]}")
+        let good = ""
+        for i in s.books.items { if i.step != "" && !s.has_item(i) { good = i.part.clone() } }
+        // All or nothing, and nothing twice.
+        assert tried(mut s, "book_add", "{\"parts\":[\"$good\",\"nope\"]}").contains("no part 'nope' in the catalog") && s.own.picks.len() == 0
+        for i in 0..2 { assert tried(mut s, "book_add", "{\"parts\":[\"$good\"]}").contains("{\"list\":[\"$good\"]}") }
+        assert tried(mut s, "book_list", "{}").contains("\"list\":[\"$good\"],\"running\":false,\"total\":0") && window_in(dir.path()).own.picks == [good.clone()]
+        assert tried(mut s, "book_remove", "{\"parts\":[\"$good\"]}").contains("{\"list\":[]}")
+        let _ = tried(mut s, "book_add", "{\"parts\":[\"$good\"]}")
+        s.jobs.clear()
+        assert tried(mut s, "book_import", "{}").contains("{\"count\":1,\"started\":true}") && s.jobs.len() == 1
+        // While it runs the list can be read, and nothing else is begun.
+        assert tried(mut s, "book_import", "{}").contains("\"busy\"") && tried(mut s, "reload", "{}").contains("\"busy\"") && tried(mut s, "book_list", "{}").contains("\"running\":true,\"total\":1")
+        s.take_news(.Imported(Arrived { ticket: s.importing.ticket, purpose: .Batch, trouble: "Download failed: no answer" }))
+        assert tried(mut s, "book_list", "{}").contains("\"running\":false")
+        let again = tried(mut s, "reload", "{}")
+        assert again.contains("\"parts\":${s.catalog.len()}") && again.contains("\"skipped\":[]")
+        let checked = tried(mut s, "check", "{}")
+        assert checked.contains("\"ok\":true") && s.in_front("problems") && tried(mut s, "problems", "{}").contains("\"rows\"")
+    }
+}
+
+test "an agent's undo takes back its own edit, also one that changed nothing" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = agent_window(dir.path())
+        select(mut s, 4)
+        // The user locks a part. Then an agent gives it the name that it has, and takes that back.
+        press(mut s, .Run("tool.ground"))
+        let users = s.project.doc.to_json()
+        let .Some(n) = s.project.doc.node(4u64) else { assert false; return }
+        let same = "{\"node\":4,\"name\":${std.json.encode(n.name)}}"
+        assert tried(mut s, "rename", same).contains("\"ok\":true") && tried(mut s, "rename", same).contains("\"ok\":true")
+        assert tried(mut s, "undo", "{}").contains("\"ok\":true") && s.project.doc.to_json() == users
+        assert tried(mut s, "undo", "{}").contains("\"ok\":true") && s.project.doc.to_json() == users
+        // A real edit is taken back as before.
+        let _ = tried(mut s, "rename", "{\"node\":4,\"name\":\"other\"}")
+        assert s.project.doc.to_json() != users
+        assert tried(mut s, "undo", "{}").contains("\"ok\":true") && s.project.doc.to_json() == users
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.to_json() != users
+    }
+}
+
+test "an agent's picture never takes the place of another file" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let s = agent_window(dir.path())
+        let shot = picture_args(at)
+        for f in ["work.labsetup", "notes.txt", "fake.png"] {
+            std.sys.Fs.write("$at/$f", std.bytes.of_str("my work"))?
+            assert tried(mut s, "snapshot", shot.replace("NAME", f)).contains("is not a PNG picture")
+            assert std.sys.Fs.read_text("$at/$f")? == "my work"
+        }
+        // A new file is written, and its own picture can be made again.
+        for _ in 0..2 { assert tried(mut s, "snapshot", shot.replace("NAME", "new.png")).contains("\"ok\":true") }
+        assert std.sys.Fs.read("$at/new.png")?.len() > 100
+        // A picture under another name is not a place for one.
+        std.sys.Fs.copy_file("$at/new.png", "$at/new.labsetup")?
+        assert tried(mut s, "snapshot", shot.replace("NAME", "new.labsetup")).contains("is not a PNG picture")
+    }
+}
+
+priv fn picture_args(at: str) -> str { "{\"path\":\"$at/NAME\",\"width\":64,\"height\":48}" }

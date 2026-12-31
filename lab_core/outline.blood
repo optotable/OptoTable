@@ -1,0 +1,100 @@
+namespace lab_core
+
+/// A corner of an axis-aligned rectangle.
+@derive(Copy, Eq)
+pub enum RectCorner { XNegYNeg, XPosYNeg, XPosYPos, XNegYPos }
+
+@derive(Eq)
+pub enum Outline {
+    Rectangle { size: math.DVec2 }
+    RoundedRectangle { size: math.DVec2, radius: f64 }
+    LShape { size: math.DVec2, notch: math.DVec2, notch_corner: RectCorner }
+    Polygon { corners: Vec<lab_geom.FilletCorner> }
+}
+
+priv const OUTLINE_LIMITS: lab_geom.PolygonLimits = lab_geom.PolygonLimits {
+    min_corners: 3, max_corners: 128, min_edge: 1.0, max_abs_coord: 100000.0, min_area: 2500.0,
+}
+
+priv fn rect_corners(size: math.DVec2, radius: f64) -> Vec<lab_geom.FilletCorner> {
+    let h = size.scale(0.5)
+    [
+        lab_geom.FilletCorner { point: math.DVec2.new(-h.x, -h.y), radius },
+        lab_geom.FilletCorner { point: math.DVec2.new(h.x, -h.y), radius },
+        lab_geom.FilletCorner { point: math.DVec2.new(h.x, h.y), radius },
+        lab_geom.FilletCorner { point: math.DVec2.new(-h.x, h.y), radius },
+    ]
+}
+
+/// L corners, counter-clockwise, starting at the lowest and then left-most one.
+priv fn l_corners(size: math.DVec2, notch: math.DVec2, corner: RectCorner) -> Vec<lab_geom.FilletCorner> {
+    let hx = size.x / 2.0
+    let hy = size.y / 2.0
+    let mx: f64 = if corner is .XNegYPos | .XNegYNeg { -1.0 } else { 1.0 }
+    let my: f64 = if corner is .XPosYNeg | .XNegYNeg { -1.0 } else { 1.0 }
+    let pts: Vec<math.DVec2> = [
+        math.DVec2.new(-hx * mx, -hy * my), math.DVec2.new(hx * mx, -hy * my), math.DVec2.new(hx * mx, (hy - notch.y) * my),
+        math.DVec2.new((hx - notch.x) * mx, (hy - notch.y) * my), math.DVec2.new((hx - notch.x) * mx, hy * my), math.DVec2.new(-hx * mx, hy * my),
+    ]
+    if mx != my { pts.reverse() }
+    let first: u64 = 0
+    for i in 1..pts.len() {
+        if pts[i].y < pts[first].y || (pts[i].y == pts[first].y && pts[i].x < pts[first].x) { first = i }
+    }
+    let out: Vec<lab_geom.FilletCorner> = []
+    for i in 0..pts.len() { out.push(lab_geom.FilletCorner { point: pts[(first + i) % pts.len()] }) }
+    move out
+}
+
+/// The corner list: counter-clockwise and centred for the ready-made shapes, as stored for polygons.
+pub fn Outline.corners(o: Outline) -> Vec<lab_geom.FilletCorner> {
+    match o {
+        .Rectangle { size } => rect_corners(size, 0.0)
+        .RoundedRectangle { size, radius } => rect_corners(size, radius)
+        .LShape { size, notch, notch_corner } => l_corners(size, notch, notch_corner)
+        .Polygon(corners) => corners.clone()
+    }
+}
+
+pub fn Outline.points(o: Outline) -> Vec<math.DVec2> { [c.point for c in o.corners()] }
+
+pub fn Outline.bounds(o: Outline) -> (math.DVec2, math.DVec2) { lab_geom.bounds(o.points()) }
+
+priv fn extent_ok(v: f64) -> bool { v >= 50.0 && v <= 20000.0 }
+
+priv fn check_size(size: math.DVec2) fails { PlatformError } {
+    if !extent_ok(size.x) || !extent_ok(size.y) { fail PlatformError { text: "Size must be between 50 and 20000 mm" } }
+}
+
+/// Checks the outline and rounds its corners into short straight pieces.
+pub fn Outline.flatten(o: Outline) -> Vec<math.DVec2> fails { PlatformError } {
+    match o {
+        .Rectangle { size } => check_size(size)?
+        .RoundedRectangle { size, radius } => {
+            check_size(size)?
+            let most = size.x.min(size.y) / 2.0
+            if radius < 0.0 { fail PlatformError { text: "Corner 1 radius cannot be negative" } }
+            if radius.is_nan() || radius > most {
+                fail PlatformError { text: "Corner radius is too large; the maximum here is ${std.text.fmt_f64_fixed(most, 1)} mm" }
+            }
+        }
+        .LShape { size, notch, .. } => {
+            check_size(size)?
+            let fits = notch.x >= 50.0 && notch.x <= size.x - 50.0 && notch.y >= 50.0 && notch.y <= size.y - 50.0
+            if !fits { fail PlatformError { text: "The cut-out must leave at least 50 mm on each side" } }
+        }
+        .Polygon(corners) => {
+            if corners.len() < 3 { fail PlatformError { text: "An outline needs at least 3 corners" } }
+            let b = o.bounds()
+            let s = b.1.sub(b.0)
+            if s.x.is_finite() && s.y.is_finite() { check_size(s)? }
+        }
+    }
+    try { lab_geom.flatten_fillets(o.corners(), 0.02, 2048, OUTLINE_LIMITS)? } catch {
+        lab_geom.FilletError.NegativeRadius(corner) => fail PlatformError { text: "Corner ${corner + 1} radius cannot be negative" }
+        lab_geom.FilletError.TooLarge { corner, max_radius } => fail PlatformError {
+            text: "Corner ${corner + 1} radius is too large; the maximum here is ${std.text.fmt_f64_fixed(max_radius, 1)} mm"
+        }
+        lab_geom.FilletError.Polygon(why) => fail PlatformError { text: "The outline $why" }
+    }
+}

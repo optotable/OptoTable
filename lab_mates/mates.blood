@@ -1,0 +1,72 @@
+namespace lab_mates
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 0.05 }
+
+/// Whether two connectors fit: same kind and size, opposite genders.
+pub fn compatible(a: lab_core.ConnectorKind, b: lab_core.ConnectorKind) -> bool {
+    if a is .Thread { spec: s1, gender: g1 } && b is .Thread { spec: s2, gender: g2 } { return s1 == s2 && g1 != g2 }
+    if a is .Bore { diameter: d1, gender: g1, .. } && b is .Bore { diameter: d2, gender: g2, .. } { return close(d1, d2) && g1 != g2 }
+    if a is .OpticBore { diameter: d1, gender: g1 } && b is .OpticBore { diameter: d2, gender: g2 } { return close(d1, d2) && g1 != g2 }
+    if a is .CageRod { spacing: s1, gender: g1 } && b is .CageRod { spacing: s2, gender: g2 } { return close(s1, s2) && g1 != g2 }
+    if a is .LensTube { thread: t1, gender: g1 } && b is .LensTube { thread: t2, gender: g2 } { return t1 == t2 && g1 != g2 }
+    false
+}
+
+/// Every pair of connectors that fits: child, then parent.
+pub fn compatible_pairs(child: lab_core.PartDef, parent: lab_core.PartDef) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..child.connectors.len() {
+        for j in 0..parent.connectors.len() { if compatible(child.connectors[i].kind, parent.connectors[j].kind) { out.push((i, j)) } }
+    }
+    move out
+}
+
+/// How far a post may slide in this bore; 0 and 0 when it cannot.
+pub fn slide_range(parent: lab_core.ConnectorKind) -> (f64, f64) {
+    if parent is .Bore { gender, lo, hi, has_range, .. } && gender == .Female && has_range && lo.is_finite() && hi.is_finite() { return (lo.min(hi), lo.max(hi)) }
+    (0.0, 0.0)
+}
+
+/// The rotation whose axes are the frame's x, z cross x, and z.
+priv fn turn_of(f: lab_core.Frame) -> math.DQuat {
+    let z = f.z.normalize_or_zero()
+    let x = f.x.sub(z.scale(f.x.dot(z))).normalize_or_zero()
+    math.DQuat.from_mat3(math.DMat3.from_cols(x, z.cross(x), z))
+}
+
+/// Where a part sits in its parent's frame when two connectors meet face to face.
+pub fn mate_pose(parent: lab_core.Frame, child: lab_core.Frame, slide: f64, twist: f64) -> (math.DVec3, math.DQuat) {
+    let base = turn_of(parent)
+    let seat = parent.origin.add(base.mul_vec3(math.DVec3.new(0.0, 0.0, slide)))
+    let q = base.mul(math.DQuat.from_rotation_z(twist)).mul(math.DQuat.from_rotation_x(std.f64.PI)).mul(turn_of(child).conjugate())
+    let turn = q.normalize_or_identity()
+    (seat.sub(turn.mul_vec3(child.origin)), turn)
+}
+
+/// A connector's frame with the part's own length or height taken into account.
+pub fn connector_frame(def: lab_core.PartDef, name: str, params: lab_core.Params) -> Option<lab_core.Frame> {
+    let .Some(c) = def.connector(name) else { return .None }
+    let frame = c.frame
+    if def.geometry is .Parametric { generator, params: defaults } {
+        let key = match generator { "post" => "length", "pedestal_post" => "length", "post_holder" => "height", "riser" => "height", _ => "" }
+        if key != "" && defaults.number(key) is .Some(old) && params.number(key) is .Some(now) && close(frame.origin.z, old) { frame.origin.z = now }
+    }
+    .Some(frame)
+}
+
+/// Where a part goes when its seat is bolted to the hole at `hole`, turned by `angle`.
+pub fn seat_pose(part: lab_core.PartDef, hole: math.DVec2, angle: f64) -> (math.DVec3, math.DQuat) {
+    let at = lab_core.Frame { origin: hole.extend(0.0), z: math.DVec3.new(0.0, 0.0, 1.0), x: math.DVec3.new(1.0, 0.0, 0.0) }
+    if part.connector("seat") is .Some(s) { mate_pose(at, s.frame, 0.0, angle) } else { (at.origin, math.DQuat.from_rotation_z(angle)) }
+}
+
+@derive(Copy, Eq)
+pub struct SnapHit { hole: lab_core.LatticeIndex, position: math.DVec2, distance: f64 }
+
+/// The nearest hole within `reach` of a point on the platform.
+pub fn snap(holes: lab_core.HoleSet, p: math.DVec2, reach: f64) -> Option<SnapHit> {
+    let .Some(hole) = holes.nearest(p) else { return .None }
+    let position = holes.position(hole)
+    let distance = position.distance(p)
+    if distance <= reach { .Some(SnapHit { hole, position, distance }) } else { .None }
+}

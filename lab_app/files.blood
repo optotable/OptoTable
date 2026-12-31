@@ -1,0 +1,381 @@
+/// Opening and saving beside the window, autosave, and what a crashed window left behind. One worker does the file jobs
+/// in their order and owns the autosave folder of this window. A window without the worker does them itself.
+namespace lab_app
+
+/// How long a changed project waits before it is autosaved.
+const AUTOSAVE_NS: u64 = 60000000000
+/// A project that was recovered and is in no file yet.
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+pub enum FileJob {
+    Save { ticket: u64, project: lab_file.Project }
+    Load { ticket: u64, path: str }
+    /// `from` is the folder of a crashed window that this project came from: it is deleted once the project is safe here.
+    Autosave { ticket: u64, project: lab_file.Project, title: str, from: str }
+    /// The project is in its file, or was put away.
+    Clear
+    Recover(lab_file.Candidate)
+    /// A crashed window's folder is kept for the next start, or deleted.
+    LetGo { dir: str, delete: bool }
+}
+
+pub enum FileNews {
+    /// What crashed windows left, newest first, and whether this one can autosave.
+    Found { all: Vec<lab_file.Candidate>, ready: bool }
+    Saved { ticket: u64, trouble: str, marks: lab_file.Marks }
+    Loaded { ticket: u64, path: str, project: Option<lab_file.Project>, trouble: str }
+    Autosaved { ticket: u64, trouble: str }
+    Recovered { dir: str, project: Option<lab_file.Project>, trouble: str }
+}
+
+/// A sheet with a text and some buttons: what they are called, and the action each runs. The first is the usual one.
+@derive(Eq)
+pub struct Notice {
+    title: str, text: str
+    buttons: Vec<(str, str)>
+    /// The action of the Escape key.
+    esc: str = "note.ok"
+    /// The button that Enter takes.
+    usual: u64 = 0
+}
+
+/// The files of the open project: what the worker does now, and what waits for it.
+pub struct Filing {
+    /// The window has a worker for its files.
+    beside: bool = false
+    jobs: Vec<FileJob> = []
+    ticket: u64 = 0
+    /// "Saving…" or "Opening…" while the worker is at it.
+    note: str = ""
+    /// The save that runs: its ticket, the state of the project it holds, where it goes, and the meshes that were not found.
+    saving: u64 = 0
+    state: u64 = 0
+    path: str = ""
+    format: lab_file.Format = .Archive
+    lost: Vec<str> = []
+    /// What the user asked for before the save, and runs after it.
+    then: str = ""
+    /// What `main` has to run now.
+    follow: str = ""
+    loading: u64 = 0
+    /// The state that is in the autosave, the autosave that runs with its state, and when the next one is due.
+    ready: bool = false
+    kept: Option<u64> = .None
+    keeping: u64 = 0
+    keeping_state: u64 = 0
+    due: u64 = 0
+    found: Vec<lab_file.Candidate> = []
+    /// The project came from an autosave and is in no file yet.
+    recovered: bool = false
+}
+
+/// A file job that needs no autosave folder.
+pub fn do_file(j: FileJob) -> Option<FileNews> needs { std.sys.Fs, std.sys.Clock } {
+    match j {
+        .Save { ticket, project } => {
+            let why = ""
+            let marks = try { lab_file.save_marked(project)? } catch { lab_file.FileError { text } => { why = text.clone(); lab_file.Marks {} } }
+            .Some(.Saved { ticket, trouble: why, marks: move marks })
+        }
+        .Load { ticket, path } => {
+            let why = ""
+            let got: Option<lab_file.Project> = try { .Some(lab_file.open(path)?) } catch { lab_file.FileError { text } => { why = text.clone(); .None } }
+            .Some(.Loaded { ticket, path: path.clone(), project: move got, trouble: why })
+        }
+        _ => .None
+    }
+}
+
+/// Does the file jobs until their list is closed. It begins with what crashed windows left.
+pub fn keep_files(root: str, pid: u64, jobs: std.sync.Channel<FileJob>, done: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock } {
+    let own: Vec<lab_file.Session> = Vec.new_linear()
+    let dir = ""
+    if root != "" && (try lab_file.begin_session(root, (std.sys.Clock.wall().ns / 1000000).to_u64(), pid, "Untitled")).ok() is .Some(s) { dir = s.dir.clone(); own.push_linear(move s) }
+    let found = lab_file.find_recoverable(root, dir)
+    let _ = done.try_send(.File(.Found { all: [c.what.clone() for c in found], ready: own.len() > 0 }))
+    while (try jobs.recv()).ok() is .Some(j) {
+        match j {
+            .Save { .. } | .Load { .. } => if do_file(j) is .Some(n) { let _ = done.try_send(.File(move n)) }
+            .Autosave { ticket, project, title, from } => {
+                let why = if own.len() == 0 { "there is no autosave folder" } else { try { lab_file.autosave(mut own[0], project, title, (std.sys.Clock.wall().ns / 1000000).to_u64())?; "" } catch { lab_file.FileError { text } => text } }
+                if from != "" { drop_found(mut found, from, why == "") }
+                let _ = done.try_send(.File(.Autosaved { ticket, trouble: why }))
+            }
+            .Clear => if own.len() > 0 { lab_file.clear_autosave(mut own[0]) }
+            .Recover(c) => {
+                let why = ""
+                let got: Option<lab_file.Project> = try { .Some(lab_file.recover(c)?) } catch { lab_file.FileError { text } => { why = text.clone(); .None } }
+                let _ = done.try_send(.File(.Recovered { dir: c.dir.clone(), project: move got, trouble: why }))
+            }
+            .LetGo { dir: at, delete } => drop_found(mut found, at, delete)
+        }
+    }
+    // The window closed as it should.
+    Vec.drain_with(move found) { move c => lab_file.let_go(move c, false) }
+    Vec.drain_with(move own) { move s => lab_file.end_session(move s) }
+}
+
+/// Gives one folder of a crashed window back.
+priv fn drop_found(mut found: Vec<lab_file.Claimed>, dir: str, delete: bool) needs { std.sys.Fs } {
+    let all = std.mem.replace(mut found, Vec.new_linear())
+    Vec.drain_with(move all) { move c => if c.what.dir == dir { lab_file.let_go(move c, delete) } else { found.push_linear(move c) } }
+}
+
+// ---- the window's side ----
+
+/// The name a user knows a path by: for the `project.json` in a folder, the name of the folder.
+pub fn shown_name(path: str) -> str {
+    let p = lab_system.plain(path)
+    if std.text.lower(p).ends_with("/project.json") { p = p[0..p.len() - 13].clone() }
+    std.path.file_name(p) ?? p
+}
+
+pub fn State.notice(mut s: State, title: str, text: str) { s.layer = .Note(Notice { title: title.clone(), text: text.clone(), buttons: [("OK", "note.ok")] }) }
+
+/// Whether the window waits for the worker: then no other file is opened or saved.
+pub fn State.filing_now(s: State) -> bool { s.filing.note != "" }
+
+/// Begins to save. The project goes to the worker as it is now; it can be edited meanwhile. `over`: the user said that
+/// the file that is there may go, whoever wrote it.
+pub fn State.start_save(mut s: State, path: str, format: lab_file.Format, over: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    // The project takes the imported parts along that it uses, so that it opens on another PC.
+    let along = lab_catalog.collect(s.project.doc, s.catalog, [s.folders.library.clone(), s.folders.theirs.clone()], [(e.name.clone(), lab_catalog.part_in(e.name, e.data)) for e in s.project.extras])
+    // One definition for each part: the newest.
+    s.project.extras.retain({ e => e.name != "thumbnail.png" && !along.0.any({ f => f.name == e.name || (f.part != "" && f.part == lab_catalog.part_in(e.name, e.data)) }) })
+    for f in along.0 { s.project.extras.push(lab_file.EmbeddedFile { name: f.name.clone(), data: f.data.clone() }) }
+    if s.png_picture(512, 288, false) is .Some(pic) && (try image.png_encode(pic)).ok() is .Some(png) { s.project.extras.push(lab_file.EmbeddedFile { name: "thumbnail.png", data: move png }) }
+    s.rev += 1
+    s.filing.ticket += 1
+    s.filing.saving = s.filing.ticket
+    s.filing.state = s.history.state_id()
+    s.filing.path = path.clone()
+    s.filing.format = format
+    s.filing.lost = along.1.clone()
+    s.filing.note = "Saving…"
+    let same = path == s.project.path && format == s.project.format
+    let p = lab_file.Project { doc: s.project.doc.clone(), path: path.clone(), format, extras: s.project.extras.clone(), migrated_from: if path == s.project.path { s.project.migrated_from } else { .None }, mark: if same && !over { s.project.mark } else { 0 }, again: same && over && s.project.mark != 0 }
+    if same { p.seen = s.project.seen.clone(); p.unread = s.project.unread.clone() }
+    s.filing.jobs.push(.Save { ticket: s.filing.ticket, project: move p })
+}
+
+pub fn State.start_open(mut s: State, path: str) {
+    s.filing.ticket += 1
+    s.filing.loading = s.filing.ticket
+    s.filing.note = "Opening…"
+    s.filing.jobs.push(.Load { ticket: s.filing.ticket, path: path.clone() })
+}
+
+/// The old autosave is not wanted any more.
+fn State.clear_kept(mut s: State) { s.filing.kept = .None; s.filing.keeping = 0; s.filing.due = 0; s.filing.jobs.push(.Clear) }
+
+/// Whether there are changes that the autosave does not have.
+pub fn State.wants_autosave(s: State) -> bool { s.filing.ready && s.is_changed() && s.filing.kept != .Some(s.history.state_id()) }
+
+/// Sends the project to the autosave now.
+pub fn State.autosave_now(mut s: State, from: str) {
+    s.filing.due = 0
+    if !s.filing.ready { if from != "" { s.filing.jobs.push(.LetGo { dir: from.clone(), delete: false }) }; return }
+    if from == "" && !s.wants_autosave() { return }
+    s.filing.ticket += 1
+    s.filing.keeping = s.filing.ticket
+    s.filing.keeping_state = s.history.state_id()
+    s.filing.jobs.push(.Autosave { ticket: s.filing.ticket, project: s.project.clone(), title: project_name(s), from: from.clone() })
+}
+
+/// Called often: autosaves a changed project a minute after its first change.
+pub fn State.autosave_tick(mut s: State, now: u64) {
+    if !s.wants_autosave() { s.filing.due = 0; return }
+    if s.filing.keeping != 0 { return }
+    if s.filing.due == 0 { s.filing.due = now + AUTOSAVE_NS } else if now >= s.filing.due { s.autosave_now("") }
+}
+
+/// What the worker brought back.
+pub fn State.take_file_news(mut s: State, move n: FileNews) needs { std.sys.Fs, std.sys.Clock } {
+    match move n {
+        .Found { all, ready } => { s.filing.found = move all; s.filing.ready = ready }
+        .Saved { ticket, trouble, marks } => {
+            if ticket != s.filing.saving { return }
+            s.filing.saving = 0
+            s.filing.note = ""
+            let then = std.mem.replace(mut s.filing.then, "")
+            if trouble != "" {
+                s.message = "Not saved."
+                s.wish_ended("failed")
+                s.autosave_now("")
+                // The user decides whether that goes on: Overwrite and Save As do, everything else that is begun now ends it.
+                s.filing.then = move then
+                if trouble.ends_with(lab_file.GONE) {
+                    s.layer = .Note(Notice { title: "project.json is gone from “${project_name(s)}”", text: "Somebody deleted or moved it after you opened this folder. Nothing was saved. If you overwrite, the whole project is written into the folder again; what was changed there in its part files is lost.", buttons: [("Save As…", "file.save_as"), ("Overwrite", "note.overwrite"), ("Cancel", "note.ok")] })
+                    return
+                }
+                if trouble.ends_with(lab_file.CHANGED) {
+                    let which = trouble[0..trouble.len() - lab_file.CHANGED.len() - 2]
+                    let what = if which == s.filing.path { "saved this file" } else { "changed $which" }
+                    s.layer = .Note(Notice { title: "“${project_name(s)}” changed on the disk", text: "Another window or program $what after you opened it. If you overwrite it, what was saved there is lost.", buttons: [("Save As…", "file.save_as"), ("Overwrite", "note.overwrite"), ("Cancel", "note.ok")] })
+                    return
+                }
+                let advice = if s.filing.ready { "Your changes are kept in the autosave. Try Save As to choose another location." } else { "Try Save As to choose another location." }
+                s.layer = .Note(Notice { title: "Couldn't save “${project_name(s)}”", text: "$trouble\n\n$advice", buttons: [("OK", "note.ok"), ("Save As…", "file.save_as")] })
+                return
+            }
+            if then == "" { s.wish_ended("done") }
+            s.saved = s.filing.state
+            if s.project.path != s.filing.path { s.project.unread = [] }
+            s.project.path = s.filing.path.clone()
+            s.project.format = s.filing.format
+            s.project.lossless = true
+            s.project.mark = marks.own
+            s.project.seen = move marks.parts
+            s.project.migrated_from = .None
+            s.filing.recovered = false
+            s.remember_file(s.filing.path.clone())
+            // Changes that were made while it was saved stay in the autosave.
+            if !s.is_changed() { s.clear_kept() }
+            if s.filing.lost.len() > 0 { s.trouble("Saved, but without the mesh of ${std.text.join(s.filing.lost, ", ")}: it was not found.") } else { s.say("Saved") }
+            s.filing.follow = move then
+        }
+        .Loaded { ticket, path, project, trouble } => {
+            if ticket != s.filing.loading { return }
+            s.filing.loading = 0
+            s.filing.note = ""
+            let .Some(p) = project else {
+                // The old project stays.
+                s.message = "Not opened."
+                s.wish_ended("failed")
+                // The list of the Start page says what is there now.
+                let page: Option<(bool, str)> = if s.start is .Some(p) { .Some((p.closable, p.error.clone())) } else { .None }
+                if page is .Some(p) { s.open_start(p.0, p.1) }
+                s.notice("Couldn't open “${shown_name(path)}”", trouble)
+                return
+            }
+            s.wish_ended("done")
+            s.opened(move p)
+        }
+        .Autosaved { ticket, trouble } => {
+            if ticket != s.filing.keeping { return }
+            s.filing.keeping = 0
+            if trouble == "" { s.filing.kept = .Some(s.filing.keeping_state) } else { s.message = "Autosave failed" }
+        }
+        .Recovered { dir, project, trouble } => {
+            let .Some(p) = project else {
+                s.filing.jobs.push(.LetGo { dir, delete: false })
+                s.notice("Couldn't recover the document", "$trouble\n\nThe autosave is kept and will be offered again next time.")
+                return
+            }
+            s.put(move p)
+            s.saved = NOWHERE
+            s.filing.recovered = true
+            s.autosave_now(dir)
+        }
+    }
+}
+
+/// Shows a project that was read from a file, and tells what is special about it.
+fn State.opened(mut s: State, move p: lab_file.Project) needs { std.sys.Fs, std.sys.Clock } {
+    let repairs = p.repairs.clone()
+    let whole = p.lossless
+    let path = p.path.clone()
+    s.message = ""
+    s.put(move p)
+    s.clear_kept()
+    s.remember_file(path)
+    let lost = lab_draw.missing_parts(s.project.doc, s.parts)
+    if s.message == "" && lost.len() > 0 { s.trouble("${if lost.len() == 1 { "A part is" } else { "${lost.len()} parts are" }} not shown: ${lost[0]}${if lost.len() > 1 { " …" } else { "" }}") }
+    let mine = s.skipped_parts()
+    if mine > 0 { s.say("$mine parts in this file differ from your library; your versions are used.") }
+    if !whole { s.say("Opened. This file has details that this version does not know, so it can only be saved under another name.") }
+    // The file is not what is shown now, so closing asks first.
+    if repairs.len() > 0 { s.saved = NOWHERE; s.notice("This project was repaired", "Some data could not be used as saved and was corrected:\n\n${std.text.join(["• $r" for r in repairs], "\n")}") }
+    if s.message == "" { s.message = "Opened." }
+}
+
+/// What stands under the scene list about the project itself; mostly nothing.
+pub fn State.document_note(s: State) -> str {
+    if s.filing.note != "" { s.filing.note.clone() } else if s.filing.recovered { "Recovered — not saved yet" } else if s.project.migrated_from.is_some() { "Converted from an older format" } else { "" }
+}
+
+/// How many parts the project brings along that the library has with other data.
+fn State.skipped_parts(s: State) -> u64 {
+    let n: u64 = 0
+    for d in s.own_parts().0 { if s.base.any({ b => b.0.id == d.id && b.0 != d }) { n += 1 } }
+    n
+}
+
+/// The project is the newest in the list of the Start page, and its folder the first of the file windows.
+fn State.remember_file(mut s: State, path: str) {
+    if path == "" { return }
+    s.settings.push_recent(path)
+    s.settings.last_dir = std.path.parent(lab_system.plain(path)) ?? ""
+}
+
+/// Where a file window begins: in the folder of the project, or else the one used last.
+pub fn State.first_dir(s: State) -> Option<str> {
+    let d = if s.project.path != "" { std.path.parent(lab_system.plain(s.project.path)) ?? "" } else { s.settings.last_dir.clone() }
+    if d == "" { .None } else { .Some(lab_system.shown(d)) }
+}
+
+/// Does the file jobs in the window itself when there is no worker, as in tests and before the window opens.
+pub fn State.settle(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.filing.beside { return }
+    while s.filing.jobs.len() > 0 {
+        let .Some(j) = (try s.filing.jobs.remove(0)).ok() else { return }
+        if do_file(j) is .Some(n) { s.take_file_news(move n) }
+    }
+}
+
+/// Offers what crashed windows left, one after the other, when nothing else is open.
+pub fn State.offer_recovery(mut s: State) needs { std.sys.Clock } {
+    if s.layer != .None || s.filing.found.len() == 0 || s.filing_now() { return }
+    let c = s.filing.found[0].clone()
+    let name = if c.info is .Some(i) { i.title.clone() } else { "Untitled" }
+    let text = "“$name” — autosaved ${date_time(c.saved_ms)[11..]}"
+    if c.info is .Some(i) && i.path != "" { text = "$text, original file: ${lab_system.shown(i.path)}" }
+    let buttons: Vec<(str, str)> = [("Restore", "note.restore"), ("Discard", "note.discard"), ("Later", "note.later")]
+    if c.is_newer() { text = "$text\n\nIt was saved by a newer OptoTable. Update OptoTable to restore it."; buttons = [("Later", "note.later")] } else if s.is_changed() { text = "$text\n\nSave the current document and start OptoTable again to restore this one."; buttons = [("Discard", "note.discard"), ("Later", "note.later")] }
+    s.layer = .Note(Notice { title: "Recover unsaved changes?", text, buttons, esc: "note.later" })
+}
+
+/// The answer to it.
+pub fn State.answer_recovery(mut s: State, id: str) {
+    if s.filing.found.len() == 0 { return }
+    let .Some(c) = (try s.filing.found.remove(0)).ok() else { return }
+    s.filing.jobs.push(if id == "note.restore" { .Recover(move c) } else { .LetGo { dir: c.dir.clone(), delete: id == "note.discard" } })
+}
+
+/// "2026-05-04 13:07" in local time.
+pub fn date_time(ms: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1000000 }
+    let zone = (try std.sys.Clock.zone_offset(t)).ok() ?? 0
+    let secs = (ms / 1000).to_i64() + zone
+    let day = secs / 86400
+    let left = secs - day * 86400
+    // The calendar day from the days since 1970, counted in years that begin in March.
+    let z = day + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$y-${two(m)}-${two(d)} ${two(left / 3600)}:${two(left / 60 % 60)}"
+}
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A sheet with a text and its buttons.
+pub fn note_sheet(mut v: ui.View<Msg>, t: lab_widgets.Look, n: Notice) {
+    sheet(mut v, t, 420.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", lab_widgets.cut(mut v, n.title, ui.Font.sized(15.0, lab_widgets.SEMIBOLD), 376.0), 15.0, lab_widgets.SEMIBOLD, t.text)
+        let st = v.style(ui.Style { color: .Some(t.soft), font: lab_widgets.body() })
+        v.text_box("text", n.text, .Fixed(380.0), .Hug, st)
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            for k in 0..n.buttons.len() {
+                let i = n.buttons.len() - 1 - k
+                let b = n.buttons[i].clone()
+                lab_widgets.pill(mut v, b.1, b.0, t, true, if i == n.usual { 1 } else if b.1 == "note.discard" { 2 } else { 0 }, .Run(b.1.clone()))
+            }
+        }
+        v.key(.Enter, ui.Mods {}, .Run(n.buttons[n.usual].1.clone()))
+    }
+}

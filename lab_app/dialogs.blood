@@ -1,0 +1,136 @@
+/// The palette, the question about unsaved changes, the list of shortcuts and About.
+namespace lab_app
+
+/// The same words on every shortcut row: what, and which keys.
+pub fn shortcut_rows(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in s.actions { if a.keys != "" && has_button(a.id) { out.push((a.label.clone(), lab_system.keys(a.keys))) } }
+    move out
+}
+
+/// Keys and mouse moves that are not actions.
+pub const HAND_KEYS: [(str, str); 8] = [("Select nothing, or close what is open", "Esc"), ("Move the selected parts by one hole", "Arrows"), ("Move them by five holes", "Shift+arrows"), ("Move them by 1 mm", "Alt+arrows"), ("Next or previous part, after a click in the scene list", "Down, Up"), ("Open the menus", "F10 or Alt+letter"), ("Next field or button", "Tab"), ("Run the button with the frame", "Enter")]
+pub const MOUSE: [(str, str); 10] = [("Select", "Click"), ("Add a part to the selection, or take it away", "Ctrl+click"), ("Select everything between two parts of the scene list", "Shift+click"), ("Select the whole stack of a part", "Alt+click, or click again"), ("Menu", "Right-click"), ("Zoom", "Wheel"), ("Turn the 3D view", "Shift+middle-drag, or drag"), ("Slide the 3D view", "Middle-drag, or right-drag"), ("Look from a side", "Click the view cube"), ("Slide a zoomed 2D page", "Drag")]
+
+/// A sheet in the middle of the darkened window.
+pub fn sheet(mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("sheet layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.sheet), radius: 12.0, border_w: t.line, border: .Some(t.sheet_border), pad: ui.Insets.all(20.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+            v.col("sheet", ui.Box { style: st, w: .Fixed(w), h: .Hug, gap: 12.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                body(mut v)
+            }
+        }
+    }
+}
+
+pub fn ask_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    sheet(mut v, t, 420.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", lab_widgets.cut(mut v, "Save changes to “${project_name(s)}”?", ui.Font.sized(15.0, lab_widgets.SEMIBOLD), 376.0), 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "why", "Your changes will be lost if you don't save them.", 13.0, lab_widgets.REGULAR, t.soft)
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Dismiss)
+            lab_widgets.pill(mut v, "drop", "Don't Save", t, true, 2, .Answer(false))
+            lab_widgets.pill(mut v, "save", "Save", t, true, 1, .Answer(true))
+        }
+        v.key(.Enter, ui.Mods {}, .Answer(true))
+    }
+}
+
+priv fn pair(mut v: ui.View<Msg>, key: str, a: str, b: str, t: lab_widgets.Look) {
+    v.row(key, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+        lab_widgets.ink_text(mut v, "what", a, 13.0, lab_widgets.REGULAR, t.text)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "keys", b, 13.0, lab_widgets.REGULAR, t.soft)
+    }
+}
+
+pub fn shortcuts_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let high = (v.height() - 160.0).min(560.0)
+    sheet(mut v, t, 520.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Keyboard shortcuts", 15.0, lab_widgets.SEMIBOLD, t.text)
+        v.scroll("list", ui.Box { h: .Fixed(high), pad: ui.Insets { right: 12.0 } }) { mut v =>
+            for r in shortcut_rows(s) { pair(mut v, "a ${r.0}", r.0, r.1, t) }
+            v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
+            for r in HAND_KEYS { pair(mut v, "h ${r.0}", r.0, lab_system.keys(r.1), t) }
+            v.row("mouse", ui.Box { h: .Fixed(34.0), align: .End }) { mut v => lab_widgets.ink_text(mut v, "text", "Mouse", 13.0, lab_widgets.SEMIBOLD, t.text) }
+            for r in MOUSE { pair(mut v, "m ${r.0}", r.0, lab_system.keys(r.1), t) }
+        }
+        v.row("end", ui.Box { h: .Hug, justify: .End }) { mut v => lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Dismiss) }
+    }
+}
+
+/// The version in workspace.blood; a test compares them.
+pub const BLOOD: str = "0.0.27"
+
+/// Real numbers: from the register, the part library and the project.
+pub fn about_rows(s: State) -> Vec<(str, str)> {
+    let n = lab_live.count_features(lab_live.features())
+    [
+        ("Version", lab_system.VERSION),
+        ("Written in", "Blood $BLOOD"),
+        ("Functions of version 0.0.27 that work here", "${n.0} of ${n.0 + n.1}"),
+        ("Parts in the library", "${s.parts.defs.len()}"),
+        ("Project file format", ".labsetup, version 3"),
+    ]
+}
+
+pub fn about_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    sheet(mut v, t, 460.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "OptoTable", 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.wrapped(mut v, "what", "Design optical setups on a lab table, in 3D and as a 2D diagram.", 416.0, t.soft)
+        v.col("facts", ui.Box { h: .Hug }) { mut v => for r in about_rows(s) { pair(mut v, r.0, r.0, r.1, t) } }
+        lab_widgets.ink_text(mut v, "licences", "Licences", 13.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.wrapped(mut v, "own", "OptoTable: GNU Affero General Public License, version 3. It comes without any warranty. Source: $HOME", 416.0, t.soft)
+        lab_widgets.wrapped(mut v, "font", "Inter typeface: The Inter Project Authors, SIL Open Font License 1.1.", 416.0, t.soft)
+        lab_widgets.wrapped(mut v, "blood", "Blood standard library, window toolkit and file dialogs: MIT License.", 416.0, t.soft)
+        lab_widgets.wrapped(mut v, "tone", "Tony McMapface tone curve by Tomasz Stachowiak: MIT or Apache 2.0.", 416.0, t.soft)
+        if lab_system.here() == .Linux { lab_widgets.wrapped(mut v, "wgpu", "wgpu-native: MIT or Apache 2.0.", 416.0, t.soft) }
+        lab_widgets.wrapped(mut v, "texts", "The texts are in the folder “licenses” of the package.", 416.0, t.soft)
+        v.row("end", ui.Box { h: .Hug, justify: .End }) { mut v => lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Dismiss) }
+    }
+}
+
+pub fn palette(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let top = v.height() / 6.0
+    let side = ((v.width() - 560.0) / 2.0).max(0.0)
+    v.stack("palette layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: side, top } }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 6.0, border_w: if t.line > 1.0 { t.line } else { 0.0 }, border: .Some(t.panel_border), pad: ui.Insets.all(8.0), shadow_blur: 24.0, shadow_alpha: 0.5 })
+            v.col("palette", ui.Box { style: st, w: .Fixed(560.0), h: .Hug, gap: 2.0 }) { mut v =>
+                v.describe_dialog()
+                let f = v.style(ui.Style { bg: .Some(t.control), radius: 6.0, color: .Some(if s.query == "" { t.faint } else { t.text }), caret_ink: .Some(t.text), font: lab_widgets.body(), pad: ui.Insets.xy(10.0, 0.0) })
+                v.field("query", "Search actions…", s.query, ui.FieldSpec { h: .Fixed(34.0), font: .Some(lab_widgets.body()), style: f }) { move x => .Query(move x) }
+                v.on_key(.Down, ui.Mods {}, .Go(.Next))
+                v.on_key(.Up, ui.Mods {}, .Go(.Back))
+                v.on_key(.Enter, ui.Mods {}, .Go(.Take))
+                v.on_key(.Escape, ui.Mods {}, .Dismiss)
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                for i in 0..least(s.found.len(), PALETTE_ROWS) { palette_row(s, mut v, t, s.found[i], i) }
+                if s.found.len() == 0 { v.row("none", ui.Box { h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "No matching actions", 11.0, lab_widgets.REGULAR, t.soft) } }
+            }
+        }
+    }
+}
+
+priv fn palette_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, f: lab_live.Feature, i: u64) {
+    let ready = can_run(s, f.id)
+    let st = v.style(ui.Style { bg: .Some(if i == s.row { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if i == s.row { .None } else { .Some(t.control_hover) }, radius: 6.0 })
+    v.row("r$i", ui.Box { style: st, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        lab_widgets.ink_text(mut v, "title", f.title, 13.0, lab_widgets.REGULAR, if ready { t.text } else { t.faint })
+        lab_widgets.ink_text(mut v, "group", f.area[12..], 11.0, lab_widgets.REGULAR, if ready { t.soft } else { t.faint })
+        v.spacer("free", .Fill, .Fixed(1.0))
+        let keys = if action(s.actions, f.id) is .Some(a) { lab_system.keys(a.keys) } else { "" }
+        lab_widgets.ink_text(mut v, "keys", keys, 11.0, lab_widgets.REGULAR, if ready { t.soft } else { t.faint })
+    }
+    v.describe_label(f.title)
+    lab_widgets.act(mut v, ready, i == s.row, "", .Run(f.id.clone()))
+}

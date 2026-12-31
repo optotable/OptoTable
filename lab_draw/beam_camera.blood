@@ -1,0 +1,101 @@
+/// What a camera would see where it meets a beam, and the list of pinned points.
+namespace lab_draw
+
+/// Size of the camera's picture in pixels.
+pub const FRAME_W: u64 = 160
+pub const FRAME_H: u64 = 100
+pub const MAX_PINS: u64 = 8
+
+/// The beam at a point: 1/e² radius, brightness and power against those at the laser, and how many beams pass.
+@derive(Copy, Eq)
+pub struct Spot { source: u64, distance: f64, w: f64, peak: f64, power: f64, wavelength_nm: f64, passes: u64 }
+
+pub struct PinError { text: str }
+
+pub fn beam_camera(t: lab_optics.Trace, at: math.DVec3) -> Option<Spot> {
+    let all = t.probe(at, lab_optics.PROBE_TOL_MM)
+    if all.len() == 0 { return .None }
+    let r = all[0]
+    let w0 = r.w
+    for s in t.segments { if s.source == r.source && s.path_start == 0.0 { w0 = s.w_start; break } }
+    .Some(Spot { source: r.source, distance: r.distance, w: r.w, peak: if r.w > 0.0 { r.power * w0 * w0 / (r.w * r.w) } else { 0.0 }, power: r.power, wavelength_nm: t.segments[r.segment].wavelength_nm, passes: all.len() })
+}
+
+/// "Pin n" with the lowest free number.
+pub fn next_pin_name(pins: [lab_core.BeamPin]) -> str {
+    let n: u64 = 1
+    while pins.any({ p => p.name == "Pin $n" }) { n += 1 }
+    "Pin $n"
+}
+
+/// The pins with a new one; none when there is one at this point already.
+pub fn pin_added(pins: [lab_core.BeamPin], at: math.DVec3, name: str) -> Option<Vec<lab_core.BeamPin>> fails { PinError } {
+    if pins.len() >= MAX_PINS { fail PinError { text: "Up to $MAX_PINS pins. Delete one to pin another." } }
+    if pins.any({ p => p.at.distance(at) < 1e-6 }) { return .None }
+    let out = pins.to_vec()
+    out.push(lab_core.BeamPin { name: if name.trim() == "" { next_pin_name(pins) } else { name.trim().clone() }, at })
+    .Some(move out)
+}
+
+pub fn pin_removed(pins: [lab_core.BeamPin], i: u64) -> Option<Vec<lab_core.BeamPin>> { if i < pins.len() { .Some([pins[k].clone() for k in 0..pins.len() if k != i]) } else { .None } }
+
+/// The pins with a new name for one of them; none when it has this name already.
+pub fn pin_renamed(pins: [lab_core.BeamPin], i: u64, text: str) -> Option<Vec<lab_core.BeamPin>> fails { PinError } {
+    let name = text.trim().clone()
+    if i >= pins.len() { fail PinError { text: "no pin ${i + 1}" } }
+    if name == "" { fail PinError { text: "a pin needs a name" } }
+    if pins[i].name == name { return .None }
+    let out = pins.to_vec()
+    out[i].name = move name
+    .Some(move out)
+}
+
+priv fn decade(x: f64) -> f64 { std.f64.pow(10.0, std.f64.floor(std.f64.log10(x))) }
+
+/// Width in mm of a picture that shows a spot of radius `w` well: 1, 2 or 5 times a power of ten.
+pub fn frame_width_mm(w: f64) -> f64 {
+    if !(w > 0.0 && w.is_finite()) { return 1.0 }
+    let x = 6.0 * w
+    for k in [1.0f64, 2.0, 5.0, 10.0] { if k * decade(x) >= x * (1.0 - 1e-9) { return k * decade(x) } }
+    10.0 * decade(x)
+}
+
+/// A round length of at most a quarter of the picture.
+pub fn scale_bar_mm(width: f64) -> f64 {
+    let x = width / 4.0
+    for k in [5.0f64, 2.0] { if k * decade(x) <= x * (1.0 + 1e-9) { return k * decade(x) } }
+    decade(x)
+}
+
+priv const STOPS: [(f64, f64, f64, f64); 8] = [(0.0, 0.0, 0.0, 0.0), (0.12, 40.0, 0.0, 110.0), (0.28, 0.0, 50.0, 255.0), (0.45, 0.0, 210.0, 230.0), (0.6, 40.0, 220.0, 40.0), (0.76, 255.0, 230.0, 0.0), (0.9, 255.0, 50.0, 0.0), (1.0, 255.0, 255.0, 255.0)]
+
+priv fn between(p: f64, r: f64, u: f64) -> u8 { std.f64.round(p + (r - p) * u).to_u8() }
+
+/// The colour for a brightness from 0 to 1, as beam profilers show it.
+pub fn spot_color(v: f64) -> (u8, u8, u8) {
+    let x = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    let k: u64 = 0
+    while k < 6 && STOPS[k + 1].0 <= x { k += 1 }
+    let a = STOPS[k]
+    let b = STOPS[k + 1]
+    let u = (x - a.0) / (b.0 - a.0)
+    (between(a.1, b.1, u), between(a.2, b.2, u), between(a.3, b.3, u))
+}
+
+/// The picture of a round spot in the middle of a field `width_mm` wide: four bytes to the pixel.
+pub fn spot_picture(w: f64, width_mm: f64, wide: u64, high: u64) -> Vec<u8> {
+    let tall = width_mm * high.to_f64() / wide.to_f64()
+    let out: Vec<u8> = Vec.filled(wide * high * 4, 255u8)
+    for j in 0..high {
+        let y = ((j.to_f64() + 0.5) / high.to_f64() - 0.5) * tall
+        for i in 0..wide {
+            let x = ((i.to_f64() + 0.5) / wide.to_f64() - 0.5) * width_mm
+            let c = spot_color(if w > 0.0 { std.f64.exp(-2.0 * (x * x + y * y) / (w * w)) } else { 0.0 })
+            let k = 4 * (j * wide + i)
+            out[k] = c.0
+            out[k + 1] = c.1
+            out[k + 2] = c.2
+        }
+    }
+    move out
+}

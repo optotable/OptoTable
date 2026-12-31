@@ -1,0 +1,18 @@
+namespace lab_parts
+
+priv fn part(generator: str, params: lab_core.Params) -> lab_core.PartDef {
+    lab_core.PartDef { id: "x", name: "x", category: "test", geometry: .Parametric { generator: generator.clone(), params: params.clone() } }
+}
+
+test "sizes come from the project, then the part, then the usual ones" {
+    let own = lab_core.Params {}
+    own.set("length", .Number(30.0))
+    let longer = lab_core.Params {}
+    longer.set("length", .Number(80.0))
+    assert build(part("post", own), lab_core.Params {})?.bounds().1.z == 30.0
+    assert build(part("post", own), longer)?.bounds().1.z == 80.0
+    assert build(part("post", lab_core.Params {}), lab_core.Params {})?.bounds().1.z == 50.0
+    longer.set("length", .Number(-5.0))
+    assert build(part("post", own), longer)?.bounds().1.z == 50.0
+    assert try { let _ = build(part("banana", own), own)?; "" } catch { ShapeError { text } => text } == "Unknown part generator \"banana\"."
+}

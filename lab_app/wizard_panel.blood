@@ -1,0 +1,183 @@
+/// The connector wizard in the window: the part stands alone in the picture, a click on it asks what is there, and
+/// the panel on the right takes the answers. The rules are in lab_import/wizard.blood.
+namespace lab_app
+
+pub const THREADS: [str; 4] = ["M4", "M6", "8-32", "1/4-20"]
+
+pub enum WizardStep {
+    Head(bool)
+    Hole
+    Optic
+    Fit(lab_import.Fit)
+    Thread(u64)
+    Male(bool)
+    Kind(u64)
+    Way(u64)
+    /// A field: 0 the diameter, 1 the clear aperture, 2 the wavelength.
+    Text(u64, str)
+    Back
+    Add
+    Remove(u64)
+    Cancel
+    Save
+}
+
+/// "Edit connectors…": opens the wizard for a part of the user's own library, as soon as its mesh is there.
+pub fn State.define_connectors(mut s: State, id: str) {
+    s.wizard_waits = ""
+    if s.catalog.origin(id) != .Some(.User) { s.say("Only parts in your own library can get new connectors."); return }
+    let .Some(d) = s.parts.get(id) else { return }
+    let def = d.to_owned()
+    let .Mesh { asset: name } = def.geometry else { s.say("This part has no mesh to click on."); return }
+    let asset = name.clone()
+    let mesh = s.whole_mesh(asset)
+    if mesh.corners.len() == 0 {
+        s.want_mesh(asset)
+        if s.errands.len() > 0 || s.waiting > 0 { s.wizard_waits = id.clone(); s.message = "Reading ${def.name}…" } else { s.trouble("The mesh of ${def.name} could not be read.") }
+        return
+    }
+    split_view(mut s, false, false)
+    s.focus = false
+    s.layer = .None
+    s.end_place()
+    set_tool(mut s, .Select)
+    select(mut s, 0)
+    if s.wizard.is_none() { s.wizard_back = .Some(s.camera) }
+    s.wizard = .Some(lab_import.connector_wizard(def, move mesh))
+    s.wizard_text = ["", "", ""]
+    s.box = .None
+    s.message = ""
+    s.build()
+    s.camera = s.scene.view.portrait()
+}
+
+/// Closes the wizard; the room is shown again as it was.
+pub fn State.close_wizard(mut s: State) {
+    s.wizard = .None
+    if std.mem.replace(mut s.wizard_back, .None) is .Some(c) { s.camera = c }
+    s.build()
+}
+
+/// A click on the part.
+pub fn State.click_part(mut s: State, x: f64, y: f64) {
+    let hit = lab_render.pick_point(s.scene.view, s.camera, s.size(), math.DVec2.new(x, y))
+    let .Some(p) = hit else { return }
+    let .Some(w) = std.mem.replace(mut s.wizard, .None) else { return }
+    w.click(p.0, p.1)
+    s.wizard = .Some(move w)
+}
+
+pub fn wizard_step(mut s: State, move m: WizardStep) needs { std.sys.Fs } {
+    let .Some(w) = std.mem.replace(mut s.wizard, .None) else { return }
+    let changed = false
+    match move m {
+        .Head(on) => w.set_head(on)
+        .Hole => { w.find_hole(); s.wizard_text[0] = lab_core.format_decimal(w.diameter, 6) }
+        .Optic => { w.ask_optic(); s.wizard_text[1] = "" }
+        .Fit(f) => w.fit = f
+        .Thread(i) => w.spec = THREADS[i].clone()
+        .Male(on) => w.male = on
+        .Kind(i) => w.optic = i
+        .Way(i) => w.way = i
+        .Text(i, text) => s.wizard_text[i] = move text
+        .Back => { w.stage = .Wait; w.message = "" }
+        .Remove(i) => { w.remove(i); changed = true }
+        .Add => {
+            let bad = ""
+            let n = (try std.num.parse_f64(s.wizard_text[if w.stage == .Hole { 0 } else if w.stage == .Optic { 1 } else { 2 }].trim().replace(",", "."))).ok()
+            let good = n is .Some(x) && x > 0.0 && x < 1e7
+            if w.stage == .Hole && w.fit != .Thread { if good { w.diameter = n ?? 0.0 } else { bad = "Enter the diameter in mm." } }
+            if w.stage == .Optic { w.aperture = .None; if s.wizard_text[1].trim() != "" { if good { w.aperture = n } else { bad = "Enter the clear aperture in mm, or nothing." } } }
+            if w.stage == .Head { w.wave = if good { n } else { .None } }
+            if bad == "" { w.add(); changed = true } else { w.message = bad }
+        }
+        .Cancel => { s.close_wizard(); return }
+        .Save => {
+            let def = w.def.clone()
+            try { lab_catalog.write_part(s.folders.library, def)? } catch { lab_catalog.StoreError { text } => { w.message = "Could not save: $text"; s.wizard = .Some(move w); return } }
+            s.close_wizard()
+            let name = def.name.clone()
+            s.forget_picture(def.id)
+            s.add_part(def, .User)
+            s.say("Saved the connectors of $name.")
+            return
+        }
+    }
+    s.wizard = .Some(move w)
+    if changed { s.build() }
+}
+
+// ---- the panel ----
+
+priv fn small_button(mut v: ui.View<Msg>, key: str, label: str, t: lab_widgets.Look, on: bool, w: f32, move msg: WizardStep) {
+    let st = v.style(ui.Style { bg: .Some(if on { t.accent } else { t.control }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 })
+    v.row(key, ui.Box { style: st, w: .Fixed(w), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "label", lab_widgets.cut(mut v, label, ui.Font.sized(12.0, lab_widgets.SEMIBOLD), w - 8.0), 12.0, lab_widgets.SEMIBOLD, if on { t.on_accent } else { t.text }) }
+    v.describe_label(label)
+    lab_widgets.act(mut v, true, on, "", .Wizard(move m_of(move msg)))
+}
+priv fn m_of(move m: WizardStep) -> WizardStep { move m }
+
+priv fn pair_of(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, a: str, b: str, second: bool, w: f32, move x: WizardStep, move y: WizardStep) {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v => small_button(mut v, "a", a, t, !second, (w - 6.0) / 2.0, move x); small_button(mut v, "b", b, t, second, (w - 6.0) / 2.0, move y) }
+}
+
+priv fn number_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, label: str, hint: str, i: u64) {
+    v.row("number $i", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+        lab_widgets.ink_text(mut v, "label", label, 13.0, lab_widgets.REGULAR, t.soft)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.search_box(mut v, "field", hint, s.wizard_text[i], t, .Fixed(96.0), 26.0, false) { move x => .Wizard(.Text(i, move x)) }
+        v.on_key(.Enter, ui.Mods {}, .Wizard(.Add))
+    }
+}
+
+pub fn wizard_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: lab_import.Wizard, wide: f32) {
+    let room = wide - 2.0 * SIDE - 6.0
+    v.scroll("wizard", ui.Box { w: .Fixed(wide), h: .Fill, gap: 6.0, pad: ui.Insets { left: SIDE, right: SIDE, top: 12.0, bottom: 12.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, "Connectors · ${w.def.name}", ui.Font.sized(13.0, lab_widgets.SEMIBOLD), room), 13.0, lab_widgets.SEMIBOLD, t.text)
+        pair_of(mut v, "what", t, "Generic", "Laser head", w.head, room, .Head(false), .Head(true))
+        title(mut v, "DEFINED", t)
+        let rows = w.rows()
+        if rows.len() == 0 { lab_widgets.ink_text(mut v, "none", "None yet.", 11.0, lab_widgets.REGULAR, t.faint) }
+        // A long list keeps its own scroll, so that the question under it stays in sight.
+        if rows.len() > 0 { v.scroll("defined", ui.Box { w: .Fixed(room), h: .Fixed(least(rows.len(), if w.stage == .Wait { 16 } else { 8 }).to_f32() * 24.0) }) { mut v => for i in 0..rows.len() {
+            v.row("d$i", ui.Box { w: .Fixed(room), h: .Fixed(24.0), align: .Center, pad: ui.Insets { right: 6.0 } }) { mut v =>
+                lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, rows[i], ui.Font.sized(12.0, lab_widgets.REGULAR), room - 34.0), 12.0, lab_widgets.REGULAR, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.round_button(mut v, "x", "x", "Remove ${rows[i]}", t, 20.0, 12.0, true, .Wizard(.Remove(i)))
+            }
+        } } }
+        match w.stage {
+            .Wait => { title(mut v, "ADD", t); lab_widgets.wrapped(mut v, "hint", if w.head { "Click the beam exit point on the part." } else { "Click a hole or an optical face on the part." }, room, t.soft) }
+            .Ask => {
+                title(mut v, "WHAT IS HERE?", t)
+                small_button(mut v, "hole", "Hole / bore here", t, false, room, .Hole)
+                small_button(mut v, "optic", "Optical face here", t, false, room, .Optic)
+            }
+            .Hole => {
+                title(mut v, "HOLE", t)
+                v.row("fit", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v => for k in [("Thread", lab_import.Fit.Thread), ("Bore", .Bore), ("Optic bore", .OpticBore)] { small_button(mut v, k.0, k.0, t, w.fit == k.1, (room - 12.0) / 3.0, .Fit(k.1)) } }
+                if w.fit == .Thread {
+                    v.row("threads", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v => for i in 0..THREADS.len() { small_button(mut v, THREADS[i], if i == 3 { "¼-20" } else { THREADS[i] }, t, w.spec == THREADS[i], (room - 18.0) / 4.0, .Thread(i)) } }
+                    if w.hole is .Some(h) { lab_widgets.ink_text(mut v, "found", "Found: Ø${std.text.fmt_f64_fixed_ties_even(h.diameter, 2)} mm", 11.0, lab_widgets.REGULAR, t.faint) }
+                } else { number_row(s, mut v, t, "Diameter mm", "", 0) }
+                pair_of(mut v, "side", t, "Male", "Female", !w.male, room, .Male(true), .Male(false))
+            }
+            .Optic => {
+                title(mut v, "OPTICAL FACE", t)
+                for i in 0..lab_import.OPTICS.len() { small_button(mut v, "o$i", lab_import.OPTICS[i].1, t, w.optic == i, room, .Kind(i)) }
+                number_row(s, mut v, t, "Clear aperture", "optional", 1)
+                let note = lab_import.optic_note(lab_import.OPTICS[w.optic].0)
+                if note != "" { lab_widgets.wrapped(mut v, "note", note, room, t.soft) }
+            }
+            .Head => {
+                title(mut v, "LASER HEAD", t)
+                small_button(mut v, "way0", lab_import.WAYS[0], t, w.way == 0, room, .Way(0))
+                v.row("ways", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v => for i in 1..5u64 { small_button(mut v, "way$i", lab_import.WAYS[i], t, w.way == i, (room - 18.0) / 4.0, .Way(i)) } }
+                number_row(s, mut v, t, "Wavelength nm", "", 2)
+            }
+        }
+        if w.message != "" { lab_widgets.wrapped(mut v, "message", w.message, room, t.warning) }
+        if w.stage != .Wait { v.row("step", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v => lab_widgets.pill(mut v, "back", "Back", t, true, 0, .Wizard(.Back)); if w.stage != .Ask { lab_widgets.pill(mut v, "add", "Add", t, true, 1, .Wizard(.Add)) } } }
+        v.row("end", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 10.0 } }) { mut v => lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Wizard(.Cancel)); lab_widgets.pill(mut v, "save", "Save", t, true, 1, .Wizard(.Save)) }
+    }
+}

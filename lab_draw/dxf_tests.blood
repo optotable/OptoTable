@@ -1,0 +1,121 @@
+namespace lab_draw
+
+/// A DXF text; entities are written as "code value" with commas between them.
+priv fn drawing(units: i64, entities: Vec<str>) -> str {
+    let s = "0\nSECTION\n2\nHEADER\n"
+    if units >= 0 { s = "${s}9\n$$INSUNITS\n70\n$units\n" }
+    s = "${s}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    for e in entities { for c in std.text.split(e, ",") { let w = std.text.split(c.trim(), " "); s = "$s${w[0]}\n${w[1]}\n" } }
+    "${s}0\nENDSEC\n0\nEOF\n"
+}
+
+priv fn poly(pts: Vec<(f64, f64)>) -> str {
+    let s = "0 LWPOLYLINE, 90 ${pts.len()}, 70 1"
+    for p in pts { s = "$s, 10 ${p.0}, 20 ${p.1}" }
+    move s
+}
+priv fn slab(x0: f64, y0: f64, x1: f64, y1: f64) -> str { poly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]) }
+priv fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> str { "0 LINE, 10 $x0, 20 $y0, 11 $x1, 21 $y1" }
+priv fn sweep(cx: f64, r: f64, a0: f64, a1: f64, down: bool) -> str { "0 ARC, 10 $cx, 20 0, 40 $r, 50 $a0, 51 $a1${if down { ", 210 0, 220 0, 230 -1" } else { "" }}" }
+priv fn why(text: str) -> str { try { let _ = outline_from_dxf(text)?; "" } catch { DxfError { text: t } => t } }
+priv fn close2(a: math.DVec2, x: f64, y: f64, tol: f64) -> bool { (a.x - x).abs() < tol && (a.y - y).abs() < tol }
+
+test "a drawn rectangle is centred, in millimetres or inches" {
+    let o = outline_from_dxf(drawing(4, [slab(0.0, 0.0, 600.0, 300.0)]))?
+    assert o.corners.len() == 4 && o.size == math.DVec2.new(600.0, 300.0) && o.zones.len() == 0 && o.notes.len() == 0
+    let b = lab_geom.bounds(o.corners)
+    assert b.0 == math.DVec2.new(-300.0, -150.0) && b.1 == math.DVec2.new(300.0, 150.0) && lab_geom.signed_area(o.corners) > 0.0
+    assert close2(outline_from_dxf(drawing(1, [slab(0.0, 0.0, 12.0, 6.0)]))?.size, 304.8, 152.4, 1e-9)
+    let bare = outline_from_dxf(drawing(-1, [slab(0.0, 0.0, 100.0, 100.0)]))?
+    assert bare.notes[0] == "The DXF has no $$INSUNITS; read as millimetres."
+    let old = "0 POLYLINE, 70 1, 0 VERTEX, 10 0, 20 0, 0 VERTEX, 10 400, 20 0, 0 VERTEX, 10 400, 20 200, 0 VERTEX, 10 0, 20 200, 0 SEQEND"
+    assert outline_from_dxf(drawing(4, [old]))?.corners.len() == 4
+}
+
+test "lines, arcs and bulges join into one outline" {
+    let o = outline_from_dxf(drawing(4, [line(0.0, -50.0, 100.0, -50.0), sweep(100.0, 50.0, 270.0, 90.0, false), line(100.0, 50.0, 0.0, 50.0), sweep(0.0, 50.0, 90.0, 270.0, false)]))?
+    assert close2(o.size, 200.0, 100.0, 0.2) && o.corners.len() > 8 && o.corners.len() <= 128 && !(o.notes.any { n => n.contains("open") })
+    let b = outline_from_dxf(drawing(4, ["0 LWPOLYLINE, 90 4, 70 1, 10 0, 20 0, 42 1, 10 100, 20 0, 10 100, 20 100, 10 0, 20 100"]))?
+    assert b.size.y > 140.0
+    let up = bulge_points(math.DVec2.ZERO, math.DVec2.new(100.0, 0.0), 0.5)
+    assert (up.all { p => p.y <= 1e-9 }) && (up.any { p => p.y < -20.0 })
+    let low = bulge_points(math.DVec2.ZERO, math.DVec2.new(100.0, 0.0), -0.5)
+    assert (low.all { p => p.y >= -1e-9 }) && (low.any { p => p.y > 20.0 })
+    // Half a millimetre between two ends is too much, also in inches.
+    assert why(drawing(1, [line(0.0, 0.0, 10.0, 0.0), line(10.02, 0.0, 10.0, 5.0), line(10.0, 5.0, 0.0, 0.0)])).contains("closed")
+}
+
+test "loops inside the outline become zones" {
+    let o = outline_from_dxf(drawing(4, [slab(0.0, 0.0, 600.0, 300.0), "0 CIRCLE, 10 300, 20 150, 40 40", slab(50.0, 50.0, 100.0, 80.0)]))?
+    assert o.zones.len() == 2
+    let .Circle { center, radius } = o.zones[0].shape else { assert false; return }
+    assert (radius - 40.0).abs() < 0.1 && center.length() < 0.1
+    let .Rect { size, .. } = o.zones[1].shape else { assert false; return }
+    assert close2(size, 50.0, 30.0, 1e-9) && o.zones[1].name == "Cut-out 2"
+}
+
+test "arcs and circles drawn on the back are mirrored" {
+    let half = outline_from_dxf(drawing(4, [sweep(50.0, 100.0, 0.0, 180.0, true), line(-150.0, 0.0, 50.0, 0.0)]))?
+    assert close2(half.size, 200.0, 100.0, 0.5)
+    assert why(drawing(4, [sweep(50.0, 100.0, 0.0, 180.0, false), line(-150.0, 0.0, 50.0, 0.0)])) != ""
+    let ends = [line(0.0, 100.0, 0.0, 0.0), line(0.0, 0.0, -100.0, 0.0)]
+    let down = outline_from_dxf(drawing(4, [sweep(0.0, 100.0, 0.0, 90.0, true), ends[0].clone(), ends[1].clone()]))?
+    let flat = outline_from_dxf(drawing(4, [sweep(0.0, 100.0, 90.0, 180.0, false), ends[0].clone(), ends[1].clone()]))?
+    assert close2(down.size, flat.size.x, flat.size.y, 1e-6) && down.corners.len() == flat.corners.len()
+    let back = read_dxf(drawing(4, ["0 CIRCLE, 10 40, 20 0, 40 10, 210 0, 220 0, 230 -1"]))?
+    let b = lab_geom.bounds(back.0[0].points)
+    assert back.1.len() == 0 && ((b.0.x + b.1.x) / 2.0 + 40.0).abs() < 0.5
+    let tilted = read_dxf(drawing(4, ["0 CIRCLE, 10 40, 20 0, 40 10, 210 0.6, 220 0, 230 0.8"]))?
+    let c = lab_geom.bounds(tilted.0[0].points)
+    assert tilted.1[0].contains("tilted") && ((c.0.x + c.1.x) / 2.0 - 40.0).abs() < 0.5
+}
+
+test "a drawing that cannot be used says why" {
+    assert why("hello").contains("ASCII DXF") && why("").contains("ASCII DXF") && why("\0\0SECTION\0ENTITIES").contains("ASCII DXF")
+    assert why(drawing(4, [line(0.0, 0.0, 10.0, 0.0)])).contains("closed")
+    assert why(drawing(3, [slab(0.0, 0.0, 1.0, 1.0)])).contains("miles") && why(drawing(9, [slab(0.0, 0.0, 1.0, 1.0)])).contains("code 9")
+    assert why("0\nSECTION\n2\nHEADER\n0\nENDSEC\n") == "The DXF has no ENTITIES section."
+    for bad in ["0 ARC, 10 NaN, 20 0, 40 0, 50 0, 51 90", "0 LWPOLYLINE, 70 1, 10 inf, 20 0, 42 1e12, 10 10, 20 0, 10 10, 20 10", "0 LWPOLYLINE, 70 1, 10 0, 20 0, 10 200, 20 200, 10 200, 20 0, 10 0, 20 200"] { assert why(drawing(4, [bad.clone()])) != "" }
+}
+
+test "a dense outline is thinned, and many mixed pieces join quickly" {
+    let ring: Vec<(f64, f64)> = []
+    for k in 0..500 { let a = 6.283185307179586 * k.to_f64() / 500.0; ring.push((300.0 * a.cos(), 300.0 * a.sin())) }
+    let o = outline_from_dxf(drawing(4, [poly(ring)]))?
+    assert o.corners.len() <= 128 && o.corners.len() > 20
+    let n: u64 = 20000
+    let pieces: Vec<DxfPiece> = []
+    for k in 0..n {
+        let i = k * 7919 % n
+        let a = 6.283185307179586 * i.to_f64() / n.to_f64()
+        let b = 6.283185307179586 * ((i + 1) % n).to_f64() / n.to_f64()
+        let p: Vec<math.DVec2> = [math.DVec2.new(a.cos(), a.sin()).scale(500.0), math.DVec2.new(b.cos(), b.sin()).scale(500.0)]
+        if k % 3 == 0 { p.reverse() }
+        pieces.push(DxfPiece { points: move p })
+    }
+    let got = dxf_loops(pieces)
+    assert got.0.len() == 1 && got.1 == 0 && got.0[0].len() == n
+}
+
+test "the drawings of LabSetup become outlines with zones" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, f64, f64, u64, f64)> = [("rect_mm", 600.0, 450.0, 0, 1e-9), ("stadium_inch", 355.6, 101.6, 0, 0.5), ("plate_with_cutout", 800.0, 600.0, 1, 1e-9)]
+        for (name, w, h, zones, tol) in all {
+            let o = outline_from_dxf(std.sys.Fs.read_text("testdata/dxf/$name.dxf")?)?
+            assert close2(o.size, w, h, tol) && o.zones.len() == zones
+            let d = lab_core.Document.new("dxf")
+            let _ = lab_core.apply(mut d, add_dxf_platform(d, o, name)?)?
+            let p = d.platforms[0].clone()
+            p.validate()?
+            assert p.name == name && p.kind == .Custom && (p.hole_grid.clone() ?? lab_core.HoleGrid.metric()).exclusions.len() == zones
+        }
+    }
+}
+
+test "a DXF that was cut or holds damaged numbers says so" {
+    let whole = drawing(4, [slab(0.0, 0.0, 400.0, 250.0)])
+    let cut = whole.replace("0\nEOF\n", "")
+    let o = outline_from_dxf(cut)?
+    assert o.notes == ["The file has no end mark, so a part of the drawing may be missing."] && o.corners.len() == 4
+    for bad in ["nan", "inf", "4O0", ""] { assert why(whole.replace("400.0", bad)).contains("stands where a number belongs") }
+}

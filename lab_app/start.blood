@@ -1,0 +1,90 @@
+/// The Start page: shown when the window opens without a project, and from File > Start Page.
+namespace lab_app
+
+pub struct StartRow { name: str, folder: str, path: str, modified: str }
+
+pub struct Start {
+    /// A project is behind the page, and Escape goes back to it.
+    closable: bool = false
+    error: str = ""
+    rows: Vec<StartRow> = []
+}
+
+/// The projects used last that are still there, newest first.
+pub fn recent_files(all: Vec<str>) -> Vec<str> needs { std.sys.Fs } { [p.clone() for p in all if (try std.sys.Fs.exists(p)).ok() ?? false] }
+
+pub fn start_page(recent: Vec<str>) -> Vec<StartRow> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<StartRow> = []
+    for p in recent_files(recent) {
+        let named = if std.text.lower(p).ends_with("/project.json") { std.path.parent(p) ?? p } else { p.clone() }
+        let when = if (try std.sys.Fs.stat(p)).ok() is .Some(i) { date_time((i.modified.ns / 1000000).to_u64()) } else { "" }
+        out.push(StartRow { name: shown_name(p), folder: lab_system.shown(std.path.parent(named) ?? ""), path: lab_system.shown(p), modified: move when })
+    }
+    move out
+}
+
+pub fn State.open_start(mut s: State, closable: bool, error: str) needs { std.sys.Fs, std.sys.Clock } { s.start = .Some(Start { closable, error: error.clone(), rows: start_page(s.settings.recent) }) }
+
+/// The project that the window begins with: the one named, else the last one when that is wanted and nothing has to be
+/// recovered, else an empty room behind the Start page.
+pub fn State.begin(mut s: State, named: str, recover: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let last: Vec<str> = if named != "" { [named.clone()] } else if s.settings.reopen_last && !recover { recent_files(s.settings.recent) } else { [] }
+    if last.len() == 0 { s.put(lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive }); s.open_start(false, ""); return }
+    try { let p = lab_file.open(last[0])?; s.opened(move p) } catch { lab_file.FileError { text } => { s.put(lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive }); s.open_start(false, text) } }
+    // A project that opens without a remark needs no message at the start.
+    if s.message == "Opened." { s.message = "" }
+}
+
+priv fn recent_row(mut v: ui.View<Msg>, t: lab_widgets.Look, r: StartRow, i: u64, w: f32) {
+    v.row("recent $i", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()), hover_bg: .Some(t.control), radius: 6.0 }), w: .Fixed(w), h: .Fixed(44.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.col("names", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.name, lab_widgets.body(), w - 160.0), 13.0, lab_widgets.REGULAR, t.text)
+            lab_widgets.ink_text(mut v, "path", lab_widgets.cut(mut v, r.path, lab_widgets.caption(), w - 160.0), 11.0, lab_widgets.REGULAR, t.soft)
+        }
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "when", r.modified, 11.0, lab_widgets.REGULAR, t.soft)
+    }
+    v.describe_label("Open ${r.name}")
+    v.on_click(.Run("file.open_recent.$i"))
+}
+
+/// Covers the whole window. Settings, the library and the catalog open over it.
+pub fn start_layer(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Some(p) = s.start else { return }
+    let w = (v.width() - 80.0).min(740.0)
+    let h = (v.height() - 80.0).min(600.0)
+    let inner = w - 48.0
+    v.col("start layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.window) }), w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("start page", ui.Box { style: v.style(ui.Style { bg: .Some(t.panel), radius: 6.0, border_w: if t.line > 1.0 { t.line } else { 0.0 }, border: .Some(t.panel_border), pad: ui.Insets.all(24.0), shadow_blur: 24.0, shadow_alpha: 0.5 }), w: .Fixed(w), h: .Fixed(h), gap: 14.0 }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+                lab_widgets.ink_text(mut v, "title", "OptoTable", 24.0, lab_widgets.SEMIBOLD, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.round_button(mut v, "settings", "settings", "Settings", t, 34.0, 18.0, true, .Run("app.settings"))
+                if p.closable { lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Run("start.close")) }
+            }
+            v.row("ways", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for b in [("New Project", "file.new"), ("New 2D Diagram", "file.new_diagram"), ("Open…", "file.open"), ("Open Demo", "file.open_demo"), ("Browse Library", "library.open"), ("Catalog", "catalog.open")] { lab_widgets.pill(mut v, b.1, b.0, t, can_run(s, b.1), if b.1 == "file.new" { 1 } else { 0 }, .Run(b.1.clone())) }
+            }
+            if p.error != "" { v.text_box("error", p.error, .Fixed(inner), .Hug, v.style(ui.Style { color: .Some(t.danger), font: lab_widgets.body() })) }
+            if p.rows.len() > 0 {
+                let r = p.rows[0].clone()
+                v.col("latest", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    lab_widgets.ink_text(mut v, "title", "Latest project", 11.0, lab_widgets.REGULAR, t.soft)
+                    v.row("card", ui.Box { style: v.style(ui.Style { bg: .Some(t.tile), hover_bg: .Some(t.control), radius: 6.0, border_w: t.line, border: .Some(t.panel_border) }), w: .Fixed(inner), h: .Fixed(64.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.col("names", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.name, ui.Font.sized(15.0, lab_widgets.REGULAR), inner - 130.0), 15.0, lab_widgets.REGULAR, t.text)
+                            lab_widgets.ink_text(mut v, "place", lab_widgets.cut(mut v, if r.modified == "" { r.folder } else { "${r.folder}  ·  ${r.modified}" }, lab_widgets.caption(), inner - 130.0), 11.0, lab_widgets.REGULAR, t.soft)
+                        }
+                        v.spacer("free", .Fill, .Fixed(1.0))
+                        lab_widgets.pill(mut v, "open", "Open", t, true, 1, .Run("file.open_recent.0"))
+                    }
+                    v.describe_label("Open ${r.name}")
+                    v.on_click(.Run("file.open_recent.0"))
+                }
+            }
+            lab_widgets.ink_text(mut v, "recent title", "Recent files", 11.0, lab_widgets.REGULAR, t.soft)
+            if p.rows.len() < 2 { lab_widgets.ink_text(mut v, "none", "No recent projects yet.", 13.0, lab_widgets.REGULAR, t.soft) }
+            v.scroll("recent", ui.Box { h: .Fill }) { mut v => for i in 1..p.rows.len() { recent_row(mut v, t, p.rows[i], i, inner - 12.0) } }
+        }
+    }
+}

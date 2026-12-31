@@ -1,0 +1,86 @@
+/// What moves in a stack of mated parts.
+namespace lab_mates
+
+@derive(Copy, Eq)
+pub enum StackMove {
+    /// The nearest part at or below this one that slides in its holder.
+    Slide(u64)
+    /// Nothing below slides: the whole stack, by its bottom part.
+    Base(u64)
+}
+
+/// What a drag of this part moves. None when a joint or constraint is below it.
+pub fn stack_move(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> Option<StackMove> {
+    let at = id
+    for _ in 0..d.nodes.len() + 1 {
+        let .Some(n) = d.node(at) else { return .None }
+        let .Node(up) = n.parent else { return .Some(.Base(at)) }
+        if !(n.attach is .Mate { .. }) { return .None }
+        let .Some(m) = mate_frames(d, parts, n) else { return .None }
+        if m.2.0 < m.2.1 { return .Some(.Slide(at)) }
+        at = up
+    }
+    .None
+}
+
+/// The two connectors that hold a mated part, that of its parent first, and how far it can slide.
+pub fn mate_frames(d: lab_core.Document, parts: lab_core.Parts, n: lab_core.Node) -> Option<(lab_core.Frame, lab_core.Frame, (f64, f64))> {
+    let .Node(up) = n.parent else { return .None }
+    let .Mate { self_conn, parent_conn, .. } = n.attach else { return .None }
+    let .Some(parent) = d.node(up) else { return .None }
+    let .Some(below) = parts.get(parent.part) else { return .None }
+    let .Some(own) = parts.get(n.part) else { return .None }
+    let .Some(hold) = below.connector(parent_conn) else { return .None }
+    let .Some(a) = connector_frame(below, parent_conn, parent.params) else { return .None }
+    let .Some(b) = connector_frame(own, self_conn, n.params) else { return .None }
+    .Some((a, b, slide_range(hold.kind)))
+}
+
+/// The edit that slides a part in its holder to `to`, kept inside its travel.
+pub fn slide_to(d: lab_core.Document, parts: lab_core.Parts, id: u64, to: f64) -> Option<lab_core.Command> {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Mate { self_conn, parent_conn, slide, twist } = n.attach else { return .None }
+    let .Some(m) = mate_frames(d, parts, n) else { return .None }
+    let at = to.clamp(m.2.0, m.2.1)
+    .Some(.SetAttach {
+        id, parent: n.parent, rotation: n.rotation
+        attach: .Mate { self_conn: self_conn.clone(), parent_conn: parent_conn.clone(), slide: at, twist }
+        position: n.position.add(m.0.z.normalize_or_zero().scale(at - slide))
+    })
+}
+
+/// While one part slides by `by`, the other selected stacks slide too, each inside its own travel. Stacks
+/// that cannot slide and locked parts stay.
+pub fn slide_others(d: lab_core.Document, parts: lab_core.Parts, lead: u64, by: f64, selected: Vec<u64>) -> Vec<lab_core.Command> {
+    let done: Vec<u64> = [lead]
+    let out: Vec<lab_core.Command> = []
+    for id in selected {
+        let .Some(m) = stack_move(d, parts, id) else { continue }
+        let .Slide(t) = m else { continue }
+        if done.contains(t) { continue }
+        done.push(t)
+        let .Some(n) = d.node(t) else { continue }
+        if n.locked { continue }
+        let .Mate { slide, .. } = n.attach else { continue }
+        if slide_to(d, parts, t, slide + by) is .Some(c) { out.push(move c) }
+    }
+    move out
+}
+
+/// What a drag of a selected stacked part does, and how to take the whole stack. Empty for a single part.
+pub fn stack_hint(d: lab_core.Document, parts: lab_core.Parts, sel: lab_core.Selection) -> str {
+    let id = sel.node()
+    let .Some(n) = d.node(id) else { return "" }
+    if d.chain_root(id) == id && d.descendants(id).len() == 0 { return "" }
+    if sel.extra.len() > 0 {
+        return if sel == lab_core.Selection.stack(d, id) { "Whole stack selected: drag its base to move it · click a part to pick just that part" } else { "" }
+    }
+    let .Some(m) = stack_move(d, parts, id) else { return "" }
+    let mover = match m { .Slide(t) => t, .Base(t) => t }
+    let name = if d.node(mover) is .Some(x) { x.name.clone() } else { "" }
+    let drag = match m {
+        .Slide(t) => if t == id { "Drag: $name slides up and down in its holder, within its travel" } else { "Drag: moves up and down with $name in its holder" }
+        .Base(t) => if t == id { "Drag: moves the whole stack, snapping to holes" } else { "Drag: moves the whole stack by $name, snapping to holes" }
+    }
+    "$drag · Alt+click or click again: whole stack"
+}

@@ -1,0 +1,98 @@
+/// The faces and axes of a placed part by name, for `constrain`: its connectors, then what was found on its shape.
+namespace lab_agent
+
+pub struct NamedFeature { id: str, feature: lab_core.Feature, description: str, connector: bool }
+
+/// Half the width of a thread in millimetres; 0 for one that is not known.
+priv fn thread_radius(spec: str) -> f64 { match spec { "M4" => 2.0, "M6" => 3.0, "8-32" => 2.08, "1/4-20" => 3.175, _ => 0.0 } }
+priv fn tube_radius(thread: str) -> f64 { match thread { "SM05" => 6.9, "SM1" => 12.95, "SM2" => 25.4, _ => 0.0 } }
+
+priv fn axis(c: lab_core.ConnectorDef, radius: f64, g: lab_core.Gender) -> lab_core.Feature { .Axis { origin: c.frame.origin, dir: c.frame.z, radius, hole: g == .Female } }
+
+pub fn connector_feature(c: lab_core.ConnectorDef) -> lab_core.Feature {
+    match c.kind {
+        .Bore { diameter, gender, .. } => axis(c, diameter / 2.0, gender)
+        .OpticBore { diameter, gender } => axis(c, diameter / 2.0, gender)
+        .Thread { spec, gender } => axis(c, thread_radius(spec), gender)
+        .LensTube { thread, gender } => axis(c, tube_radius(thread), gender)
+        .CageRod { gender, .. } => axis(c, 3.0, gender)
+        .HoleGridSeat => .Plane { origin: c.frame.origin, normal: c.frame.z }
+    }
+}
+
+priv fn hundredths(v: f64) -> i64 { (v * 100.0).round().to_i64() }
+
+/// Faces before axes, then from the top down, and from the front to the back.
+priv fn rank(f: lab_core.Feature) -> [i64; 5] {
+    match f {
+        .Plane { origin, .. } => [0, -hundredths(origin.z), hundredths(origin.y), hundredths(origin.x), 0]
+        .Axis { origin, radius, .. } => [1, -hundredths(origin.z), hundredths(origin.y), hundredths(origin.x), hundredths(radius)]
+    }
+}
+
+priv fn before(a: lab_core.Feature, b: lab_core.Feature) -> std.Ordering {
+    let x = rank(a)
+    let y = rank(b)
+    for i in 0..5 { if x[i] != y[i] { return if x[i] < y[i] { .Less } else { .Greater } } }
+    .Equal
+}
+
+priv fn n2(v: f64) -> str { let s = std.text.fmt_f64_fixed_ties_even((v * 100.0).round() / 100.0, 2); if s == "-0.00" { "0.00" } else { move s } }
+priv fn place_text(p: math.DVec3) -> str { "(${n2(p.x)}, ${n2(p.y)}, ${n2(p.z)})" }
+
+priv fn way_text(way: math.DVec3) -> str {
+    let d = way.normalize_or_zero()
+    for a in [(math.DVec3.new(1.0, 0.0, 0.0), "X"), (math.DVec3.new(0.0, 1.0, 0.0), "Y"), (math.DVec3.new(0.0, 0.0, 1.0), "Z")] {
+        if d.sub(a.0).length() < 1e-6 { return "+${a.1}" }
+        if d.add(a.0).length() < 1e-6 { return "-${a.1}" }
+    }
+    place_text(d)
+}
+
+pub fn describe(f: lab_core.Feature) -> str {
+    match f {
+        .Plane { origin, normal } => "plane, normal ${way_text(normal)}, through ${place_text(origin)}"
+        .Axis { origin, dir, radius, hole } => "${if hole { "hole" } else { "shaft" }} axis Ø${n2(radius * 2.0)} along ${way_text(dir)}, at ${place_text(origin)}"
+    }
+}
+
+/// The connectors under their own names, then the found ones as f1, f2 and so on.
+pub fn node_features(def: lab_core.PartDef, found: [lab_core.Feature]) -> Vec<NamedFeature> {
+    let out: Vec<NamedFeature> = []
+    for c in def.connectors { let f = connector_feature(c); out.push(NamedFeature { id: c.name.clone(), description: describe(f), feature: move f, connector: true }) }
+    let all = found.to_vec()
+    all.sort_by { a, b => before(a, b) }
+    for i in 0..all.len() { out.push(NamedFeature { id: "f${i + 1}", description: describe(all[i]), feature: all[i].clone(), connector: false }) }
+    move out
+}
+
+priv fn feature_json(f: lab_core.Feature) -> str {
+    match f {
+        .Plane { origin, normal } => obj([("type", "\"plane\""), ("origin", jv(origin)), ("normal", jv(normal))])
+        .Axis { origin, dir, radius, hole } => obj([("type", "\"axis\""), ("origin", jv(origin)), ("dir", jv(dir)), ("radius", jf(radius)), ("hole", "$hole")])
+    }
+}
+
+/// The named features of a part of the project.
+fn features_at(x: Desk, id: u64) -> Vec<NamedFeature> fails { LiveError } {
+    let .Some(n) = x.doc.node(id) else { fail missing("no node $id") }
+    let .Some(d) = x.catalog.get(n.part) else { fail missing("part ${n.part} of node $id is not in the catalog") }
+    let found: Vec<lab_core.Feature> = []
+    for f in x.found { if f.0 == id { found = f.1.clone() } }
+    node_features(d, found)
+}
+
+pub fn list_features(x: Desk, node: u64) -> str fails { LiveError } {
+    list_of([obj([("id", jt(f.id)), ("source", if f.connector { "\"connector\"" } else { "\"detected\"" }), ("description", jt(f.description)), ("feature", feature_json(f.feature))]) for f in features_at(x, node)?])
+}
+
+/// "top" and "hole:C14" on a table, in the frame of the table.
+fn table_feature_of(holes: Option<lab_core.HoleSet>, id: str) -> Option<lab_core.Feature> {
+    let up = math.DVec3.new(0.0, 0.0, 1.0)
+    if id == "top" { return .Some(.Plane { origin: math.DVec3.ZERO, normal: up }) }
+    if !id.starts_with("hole:") { return .None }
+    let .Some(h) = holes else { return .None }
+    let .Some(r) = lab_core.HoleRef.parse(id[5..]) else { return .None }
+    let .Some(at) = h.hole_at(r) else { return .None }
+    .Some(.Axis { origin: at.extend(0.0), dir: up, radius: h.thread_radius, hole: true })
+}

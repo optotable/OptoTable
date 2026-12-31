@@ -1,0 +1,12 @@
+2	generic:laser-head row	/	platform Table A	-550.00,0.00,0.00	-90.00,0.00,0.00
+3	generic:isolator row	/	platform Table A	-300.00,0.00,55.00	-90.00,0.00,0.00
+4	generic:hwp-1in row	/	platform Table A	-230.00,0.00,75.00	-89.00,0.00,0.00
+5	generic:lens-1in row	/	platform Table A	-190.00,0.00,75.00	-90.00,0.00,0.00
+6	generic:pbs-cube-1in row	/	platform Table A	-120.00,0.00,75.00	-90.00,0.00,0.00
+7	generic:qwp-1in row	/	platform Table A	-60.00,0.00,75.00	-88.00,0.00,0.00
+8	generic:aom row	/	platform Table A	0.00,0.00,55.00	-90.00,0.00,0.00
+9	generic:dichroic-1in row	/	platform Table A	110.00,0.00,75.00	-45.00,0.00,0.00
+10	generic:polarizer-1in row	/	platform Table A	180.00,0.00,75.00	-90.00,0.00,0.00
+11	generic:bs-cube-1in row	/	platform Table A	230.00,0.00,75.00	-90.00,0.00,0.00
+12	generic:mirror-2in row	/	platform Table A	330.00,0.00,75.00	-85.00,0.00,0.00
+13	thorlabs:PDA36A/M row	Thorlabs/PDA36A/M	platform Table A	420.00,0.00,50.00	-90.00,0.00,0.00

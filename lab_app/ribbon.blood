@@ -1,0 +1,164 @@
+/// The ribbon: LabSetup's tabs, groups and buttons in its order. What is not built yet is grey.
+namespace lab_app
+
+/// One button: the action it runs, its picture and its words. `tip` is empty when the label says it all.
+pub struct Key { id: str, icon: str, label: str, tip: str }
+
+priv fn key(id: str, icon: str, label: str, tip: str) -> Key { Key { id: id.clone(), icon: icon.clone(), label: label.clone(), tip: tip.clone() } }
+
+/// The tabs of a workspace.
+pub fn ribbon_tabs(shown: Shown) -> Vec<str> { if shown == .Space { ["Home", "Room", "Beam", "Analyze", "Export"] } else { ["Draw", "Insert", "Page", "Output"] } }
+
+/// The groups of a tab. The group "Beam width" also holds the slider.
+pub fn ribbon(shown: Shown, tab: u64) -> Vec<(str, Vec<Key>)> {
+    let undo = key("edit.undo", "undo", "Undo", "")
+    let redo = key("edit.redo", "redo", "Redo", "")
+    let again = key("view.beams_recalc", "refresh", "Recalculate", "Recalculate all beams")
+    let path = key("beam.recalc.path", "refresh", "Recalc. path", "")
+    let profile = key("view.beam_profile", "chart", "Beam profile", "")
+    let modes = key("file.export_modes", "matrix", "Modes JSON", "Export quantum modes (JSON)")
+    if shown == .Space {
+        return match tab {
+            0 => [
+                ("Edit", [undo, redo, key("edit.duplicate", "duplicate", "Duplicate", "")])
+                ("Tools", [key("tool.select", "select", "Select", ""), key("tool.move", "move", "Move", "Move (M)"), key("tool.rotate", "rotate", "Rotate", ""), key("tool.measure", "measure", "Measure", "Measure (I)")])
+                ("Assemble", [key("tool.constrain", "constrain", "Constrain", ""), key("view.isolate_selection", "isolate", "Isolate", "Isolate selection")])
+                ("View", [key("view.frame_all", "frame", "Frame all", "Frame all (Shift+F)"), key("view.hide", "eye", "Hide/Show", "Hide or show selection (H)")])
+            ]
+            1 => [
+                ("Table", [key("platform.add", "optical-table", "Add table", "Add a table or breadboard"), key("platform.preset", "edit", "Modify", "Change the selected table to another size or type"), key("platform.add.raised-bb", "raised", "Raised board", "Add a breadboard raised above the selected table"), key("platform.import_dxf", "square", "DXF outline", "Import platform outline (DXF)"), key("platform.delete", "trash", "Delete", "Delete the selected table")])
+                ("Room", [key("room.walls", "room", "Room", "Add or remove the room"), key("room.door.add", "door", "Door", ""), key("room.window.add", "window", "Window", "")])
+                ("Zones", [key("platform.zone.add_rect", "zone", "Rect zone", "Add rectangular keep-out zone"), key("platform.zone.add_circle", "circle", "Round zone", "Add circular keep-out zone")])
+                ("Parts", [key("library.open", "library", "Library", "Open library (A)"), key("catalog.open", "catalog", "Catalog", ""), key("import.step", "import", "Import STEP", "Import vendor part (more in the Insert menu)")])
+            ]
+            2 => [
+                ("Beams", [key("view.beams", "beam", "Show beams", ""), again, path])
+                ("Probe", [key("tool.beam_camera", "target", "Beam camera", "Beam Camera: hover a beam to see its spot, click to pin"), key("edit.aim_mirror", "rotate", "Aim mirror", "Aim mirror at target"), profile])
+            ]
+            3 => [("Checks", [key("view.preflight", "check-circle", "Preflight", "Setup preflight"), profile, key("view.parts_list", "list", "Parts list", ""), key("file.compare", "compare", "Compare", "Compare with another project"), modes])]
+            _ => [
+                ("Drawing", [key("file.export_svg", "export-svg", "SVG", "Export SVG (top view)"), key("file.export_png", "image", "PNG", "Export PNG")])
+                ("Data", [key("file.export_bom", "table", "BOM", "Export bill of materials (CSV)"), modes])
+                ("Project", [key("file.save", "save", "Save", lab_system.keys("Save (Ctrl+S)")), key("file.save_folder", "folder", "Save as folder", "")])
+            ]
+        }
+    }
+    match tab {
+        0 => [
+            ("Edit", [undo, redo])
+            ("Arrange", [key("diagram.rotate", "rotate", "Rotate 90°", "Rotate 90° (R)"), key("diagram.flip", "compare", "Flip", "Flip (F)"), key("diagram.label", "list", "Label", "Edit label (F2)"), key("diagram.hide", "eye", "Hide/Show", "Hide or show the part in the diagram"), key("edit.group", "bundle", "Group", lab_system.keys("Group (Ctrl+G)")), key("edit.ungroup", "ungroup", "Ungroup", lab_system.keys("Ungroup (Ctrl+Shift+G)"))])
+            ("Beams", [again, path])
+            ("Layout", [key("diagram.back3d", "refresh", "Back to 3D", "Back to 3D position"), key("diagram.reset_all", "refresh", "Reset all", "Put every part back to its 3D position")])
+        ]
+        1 => [
+            ("Annotate", [key("diagram.tool.text", "text", "Text", "Text: click where it goes"), key("diagram.tool.arrow", "arrow", "Arrow", "Arrow: drag to draw"), key("diagram.tool.dimension", "measure", "Dimension", "Dimension: drag to draw")])
+            ("Shapes", [key("diagram.tool.rect", "rect", "Rectangle", "Rectangle: drag to draw"), key("diagram.tool.ellipse", "circle", "Ellipse", "Ellipse: drag to draw"), key("diagram.tool.line", "line", "Line", "Line: drag to draw")])
+            ("Optics", [key("diagram.tool.beam", "beam-width", "Beam", "Beam: drag to draw"), key("diagram.palette", "library", "Symbols", "Show the symbols palette")])
+        ]
+        2 => [
+            ("Style", [key("diagram.toggle.outline", "square", "Outline", "Real outline instead of symbols"), key("diagram.toggle.bw", "theme", "B&W", "Black and white"), key("diagram.toggle.labels", "list", "Labels", ""), key("diagram.toggle.holes", "circle", "Holes", "Table holes"), key("diagram.toggle.arrows", "chevron-right", "Arrows", "Beam arrows"), key("diagram.toggle.crop", "frame", "Crop", "Crop to the parts")])
+            ("Beam width", [key("diagram.toggle.beam-style", "beam-width", "Width", "Draw the beams of the 3D layout as wide as they are, times the ratio")])
+            ("Pages", [key("diagram.page.add", "plus", "New page", ""), key("diagram.page.area", "target", "Use view", "Use the current view as the page area"), key("diagram.page.fit", "frame", "Fit", "Fit the page to all parts")])
+        ]
+        _ => [("Output", [key("diagram.export", "export-svg", "Export SVG", "Save the diagram as SVG"), key("diagram.check", "check-circle", "Check", "Diagram check")])]
+    }
+}
+
+/// The left edge of the switch between the two workspaces.
+pub fn switch_x(w: f32) -> f32 { ((w - 240.0) / 2.0).max(780.0).min(w - 252.0) }
+
+pub fn ribbon_bar(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let w = v.width()
+    v.stack("ribbon", ui.Box { style: v.style(ui.Style { bg: .Some(t.ribbon), clip_children: true }), h: .Fixed(TABS_H + RIBBON_H) }) { mut v =>
+        v.col("all", ui.Box { h: .Fill }) { mut v =>
+            let names = ribbon_tabs(s.shown)
+            let now = s.ribbon_tab()
+            v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 2.0, pad: ui.Insets { left: 8.0, top: 1.0 } }) { mut v =>
+                for i in 0..names.len() { ribbon_tab(mut v, names[i], t, i == now, .Tab(i)) }
+            }
+            lab_widgets.line_h(mut v, "line", t)
+            let groups = ribbon(s.shown, now)
+            v.row("groups", ui.Box { h: .Fixed(RIBBON_H - 1.0), pad: ui.Insets { left: 6.0 } }) { mut v =>
+                for i in 0..groups.len() { group(s, mut v, t, groups[i].0, groups[i].1, i + 1 == groups.len()) }
+            }
+        }
+        v.col("switch", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: switch_x(w), top: 45.0 } }) { mut v =>
+            lab_widgets.choice(mut v, "pages", t, [("workspace.layout", "□  3D Layout"), ("workspace.diagram", "\u{2003} 2D Diagram")], if s.shown == .Space { "workspace.layout" } else { "workspace.diagram" }, 118.0) { x => .Run(x.clone()) }
+        }
+    }
+}
+
+priv fn ribbon_tab(mut v: ui.View<Msg>, name: str, t: lab_widgets.Look, active: bool, move msg: Msg) {
+    let w = std.f32.ceil(v.measure_text(name, ui.Font.sized(13.0, if active { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }))) + 28.0
+    v.col(name, ui.Box { style: v.style(ui.Style { hover_bg: if active { .None } else { .Some(t.control_hover.scale_alpha(0.5)) }, radius: 5.0 }), w: .Fixed(w), h: .Fixed(TABS_H - 1.0) }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(TABS_H - 3.0), align: .Center, justify: .Center, pad: ui.Insets { top: 4.0 } }) { mut v => lab_widgets.ink_text(mut v, "label", name, 13.0, if active { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }, if active { t.text } else { t.soft }) }
+        v.row("under", ui.Box { h: .Fixed(2.0), pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.rect("line", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if active { t.accent } else { lab_widgets.clear() }), radius: 1.0 }) }) }
+    }
+    v.describe_label(name)
+    if active { v.describe(ui.SELECTED, "") }
+    v.on_click(move msg)
+}
+
+priv fn button_w(mut v: ui.View<Msg>, label: str) -> f32 { (std.f32.ceil(v.measure_text(label, lab_widgets.caption())) + 12.0).max(50.0) }
+
+priv fn group(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, title: str, keys: Vec<Key>, last: bool) {
+    v.row(title, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+        v.col("all", ui.Box { w: .Hug, h: .Fill, gap: 1.0, align: .Center, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0 } }) { mut v =>
+            v.row("buttons", ui.Box { w: .Hug, h: .Fixed(48.0), gap: 2.0 }) { mut v =>
+                for k in keys { ribbon_button(s, mut v, t, k) }
+                if title == "Beam width" { v.row("ratio", ui.Box { w: .Fixed(230.0), h: .Fill, align: .Center }) { mut v => beam_ratio(s, mut v, t, 230.0) } }
+            }
+            lab_widgets.ink_text(mut v, "title", title, 10.0, lab_widgets.REGULAR, t.faint)
+        }
+        if !last { v.col("end", ui.Box { w: .Fixed(0.0), h: .Fill, pad: ui.Insets { top: 8.0, bottom: 8.0 } }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.hairline) }) }) } }
+    }
+}
+
+priv fn ribbon_button(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, k: Key) {
+    let ready = can_run(s, k.id)
+    let on = is_on(s, k.id)
+    let st = v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if ready && !on { .Some(t.control_hover) } else { .None }, radius: 6.0 })
+    let w = button_w(mut v, k.label)
+    let ink = if !ready && !on { t.faint } else if on { t.accent } else { t.text }
+    v.col(k.id, ui.Box { style: st, w: .Fixed(w), h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { top: 5.0 } }) { mut v =>
+        lab_widgets.icon(mut v, "icon", k.icon, 22.0, if ready || on { ink } else { t.faint.scale_alpha(0.6) })
+        lab_widgets.ink_text(mut v, "label", k.label, 11.0, lab_widgets.REGULAR, if ready && !on { t.soft } else { ink })
+    }
+    v.describe_label(k.label)
+    let tip = if k.id == "edit.undo" && s.history.can_undo() { "Undo ${s.history.undo_label()}" } else if k.id == "edit.redo" && s.history.can_redo() { "Redo ${s.history.redo_label()}" } else if k.id == "beam.recalc.path" { s.path_tip() } else if k.tip != "" { k.tip.clone() } else { k.label.clone() }
+    // A part that several lasers shine through asks which one is meant.
+    lab_widgets.act(mut v, ready, on, tip, .Run(if k.id == "beam.recalc.path" && s.path_lasers().len() > 1 { "beam.recalc.pick" } else { k.id.clone() }))
+}
+
+/// The slider, the field and "Auto" for the width of the beams on the page. Equal steps are equal factors.
+pub fn beam_ratio(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let on = s.ed.draft.wide
+    let rail = w - 58.0 - 6.0 - 6.0 - 56.0
+    let room = rail - 14.0
+    let at = (std.f64.ln(s.ed.draft.ratio.max(1.0)) / std.f64.ln(200.0)).clamp(0.0, 1.0).to_f32()
+    v.row("beam ratio", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+        v.stack("rail", ui.Box { style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.45 } }), w: .Fixed(rail), h: .Fixed(26.0) }) { mut v =>
+            v.col("track", ui.Box { w: .Fixed(rail), pad: ui.Insets { left: 7.0, top: 12.0 } }) { mut v =>
+                v.rect("all", ui.Box { w: .Fixed(room), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(t.control_hover), radius: 1.5 }) })
+            }
+            v.col("used", ui.Box { w: .Fixed(rail), pad: ui.Insets { left: 7.0, top: 12.0 } }) { mut v =>
+                v.rect("part", ui.Box { w: .Fixed(room * at), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(t.accent), radius: 1.5 }) })
+            }
+            v.col("knob", ui.Box { w: .Fixed(rail), pad: ui.Insets { left: room * at, top: 6.0 } }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(t.accent), radius: 7.0 }) })
+            }
+        }
+        v.describe_label("Beam width ratio")
+        v.describe(0, ratio_text(s.ed.draft.ratio))
+        if on {
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up)) { move e =>
+                let x = ((e.x - 7.0) / room).clamp(0.0, 1.0).to_f64()
+                match e.kind { .Down { .. } => .Send(.Ratio { at: x, held: true }), .Move => if s.sliding_ratio { .Send(.Ratio { at: x, held: true }) } else { .Pass }, .Up { .. } => .Send(.Ratio { at: x, held: false }), _ => .Pass }
+            }
+        }
+        edit_field(s, mut v, "ratio", "Beam width ratio", .Ratio, t, .Fixed(58.0), 26.0, lab_widgets.body(), "×", if on { "" } else { "off" })
+        lab_widgets.pill(mut v, "auto", "Auto", t, true, 0, .Run("diagram.beam-auto"))
+    }
+}
+
+pub fn ratio_text(r: f64) -> str { lab_core.format_decimal(r, 2) }

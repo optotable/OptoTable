@@ -1,0 +1,771 @@
+/// The shapes of a STEP file: solids, their faces and colours, and where an assembly puts them.
+namespace lab_step
+
+/// A colour as the file gives it, from 0 to 1, and how much one can not see through it.
+@derive(Copy, Eq)
+priv struct Color { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+/// All triangles of one colour. No colour when the file gives none.
+priv struct Group { color: Option<Color>, mesh: lab_geom.Mesh }
+
+/// What came out of a file.
+priv struct Model {
+    pub name: str
+    pub groups: Vec<Group>
+    /// Counted as often as an assembly shows them.
+    pub faces: u64 = 0
+    pub solids: u64 = 0
+    /// Faces and shapes that could not be used, with the reason.
+    pub skipped: Vec<str> = []
+}
+
+/// `solid` counts the closed shells; those listed in `Work.hollows` are the inside of a hollow solid.
+priv struct FaceOf { id: u32, flip: bool, color: Option<Color>, solid: u32 }
+priv struct Done { patch: Patch, color: Option<Color>, solid: u32 }
+
+/// One representation: its faces, its own units and the edges that are shared.
+priv struct Rep {
+    id: u32
+    units: Units
+    faces: Vec<FaceOf> = []
+    cloud: Cloud = Cloud {}
+    vertex: Map<u32, u32> = Map.new()
+    edge: Map<u32, Vec<u32>> = Map.new()
+    done: Vec<Done> = []
+}
+
+/// A conversion that is done face by face, so that it can show how far it is and can be stopped.
+struct Work {
+    pub name: str = ""
+    table: Table
+    reps: Vec<Rep> = []
+    uses: Vec<(u64, math.DMat4, Option<Color>)> = []
+    /// Solids and shells that some place shows.
+    used: Map<u32, bool> = Map.new()
+    /// Products by the place where they were shown already, and how many steps the search took.
+    been: Map<(u32, u64), math.DMat4> = Map.new()
+    steps: u64 = 0
+    /// The entity of each closed shell, and whether it is a hollow.
+    shells: Vec<(u32, bool)> = []
+    colors: Map<u32, Color> = Map.new()
+    /// Shapes that the file says are not shown.
+    hidden: Map<u32, bool> = Map.new()
+    /// Shapes that cannot be used at all, found while the file was read.
+    lost: Vec<str> = []
+    skipped: Vec<str> = []
+    solids: u64 = 0
+    rep: u64 = 0
+    face: u64 = 0
+    pub faces: u64 = 0
+    pub at: u64 = 0
+}
+
+
+/// Reads a file and finds its shapes. Nothing is cut into triangles yet.
+priv fn open(bytes: [u8]) -> Work fails { StepError } {
+    let w = Work { table: read_table(bytes)? }
+    w.find_colors()?
+    w.find_hidden()?
+    w.find_uses()?
+    for r in w.reps { w.faces += r.faces.len() }
+    // A file that hides everything is shown whole.
+    if w.faces == 0 && w.hidden.len() > 0 {
+        w.hidden = Map.new()
+        w.reps = []
+        w.uses = []
+        w.used = Map.new()
+        w.been = Map.new()
+        w.shells = []
+        w.steps = 0
+        w.solids = 0
+        w.lost = []
+        w.find_uses()?
+        for r in w.reps { w.faces += r.faces.len() }
+    }
+    w.find_unplaced()
+    if w.faces == 0 {
+        if w.lost.len() > 0 { fail whole_error("The STEP file has no shape that can be used. ${w.lost[0]}") }
+        fail whole_error("The STEP file has no surfaces.")
+    }
+    move w
+}
+
+priv fn Table.color_under(s: Table, id: u32, d: u64, mut alpha: f64) -> Option<Color> fails { StepError } {
+    let e = deep(d, id)?
+    let a = s.args(id)
+    match s.kind(id) {
+        "COLOUR_RGB" => return .Some(Color { r: s.need_num(id, nth(a, 1))?, g: s.need_num(id, nth(a, 2))?, b: s.need_num(id, nth(a, 3))? })
+        "DRAUGHTING_PRE_DEFINED_COLOUR" | "PRE_DEFINED_COLOUR" => return match std.text.ascii_lower_str(s.text(nth(a, 0))) {
+            "red" => .Some(Color { r: 1.0, g: 0.0, b: 0.0 })
+            "green" => .Some(Color { r: 0.0, g: 1.0, b: 0.0 })
+            "blue" => .Some(Color { r: 0.0, g: 0.0, b: 1.0 })
+            "yellow" => .Some(Color { r: 1.0, g: 1.0, b: 0.0 })
+            "magenta" => .Some(Color { r: 1.0, g: 0.0, b: 1.0 })
+            "cyan" => .Some(Color { r: 0.0, g: 1.0, b: 1.0 })
+            "black" => .Some(Color { r: 0.0, g: 0.0, b: 0.0 })
+            "white" => .Some(Color { r: 1.0, g: 1.0, b: 1.0 })
+            _ => .None
+        }
+        "SURFACE_STYLE_TRANSPARENT" => { alpha = 1.0 - s.need_num(id, nth(a, 0))?; return .None }
+        "CURVE_STYLE" | "POINT_STYLE" | "TEXT_STYLE" | "FILL_AREA_STYLE_HATCHING" | "SURFACE_STYLE_BOUNDARY" | "SURFACE_STYLE_PARAMETER_LINE" => return .None
+        _ => {}
+    }
+    let found: Option<Color> = .None
+    for v in a {
+        if v is .Ref { id: x } {
+            if s.row_of.contains(x) && s.color_under(x, e, mut alpha)? is .Some(c) { if found is .None { found = .Some(c) } }
+        }
+        for y in s.list(v) {
+            let x = if y is .Ref { id: z } { z } else { continue }
+            if s.row_of.contains(x) && s.color_under(x, e, mut alpha)? is .Some(c) { if found is .None { found = .Some(c) } }
+        }
+    }
+    found
+}
+
+priv fn Work.find_colors(mut w: Work) fails { StepError } {
+    for go in ["STYLED_ITEM", "OVER_RIDING_STYLED_ITEM"] {
+        for r in w.table.rows {
+            if w.table.kind(r.id) != go { continue }
+            let a = w.table.args(r.id)
+            let item = ref_of(nth(a, 2))
+            let alpha: f64 = 1.0
+            let found: Option<Color> = .None
+            for v in w.table.list(nth(a, 1)) {
+                let x = ref_of(v)
+                if !w.table.row_of.contains(x) { continue }
+                if w.table.color_under(x, 0, mut alpha)? is .Some(c) { found = .Some(c) }
+            }
+            if found is .Some(c) { let _ = w.colors.insert(item, Color { r: c.r, g: c.g, b: c.b, a: alpha.max(0.0).min(1.0) }) }
+        }
+    }
+}
+
+/// Names the shapes that are in the file but that nothing shows.
+priv fn Work.find_unplaced(mut w: Work) {
+    for r in w.table.rows {
+        let kind = w.table.kind(r.id)
+        if (kind == "MANIFOLD_SOLID_BREP" || kind == "BREP_WITH_VOIDS" || kind == "FACETED_BREP" || kind == "SHELL_BASED_SURFACE_MODEL") && !w.used.contains(r.id) { w.lost.push("Shape #${r.id} ($kind) was left out: the file does not say where it stands.") }
+    }
+}
+
+/// Finds what is hidden: an INVISIBILITY names styled items, or layers that name them or the shapes themselves.
+priv fn Work.find_hidden(mut w: Work) fails { StepError } {
+    for r in w.table.rows {
+        if w.table.kind(r.id) != "INVISIBILITY" { continue }
+        let todo: Vec<u32> = [ref_of(v) for v in w.table.list(nth(w.table.args(r.id), 0))]
+        for id in todo {
+            if !w.table.row_of.contains(id) { continue }
+            let kind = w.table.kind(id)
+            let inner: Vec<u32> = if kind == "PRESENTATION_LAYER_ASSIGNMENT" { [ref_of(v) for v in w.table.list(nth(w.table.args(id), 2))] } else { [id] }
+            for x in inner {
+                if !w.table.row_of.contains(x) { continue }
+                let k = w.table.kind(x)
+                let _ = w.hidden.insert(if k == "STYLED_ITEM" || k == "OVER_RIDING_STYLED_ITEM" { ref_of(nth(w.table.args(x), 2)) } else { x }, true)
+            }
+        }
+    }
+}
+
+/// The product tree: which representation is shown where.
+priv struct Tree {
+    /// Representations of a product definition.
+    shown: Vec<(u32, u32)> = []
+    /// Parent, child and the entity of the use.
+    links: Vec<(u32, u32, u32)> = []
+    /// Use entity to the relationship that places it.
+    placed: Map<u32, u32> = Map.new()
+    /// Representations that stand for the same thing.
+    pairs: Vec<(u32, u32)> = []
+}
+
+/// Millimetres. A shape beyond that comes from a damaged number.
+priv const FARTHEST: f64 = 1e7
+
+priv fn matrix(f: Frame) -> math.DMat4 {
+    math.DMat4.from_cols(f.x.extend(0.0), f.y.extend(0.0), f.z.extend(0.0), f.at.extend(1.0))
+}
+priv fn undo(f: Frame) -> math.DMat4 {
+    let x = math.DVec4.new(f.x.x, f.y.x, f.z.x, 0.0)
+    let y = math.DVec4.new(f.x.y, f.y.y, f.z.y, 0.0)
+    let z = math.DVec4.new(f.x.z, f.y.z, f.z.z, 0.0)
+    math.DMat4.from_cols(x, y, z, math.DVec4.new(-f.at.dot(f.x), -f.at.dot(f.y), -f.at.dot(f.z), 1.0))
+}
+
+/// A placement or an operator (which may also scale) as a matrix.
+priv fn Table.pose(s: Table, of: u32, v: Val, u: Units) -> math.DMat4 fails { StepError } {
+    let id = s.need(of, v)?
+    if !s.is_a(id, "CARTESIAN_TRANSFORMATION_OPERATOR_3D") && !s.is_a(id, "CARTESIAN_TRANSFORMATION_OPERATOR") { return matrix(s.frame(of, v, u)?) }
+    let plain = s.part(id, "CARTESIAN_TRANSFORMATION_OPERATOR").len() == 0
+    let a = if plain { s.args(id) } else { s.part(id, "CARTESIAN_TRANSFORMATION_OPERATOR") }
+    // Written as (name, [description,] axis 1, axis 2, origin, scale[, axis 3]).
+    let o: u64 = 0
+    while o < a.len() && !(nth(a, o) is .Ref { id: _ }) && o < 2 { o += 1 }
+    let first: u64 = 99
+    for i in 0..a.len() { if first == 99 && a[i] is .Ref { id: p } && s.is_a(p, "CARTESIAN_POINT") { first = i } }
+    if first == 99 || first < 2 { fail whole_error("Operator #$id has no origin.") }
+    let z = if plain { nth(a, first + 2) } else { nth(s.part(id, "CARTESIAN_TRANSFORMATION_OPERATOR_3D"), 0) }
+    let x = s.way(id, a[first - 2], math.DVec3.ZERO)?
+    let y = s.way(id, a[first - 1], math.DVec3.ZERO)?
+    let k = s.way(id, z, math.DVec3.ZERO)?
+    if k.length_sq() < 0.5 { k = if x.length_sq() > 0.5 && y.length_sq() > 0.5 { x.cross(y) } else { math.DVec3.new(0.0, 0.0, 1.0) } }
+    let f = Frame.of(s.point(id, a[first], u)?, k, if x.length_sq() > 0.5 { x } else { math.DVec3.new(1.0, 0.0, 0.0) })
+    if y.length_sq() > 0.5 && y.dot(f.y) < 0.0 { f.y = f.y.scale(-1.0) }
+    let q = num_of(nth(a, first + 1), 1.0)
+    math.DMat4.from_cols(f.x.scale(q).extend(0.0), f.y.scale(q).extend(0.0), f.z.scale(q).extend(0.0), f.at.extend(1.0))
+}
+
+priv fn Work.find_uses(mut w: Work) fails { StepError } {
+    let t = Tree {}
+    let related: Map<u32, bool> = Map.new()
+    let pds: Vec<u32> = []
+    for r in w.table.rows {
+        let s = w.table
+        let id = r.id
+        let kind = s.kind(id)
+        if kind == "SHAPE_DEFINITION_REPRESENTATION" {
+            let a = s.args(id)
+            let p = s.need(id, nth(a, 0))?
+            let d = ref_of(nth(s.args(p), 2))
+            let rep = s.need(id, nth(a, 1))?
+            if s.is_a(d, "PRODUCT_DEFINITION") || s.is_a(d, "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS") { t.shown.push((d, rep)); if !pds.contains(d) { pds.push(d) } }
+        } else if s.is_a(id, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") {
+            let a = s.args(id)
+            let up = s.need(id, nth(a, 3))?
+            let down = s.need(id, nth(a, 4))?
+            t.links.push((up, down, id))
+            let _ = related.insert(down, true)
+            if !pds.contains(up) { pds.push(up) }
+        } else if kind == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
+            let a = s.args(id)
+            let p = s.need(id, nth(a, 1))?
+            let _ = t.placed.insert(ref_of(nth(s.args(p), 2)), s.need(id, nth(a, 0))?)
+        } else if kind == "SHAPE_REPRESENTATION_RELATIONSHIP" || (kind == "REPRESENTATION_RELATIONSHIP" && !s.is_a(id, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")) {
+            let a = s.part(id, kind)
+            if s.is_a(id, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") { continue }
+            t.pairs.push((s.need(id, nth(a, 2))?, s.need(id, nth(a, 3))?))
+        }
+    }
+    for d in pds { if !related.contains(d) {
+        if w.name == "" { w.name = w.table.product_name(d) }
+        w.show_product(t, d, math.DMat4.IDENTITY, 0)?
+    } }
+    if (w.reps.any { r => r.faces.len() > 0 }) { return }
+    // A file without products: every representation with shapes, where it stands.
+    for r in w.table.rows {
+        let a = w.table.args(r.id)
+        if a.len() >= 3 && (w.table.list(a[1]).any { v => v is .Ref { id: x } && ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACETED_BREP", "SHELL_BASED_SURFACE_MODEL"].any { n => n == w.table.kind(x) } }) { w.show(t, r.id, math.DMat4.IDENTITY, .None, [], 0)? }
+    }
+}
+
+fn Table.product_name(s: Table, d: u32) -> str {
+    let f = ref_of(nth(s.args(d), 2))
+    let p = ref_of(nth(s.args(f), 2))
+    let a = s.args(p)
+    let label = s.text(nth(a, 1))
+    if label != "" { label } else { s.text(nth(a, 0)) }
+}
+
+priv fn Work.show_product(mut w: Work, t: Tree, d: u32, at: math.DMat4, depth: u64) fails { StepError } {
+    let e = deep(depth, d)?
+    w.count_step()?
+    // The same part at the same place once more adds nothing.
+    let key = (d, key_of(at))
+    if w.been.get_view(key) is .Some(x) && x.clone() == at { return }
+    let _ = w.been.insert(key, at.clone())
+    for p in t.shown { if p.0 == d { w.show(t, p.1, at, .None, [], 0)? } }
+    for l in t.links {
+        if l.0 != d { continue }
+        let pose = math.DMat4.IDENTITY
+        let own: u32 = 0
+        if t.placed.get_view(l.2) is .Some(q) {
+            let q0 = q.clone()
+            let a = w.table.part(q0, "REPRESENTATION_RELATIONSHIP")
+            if a.len() < 4 { a = w.table.args(q0) }
+            let r1 = w.table.need(q0, nth(a, 2))?
+            let r2 = w.table.need(q0, nth(a, 3))?
+            let o = nth(w.table.part(q0, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"), 0)
+            if o is .Ref { id: op } {
+                if w.table.is_a(op, "ITEM_DEFINED_TRANSFORMATION") {
+                    let b = w.table.args(op)
+                    let f1 = w.table.frame(op, nth(b, 2), w.table.units(r1)?)?
+                    let f2 = w.table.frame(op, nth(b, 3), w.table.units(r2)?)?
+                    // From the child to its parent, also when the file names them the other way round.
+                    let child = l.1
+                    let turned = (t.shown.any { x => x.0 == child && x.1 == r2 }) && !(t.shown.any { x => x.0 == child && x.1 == r1 })
+                    pose = if turned { matrix(f1).mul(undo(f2)) } else { matrix(f2).mul(undo(f1)) }
+                    own = if turned { r2 } else { r1 }
+                } else { pose = w.table.pose(q0, o, w.table.units(r2)?)? }
+            }
+        }
+        // A part whose own link to its shape is broken is still named by its place.
+        if own != 0 && !(t.shown.any { x => x.0 == l.1 }) { w.show(t, own, at.mul(pose), .None, [], 0)? }
+        w.show_product(t, l.1, at.mul(pose), e)?
+    }
+}
+
+/// A small file can ask for the same thing billions of times.
+priv fn Work.count_step(mut w: Work) fails { StepError } {
+    w.steps += 1
+    if w.steps > 200000 || w.uses.len() > 20000 { fail whole_error("The assembly has too many parts.") }
+}
+priv fn key_of(m: math.DMat4) -> u64 {
+    let k: u64 = 1469598103934665603
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for x in [c.x, c.y, c.z] { k = (k ^ x.to_bits()).wrapping_mul(1099511628211) } }
+    k
+}
+
+/// Shows a representation at a place, with everything it is linked to. `color` is for faces that have none.
+fn Work.show(mut w: Work, t: Tree, rep: u32, at: math.DMat4, color: Option<Color>, seen: Vec<u32>, depth: u64) fails { StepError } {
+    let e = deep(depth, rep)?
+    w.count_step()?
+    if seen.contains(rep) { return }
+    let now: Vec<u32> = [x for x in seen]
+    now.push(rep)
+    let k = w.reps.len()
+    for i in 0..w.reps.len() { if w.reps[i].id == rep { k = i } }
+    if k == w.reps.len() {
+        let r = Rep { id: rep, units: w.table.units(rep)? }
+        w.gather(mut r)?
+        w.reps.push(move r)
+    }
+    if !(w.uses.any { u => u.0 == k && u.1 == at }) { w.uses.push((k, at.clone(), color)) }
+    let items: Vec<u32> = [ref_of(v) for v in w.table.list(nth(w.table.args(rep), 1))]
+    for id in items {
+        if !w.table.is_a(id, "MAPPED_ITEM") || w.hidden.contains(id) { continue }
+        let a = w.table.args(id)
+        let m = w.table.need(id, nth(a, 1))?
+        let b = w.table.args(m)
+        let inner = w.table.need(m, nth(b, 1))?
+        let from = w.table.frame(m, nth(b, 0), w.table.units(inner)?)?
+        let to = w.table.pose(id, nth(a, 2), w.reps[k].units)?
+        // A shape may hold a copy of itself only by mistake.
+        if now.contains(inner) { fail whole_error("Representation #$inner contains itself.") }
+        w.show(t, inner, at.mul(to).mul(undo(from)), w.color_of(id, color), now, e)?
+    }
+    for p in t.pairs {
+        if p.0 == rep { w.show(t, p.1, at, color, now, e)? }
+        if p.1 == rep { w.show(t, p.0, at, color, now, e)? }
+    }
+}
+
+/// Collects the faces of a representation.
+fn Work.gather(mut w: Work, mut r: Rep) fails { StepError } {
+    let items: Vec<Val> = [v for v in w.table.list(nth(w.table.args(r.id), 1))]
+    for v in items {
+        let id = w.table.need(r.id, v)?
+        let _ = w.used.insert(id, true)
+        if w.hidden.contains(id) { continue }
+        let color = w.color_of(id, w.color_of(r.id, .None))
+        let a: Vec<Val> = [x for x in w.table.args(id)]
+        let kind = w.table.kind(id)
+        match kind {
+            "MANIFOLD_SOLID_BREP" | "FACETED_BREP" | "BREP_WITH_VOIDS" => {
+                w.solids += 1
+                w.shells.push((id, false))
+                w.shell(mut r, w.table.need(id, nth(a, 1))?, false, color, w.shells.len().to_u32(), 0)?
+                let holes: Vec<Val> = [x for x in w.table.list(nth(a, 2))]
+                for h in holes { w.shells.push((id, true)); w.shell(mut r, w.table.need(id, h)?, false, color, w.shells.len().to_u32(), 0)? }
+            }
+            "SHELL_BASED_SURFACE_MODEL" | "FACE_BASED_SURFACE_MODEL" => {
+                let shells: Vec<Val> = [x for x in w.table.list(nth(a, 1))]
+                for h in shells { w.shell(mut r, w.table.need(id, h)?, false, color, 0, 0)? }
+            }
+            "OPEN_SHELL" | "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL" | "CONNECTED_FACE_SET" => w.shell(mut r, id, false, color, 0, 0)?
+            "ADVANCED_FACE" | "FACE_SURFACE" => { r.faces.push(FaceOf { id, flip: false, color, solid: 0 }) }
+            // Not a shape by itself, or lines and points only.
+            "AXIS2_PLACEMENT_3D" | "MAPPED_ITEM" | "GEOMETRIC_CURVE_SET" | "GEOMETRIC_SET" | "CARTESIAN_POINT" | "DIRECTION" | "PLANE" | "STYLED_ITEM" | "DESCRIPTIVE_REPRESENTATION_ITEM" | "MEASURE_REPRESENTATION_ITEM" | "CONSTRUCTIVE_GEOMETRY_REPRESENTATION" => {}
+            _ => w.lost.push("Shape #$id ($kind) is of a kind that is not supported.")
+        }
+    }
+}
+
+priv fn Work.color_of(w: Work, id: u32, other: Option<Color>) -> Option<Color> { if w.colors.get_view(id) is .Some(c) { .Some(c.clone()) } else { other } }
+
+priv fn Work.shell(mut w: Work, mut r: Rep, id: u32, flip: bool, other: Option<Color>, solid: u32, d: u64) fails { StepError } {
+    let e = deep(d, id)?
+    let color = w.color_of(id, other)
+    let a: Vec<Val> = [x for x in w.table.args(id)]
+    let kind = w.table.kind(id)
+    if kind == "ORIENTED_CLOSED_SHELL" || kind == "ORIENTED_OPEN_SHELL" { w.shell(mut r, w.table.need(id, nth(a, 2))?, flip != (w.table.word(nth(a, 3)) == "F"), color, solid, e)?; return }
+    if kind != "CLOSED_SHELL" && kind != "OPEN_SHELL" && kind != "CONNECTED_FACE_SET" { w.lost.push("Shell #$id ($kind) is of a kind that is not supported."); return }
+    let faces: Vec<Val> = [x for x in w.table.list(nth(a, 1))]
+    for v in faces {
+        let f = w.table.need(id, v)?
+        if w.hidden.contains(f) { continue }
+        let turned = flip
+        let c = w.color_of(f, color)
+        for _i in 0..8u64 {
+            if w.table.kind(f) != "ORIENTED_FACE" { break }
+            let b = w.table.args(f)
+            if w.table.word(nth(b, 3)) == "F" { turned = !turned }
+            f = w.table.need(f, nth(b, 2))?
+            c = w.color_of(f, c)
+        }
+        r.faces.push(FaceOf { id: f, flip: turned, color: c, solid })
+    }
+}
+
+/// The number of the point of a vertex, which all edges there share.
+priv fn Rep.corner(mut r: Rep, s: Table, of: u32, v: Val) -> u32 fails { StepError } {
+    let id = s.need(of, v)?
+    if r.vertex.get_view(id) is .Some(k) { return k }
+    let at = if s.is_a(id, "CARTESIAN_POINT") { id } else if s.is_a(id, "VERTEX_POINT") { s.need(id, nth(s.args(id), 1))? } else { fail whole_error("Entity #$of (${s.kind(of)}) needs a vertex, but #$id is ${s.kind(id)}.") }
+    // Two vertices at one point entity are one.
+    let k = if r.vertex.get_view(at) is .Some(x) { x.clone() } else { r.cloud.add(s.triple(at)?.scale(r.units.mm)) }
+    let _ = r.vertex.insert(at, k)
+    let _ = r.vertex.insert(id, k)
+    k
+}
+
+/// Puts the corners on an edge, once for all faces that meet there.
+priv fn Rep.make_edge(mut r: Rep, s: Table, id: u32, fine: Fine) fails { StepError } {
+    if r.edge.contains(id) { return }
+    if !s.is_a(id, "EDGE_CURVE") { fail part_error("edge #$id (${s.kind(id)}) is of a kind that is not supported") }
+    let a = s.part(id, "EDGE_CURVE")
+    let from = r.corner(s, id, nth(a, 1))?
+    let to = r.corner(s, id, nth(a, 2))?
+    let c = s.curve(id, nth(a, 3), r.units, 0)?
+    let ids: Vec<u32> = [from]
+    if !c.is_line() {
+        let p = r.cloud.points[from.to_u64()]
+        let q = r.cloud.points[to.to_u64()]
+        let k = Track.new(move c, Sight.Space)
+        let t1 = k.nearest(p)
+        let t2 = k.nearest(q)
+        let on = s.word(nth(a, 4)) != "F"
+        let gap = p.distance(q)
+        let miss = p.distance(k.curve.at(t1).0).max(q.distance(k.curve.at(t2).0))
+        if !(miss < 1.0) { fail part_error("edge #$id does not reach its ends") }
+        let go = true
+        if from == to || gap < 1e-7 {
+            if k.period > 0.0 { t2 = if on { t1 + k.period } else { t1 - k.period } } else if (t2 - t1).abs() < 1e-9 * (k.hi - k.lo) { t1 = if on { k.lo } else { k.hi }; t2 = if on { k.hi } else { k.lo } }
+        } else if k.period > 0.0 {
+            if on && t2 <= t1 { t2 += k.period }
+            if !on && t2 >= t1 { t2 -= k.period }
+            // Two corners next to each other: not once around.
+            if (t2 - t1).abs() > 0.999999 * k.period && gap < 0.0001 { go = false }
+        }
+        if go {
+            let ts = k.curve.corners(t1, t2, fine)
+            for i in 1..ts.len() - 1 { ids.push(r.cloud.add(k.curve.wrapped(ts[i]))) }
+        }
+    }
+    ids.push(to)
+    let _ = r.edge.insert(id, move ids)
+}
+
+/// The outlines of a face as numbers of points, against the clock's direction seen from the side to
+/// which the face points.
+priv fn Rep.outlines(mut r: Rep, s: Table, face: u32, fine: Fine) -> Vec<Vec<u32>> fails { StepError } {
+    let out: Vec<Vec<u32>> = []
+    let lists: Vec<Vec<(u32, bool)>> = []
+    for b in s.list(nth(s.args(face), 1)) {
+        let bound = s.need(face, b)?
+        let ba = s.args(bound)
+        let l = s.need(bound, nth(ba, 1))?
+        let on = s.word(nth(ba, 2)) != "F"
+        let la = s.args(l)
+        match s.kind(l) {
+            "VERTEX_LOOP" => { let _ = r.corner(s, l, nth(la, 1))?; continue }
+            "POLY_LOOP" => {
+                let ids: Vec<u32> = []
+                for v in s.list(nth(la, 1)) { ids.push(r.corner(s, l, v)?) }
+                if !on { ids.reverse() }
+                out.push(move ids)
+                continue
+            }
+            "EDGE_LOOP" => {}
+            _ => fail part_error("outline #$l (${s.kind(l)}) is of a kind that is not supported")
+        }
+        let edges: Vec<(u32, bool)> = []
+        for v in s.list(nth(la, 1)) {
+            let o = s.need(l, v)?
+            let fwd = true
+            for _i in 0..8u64 {
+                if !s.is_a(o, "ORIENTED_EDGE") { break }
+                let oa = s.args(o)
+                if s.word(nth(oa, 4)) == "F" { fwd = !fwd }
+                o = s.need(o, nth(oa, 3))?
+            }
+            r.make_edge(s, o, fine)?
+            edges.push((o, fwd == on))
+        }
+        if !on { edges.reverse() }
+        // A seam is walked twice, there and back. Without it one outline becomes two.
+        let todo: Vec<Vec<(u32, bool)>> = [move edges]
+        while todo.len() > 0 {
+            let list = todo.pop() ?? []
+            let cut = (0u64, 0u64)
+            for i in 0..list.len() { for j in i + 1..list.len() { if cut.1 == 0 && list[i].0 == list[j].0 && list[i].1 != list[j].1 { cut = (i, j) } } }
+            if cut.1 == 0 { lists.push(move list); continue }
+            let one: Vec<(u32, bool)> = [list[i] for i in cut.0 + 1..cut.1]
+            let two: Vec<(u32, bool)> = [list[i] for i in cut.1 + 1..list.len()]
+            for i in 0..cut.0 { two.push(list[i]) }
+            if one.len() > 0 { todo.push(move one) }
+            if two.len() > 0 { todo.push(move two) }
+        }
+    }
+    // A ring has two seams. Where the first one is gone, the second one joins two outlines.
+    let again = true
+    while again {
+        again = false
+        for i in 0..lists.len() {
+            for j in i + 1..lists.len() {
+                if again { continue }
+                for m in 0..lists[i].len() {
+                    for n in 0..lists[j].len() {
+                        if again || lists[i][m].0 != lists[j][n].0 || lists[i][m].1 == lists[j][n].1 { continue }
+                        let all: Vec<(u32, bool)> = []
+                        for k in 1..lists[i].len() { all.push(lists[i][(m + k) % lists[i].len()]) }
+                        for k in 1..lists[j].len() { all.push(lists[j][(n + k) % lists[j].len()]) }
+                        lists[i] = move all
+                        lists[j] = []
+                        again = true
+                    }
+                    if again { break }
+                }
+            }
+        }
+    }
+    for list in lists {
+        if list.len() == 0 { continue }
+        let ids: Vec<u32> = []
+        let last = NO_ONE
+        let first = NO_ONE
+        for q in list {
+            let .Some(e) = r.edge.get_view(q.0) else { continue }
+            let n = e.len()
+            for i in 0..n {
+                let k = e[if q.1 { i } else { n - 1 - i }]
+                if i == 0 {
+                    if first == NO_ONE { first = k }
+                    if last != NO_ONE && last != k { r.cloud.meet(last, k, face)? }
+                }
+                if i + 1 < n { ids.push(k) } else { last = k }
+            }
+        }
+        if last != NO_ONE && last != first { r.cloud.meet(last, first, face)? }
+        out.push(move ids)
+    }
+    move out
+}
+
+/// Two ends that should be one point.
+fn Cloud.meet(mut c: Cloud, a: u32, b: u32, face: u32) fails { StepError } {
+    let gap = c.points[a.to_u64()].distance(c.points[b.to_u64()])
+    if gap > 0.05 { fail part_error("an outline of #$face has a gap of ${(gap * 100.0).round() / 100.0} mm") }
+    c.same.push((a, b))
+}
+
+/// Cuts the next face. False when all are done.
+fn Work.next(mut w: Work, fine: Fine) -> bool fails { StepError } {
+    while w.rep < w.reps.len() && w.face >= w.reps[w.rep].faces.len() { w.rep += 1; w.face = 0 }
+    if w.rep >= w.reps.len() { return false }
+    let id = w.reps[w.rep].faces[w.face].id
+    let flip = w.reps[w.rep].faces[w.face].flip
+    let color = w.reps[w.rep].faces[w.face].color
+    let solid = w.reps[w.rep].faces[w.face].solid
+    let k = w.rep
+    let what = w.table.kind(ref_of(nth(w.table.args(id), 2)))
+    w.face += 1
+    w.at += 1
+    try { let p = w.reps[k].one_face(w.table, id, flip, fine)?; w.reps[k].done.push(Done { patch: move p, color, solid }) } catch {
+        StepError { text, whole } => {
+            if whole { fail StepError { text, whole: true } }
+            w.skipped.push("Face #$id${if what != "" { " ($what)" } else { "" }} was left out: $text.")
+        }
+    }
+    true
+}
+
+priv fn Rep.one_face(mut r: Rep, s: Table, id: u32, flip: bool, fine: Fine) -> Patch fails { StepError } {
+    let kind = s.kind(id)
+    if kind != "ADVANCED_FACE" && kind != "FACE_SURFACE" { fail part_error("a face of the kind $kind is not supported") }
+    let a = s.args(id)
+    let f = s.surface(id, nth(a, 2), r.units, 0)?
+    let loops = r.outlines(s, id, fine)?
+    let same = s.word(nth(a, 3)) != "F"
+    let p = mesh_face(move f, same, loops, mut r.cloud, fine)?
+    if flip { p.turn_over() }
+    move p
+}
+
+fn Patch.turn_over(mut p: Patch) {
+    for i in 0..p.normals.len() { p.normals[i] = p.normals[i].scale(-1.0) }
+    for t in 0..p.corners.len() / 3 { let x = p.corners[3 * t]; p.corners[3 * t] = p.corners[3 * t + 2]; p.corners[3 * t + 2] = x }
+}
+
+/// The number of triangles so far, counted as often as an assembly shows them.
+fn Work.triangles(w: Work) -> u64 {
+    let n: u64 = 0
+    for u in w.uses { for d in w.reps[u.0].done { n += d.patch.corners.len() / 3 } }
+    n
+}
+
+/// Starts again, for a coarser result.
+fn Work.restart(mut w: Work) {
+    for r in 0..w.reps.len() {
+        w.reps[r].cloud = Cloud {}
+        w.reps[r].vertex = Map.new()
+        w.reps[r].edge = Map.new()
+        w.reps[r].done.clear()
+    }
+    w.skipped.clear()
+    w.rep = 0
+    w.face = 0
+    w.at = 0
+}
+
+priv fn root(mut up: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while up[r.to_u64()] != r { r = up[r.to_u64()] }
+    let y = x
+    while up[y.to_u64()] != r { let z = up[y.to_u64()]; up[y.to_u64()] = r; y = z }
+    r
+}
+
+/// Puts the faces together, one mesh for each colour.
+fn Work.finish(mut w: Work) -> Model fails { StepError } {
+    let groups: Vec<Group> = []
+    for k in 0..w.reps.len() {
+        // Points that turned out to be the same are one from here on.
+        let up: Vec<u32> = [i.to_u32() for i in 0..w.reps[k].cloud.points.len()]
+        for s in w.reps[k].cloud.same { let a = root(mut up, s.0); let b = root(mut up, s.1); if a != b { up[b.to_u64()] = a } }
+        for d in 0..w.reps[k].done.len() { for i in 0..w.reps[k].done[d].patch.ids.len() { let x = root(mut up, w.reps[k].done[d].patch.ids[i]); w.reps[k].done[d].patch.ids[i] = x } }
+        let whole = w.reps[k].done.len() == w.reps[k].faces.len()
+        for x in w.reps[k].point_outward(w.shells) { if whole { w.skipped.push("Solid #${x.0} is not closed: ${x.1} edges lie open.") } }
+    }
+    for u in w.uses {
+        let r = w.reps[u.0]
+        let m = u.1
+        let mirror = m.determinant() < 0.0
+        for d in r.done {
+            let g = groups.len()
+            let color = if d.color.is_some() { d.color } else { u.2 }
+            for i in 0..groups.len() { if groups[i].color == color { g = i } }
+            if g == groups.len() { groups.push(Group { color, mesh: lab_geom.Mesh {} }) }
+            let from = groups[g].mesh.points.len().to_u32()
+            for i in 0..d.patch.ids.len() {
+                groups[g].mesh.points.push(m.transform_point3(r.cloud.points[d.patch.ids[i].to_u64()]))
+                groups[g].mesh.normals.push(m.transform_vector3(d.patch.normals[i]).normalize_or_zero())
+            }
+            let c = d.patch.corners
+            for t in 0..c.len() / 3 {
+                let a = c[3 * t]
+                let b = c[3 * t + 1]
+                let e = c[3 * t + 2]
+                let ids = d.patch.ids
+                if ids[a.to_u64()] == ids[b.to_u64()] || ids[b.to_u64()] == ids[e.to_u64()] || ids[e.to_u64()] == ids[a.to_u64()] { continue }
+                groups[g].mesh.corners.push(from + (if mirror { e } else { a }))
+                groups[g].mesh.corners.push(from + b)
+                groups[g].mesh.corners.push(from + (if mirror { a } else { e }))
+            }
+        }
+    }
+    for g in groups { for p in g.mesh.points { if !(p.length() < FARTHEST) { fail whole_error("The shape reaches farther than 10 km. That cannot be right.") } } }
+    let skipped: Vec<str> = [x.clone() for x in w.lost]
+    for x in w.skipped { skipped.push(x.clone()) }
+    let faces: u64 = 0
+    for u in w.uses { faces += w.reps[u.0].faces.len() }
+    Model { name: w.name.clone(), groups: move groups, faces, solids: w.solids, skipped: move skipped }
+}
+
+/// Some files say the wrong side of a face or of a whole solid. Two faces that meet walk their common
+/// edge in opposite ways, and a solid has a volume above zero; both tell what is right.
+priv fn Rep.point_outward(mut r: Rep, shells: [(u32, bool)]) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let from: u64 = 0
+    while from < r.done.len() {
+        let to = from + 1
+        while to < r.done.len() && r.done[to].solid == r.done[from].solid { to += 1 }
+        if r.done[from].solid != 0 {
+            let s = shells[r.done[from].solid.to_u64() - 1]
+            let open = r.settle_solid(from, to, s.1)
+            if open > 0 { out.push((s.0, open)) }
+        }
+        from = to
+    }
+    move out
+}
+
+/// Returns how many edges have no face on their other side.
+priv fn Rep.settle_solid(mut r: Rep, from: u64, to: u64, hollow: bool) -> u64 {
+    // Which face walks along each piece of an outline.
+    let walk: Map<(u32, u32), u32> = Map.new()
+    let rims: Vec<Vec<(u32, u32)>> = []
+    let wrong = false
+    for f in from..to {
+        let own: Map<(u32, u32), u32> = Map.new()
+        let p = r.done[f].patch
+        for t in 0..p.corners.len() / 3 {
+            for i in 0..3u64 {
+                let a = p.ids[p.corners[3 * t + i].to_u64()]
+                let b = p.ids[p.corners[3 * t + (i + 1) % 3].to_u64()]
+                if a != b { let _ = own.insert((a, b), 0) }
+            }
+        }
+        let rim: Vec<(u32, u32)> = [e for e in own.keys_view() if !own.contains((e.1, e.0))]
+        for e in rim {
+            if walk.contains(e) { wrong = true }
+            let _ = walk.insert(e, f.to_u32())
+        }
+        rims.push(move rim)
+    }
+    if wrong {
+        // A second list for pieces that two faces walk the same way.
+        let second: Map<(u32, u32), u32> = Map.new()
+        for k in 0..rims.len() { for e in rims[k] { if walk.get_view(e) is .Some(x) && x.clone() != (from + k).to_u32() { let _ = second.insert(e, (from + k).to_u32()) } } }
+        let turned: Vec<u8> = Vec.filled(to - from, 9)
+        for start in from..to {
+            if turned[start - from] != 9 { continue }
+            turned[start - from] = 0
+            let todo: Vec<u64> = [start]
+            let group: Vec<u64> = []
+            while todo.len() > 0 {
+                let f = todo.pop() ?? start
+                group.push(f)
+                let me = turned[f - from]
+                for e in rims[f - from] {
+                    let same = if walk.get_view(e) is .Some(x) && x.to_u64() != f { x.to_u64() } else if second.get_view(e) is .Some(x) { x.to_u64() } else { f }
+                    if same != f && turned[same - from] == 9 { turned[same - from] = 1 - me; todo.push(same) }
+                    if walk.get_view((e.1, e.0)) is .Some(x) { let o = x.to_u64(); if o != f && turned[o - from] == 9 { turned[o - from] = me; todo.push(o) } }
+                }
+            }
+            // Most faces of a file are right.
+            let bad: u64 = 0
+            for f in group { bad += turned[f - from].to_u64() }
+            if 2 * bad > group.len() { for f in group { turned[f - from] = 1 - turned[f - from] } }
+        }
+        for f in from..to { if turned[f - from] == 1 { r.done[f].patch.turn_over() } }
+    }
+    let v: f64 = 0.0
+    for f in from..to {
+        let p = r.done[f].patch
+        for t in 0..p.corners.len() / 3 {
+            let a = r.cloud.points[p.ids[p.corners[3 * t].to_u64()].to_u64()]
+            let b = r.cloud.points[p.ids[p.corners[3 * t + 1].to_u64()].to_u64()]
+            let c = r.cloud.points[p.ids[p.corners[3 * t + 2].to_u64()].to_u64()]
+            v += a.dot(b.cross(c))
+        }
+    }
+    if (if hollow { v > 0.0 } else { v < 0.0 }) { for f in from..to { r.done[f].patch.turn_over() } }
+    // Pieces that only one face walks. Faces that do not share their edge entities still lie on each other.
+    let alone: Vec<(math.DVec3, math.DVec3)> = []
+    for rim in rims { for e in rim { if !walk.contains((e.1, e.0)) && !wrong { alone.push((r.cloud.points[e.0.to_u64()], r.cloud.points[e.1.to_u64()])) } } }
+    alone.sort_by { a, b => let x = a.0.x + a.1.x; let y = b.0.x + b.1.x; if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let open: u64 = 0
+    for i in 0..alone.len() {
+        let a = alone[i]
+        let met = a.0.distance(a.1) < 0.01
+        let j = i
+        while j > 0 && a.0.x + a.1.x - alone[j - 1].0.x - alone[j - 1].1.x < 0.04 { j -= 1 }
+        while !met && j < alone.len() && alone[j].0.x + alone[j].1.x - a.0.x - a.1.x < 0.04 {
+            let b = alone[j]
+            if j != i && ((a.0.distance(b.0) < 0.01 && a.1.distance(b.1) < 0.01) || (a.0.distance(b.1) < 0.01 && a.1.distance(b.0) < 0.01)) { met = true }
+            j += 1
+        }
+        if !met { open += 1 }
+    }
+    open
+}

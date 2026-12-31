@@ -1,0 +1,81 @@
+/// The menu bar, the menus under it and the right-click menu.
+namespace lab_app
+
+/// Where each menu title begins, and where the last one ends.
+pub fn title_places(mut v: ui.View<Msg>) -> Vec<f32> {
+    let x = lab_frame.bar().left + 12.0 + std.f32.ceil(v.measure_text("OptoTable", ui.Font.sized(13.0, lab_widgets.BOLD))) + 18.0
+    let out: Vec<f32> = [x]
+    for name in MENUS { x += lab_widgets.title_w(mut v, name) + 4.0; out.push(x) }
+    move out
+}
+
+pub fn search_w(w: f32) -> f32 { (w * 0.18).min(220.0) }
+
+pub fn menu_bar(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let wide = v.width()
+    v.col("menubar", ui.Box { style: v.style(ui.Style { bg: .Some(t.chrome) }), h: .Fixed(MENU_H) }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(MENU_H - 1.0), align: .Center, pad: ui.Insets { left: lab_frame.bar().left + 12.0, right: lab_frame.bar().right } }) { mut v =>
+            lab_widgets.ink_text(mut v, "app", "OptoTable", 13.0, lab_widgets.BOLD, t.text)
+            v.spacer("gap", .Fixed(18.0), .Fixed(1.0))
+            lab_widgets.menu_titles(mut v, t, MENUS, if s.layer is .Menu(i) { .Some(i) } else { .None }) { i => .Menu(i) }
+            v.spacer("free", .Fill, .Fixed(1.0))
+            let find = v.style(ui.Style { bg: .Some(if t.dark { t.control } else { ui.Color.srgb(227, 227, 231, 1.0) }), hover_bg: .Some(if t.dark { t.control_hover } else { ui.Color.srgb(219, 219, 223, 1.0) }), radius: 6.0, border_w: if t.line > 1.0 { 1.0 } else { 0.0 }, border: .Some(t.field_border) })
+            v.row("search", ui.Box { style: find, w: .Fixed(search_w(wide)), h: .Fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                lab_widgets.icon(mut v, "icon", "search", 14.0, t.soft)
+                lab_widgets.ink_text(mut v, "label", "Search", 11.0, lab_widgets.REGULAR, t.soft)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.ink_text(mut v, "keys", lab_system.keys("Ctrl K"), 11.0, lab_widgets.REGULAR, t.faint)
+            }
+            v.describe_label(lab_system.keys("Search commands (Ctrl+K)"))
+            v.on_click(.Run("palette.open"))
+            let name = lab_widgets.cut(mut v, project_name(s), lab_widgets.caption(), (wide * 0.2).min(260.0))
+            v.spacer("before name", .Fixed(20.0), .Fixed(1.0))
+            lab_widgets.ink_text(mut v, "name", "$name  ·  ${if s.is_changed() { "Edited" } else { "Saved" }}", 11.0, lab_widgets.REGULAR, t.soft)
+            v.spacer("after name", .Fixed(20.0), .Fixed(1.0))
+        }
+        lab_widgets.line_h(mut v, "line", t)
+    }
+}
+
+/// The open menu, with its keys.
+pub fn menu_layer(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let rows = layer_rows(s)
+    let context = s.layer is .Context { .. } || s.layer is .Relation { .. } || s.layer is .Walls { .. } || s.layer is .Kinds { .. } || s.layer is .Lasers { .. } || s.layer is .Paper { .. } || s.layer is .Tabs { .. } || s.layer is .Symbols { .. }
+    let w: f32 = if s.layer is .Walls { .. } || s.layer is .Lasers { .. } { 230.0 } else if s.layer is .Paper { .. } { 250.0 } else if context { 180.0 } else { 260.0 }
+    // Wider only for a label that needs it.
+    if !context { for id in rows { if id != "-" { w = w.max(v.measure_text(label_of(s, id), ui.Font.sized(13.0, lab_widgets.REGULAR)) + 95.0) } } }
+    let at: (f32, f32) = match s.layer {
+        .Menu(m) => (title_places(mut v)[m], MENU_H)
+        .Context { x, y, part: _ } => (x, y)
+        .Relation { x, y } => (x, y)
+        .Walls { door: _, x, y } => (x, y)
+        .Kinds { at: _, x, y } => (x, y)
+        .Lasers { x, y } => (x, y)
+        .Paper { x, y } => (x, y)
+        .Tabs { tab: _, x, y } => (x, y)
+        .Symbols { x, y } => (x, y)
+        _ => return
+    }
+    let all: Vec<lab_widgets.MenuRow> = [menu_row(s, id) for id in rows]
+    // The menu bar stays free, so that its titles can be clicked while a menu is open.
+    let place = lab_widgets.MenuPlace { x: at.0, y: at.1, w, top: if context { 0.0 } else { MENU_H }, high: if s.layer is .Symbols { .. } { .Some(symbols_high(s)) } else { .None }, off: s.slid[4] }
+    lab_widgets.menu_sheet(mut v, t, all, if s.menu.highlighted is .Some(k) { .Some(k.to_u64()) } else { .None }, place) { e =>
+        match e { .Take(i) => .Run(rows[i].clone()), .Go(k) => .Go(k), .Letter(c) => .Letter(c.clone()), .Slide(y) => .Slid(4, y), .Away => .Dismiss }
+    }
+}
+
+/// How high the list of the 2D symbols is: all of it, or half of the window.
+pub fn symbols_high(s: State) -> f32 { (28.0 * layer_rows(s).len().to_f32()).min(std.f32.floor(s.window_h / 56.0) * 28.0) }
+
+/// Moves the list of the 2D symbols so that its lit row is seen.
+pub fn State.slide_symbols(mut s: State) {
+    let .Some(k) = s.menu.highlighted else { return }
+    let y = k.to_f32() * 28.0
+    s.slid[4] = s.slid[4].min(y).max(y + 28.0 - symbols_high(s))
+}
+
+priv fn menu_row(s: State, id: str) -> lab_widgets.MenuRow {
+    if id == "-" { return .Line }
+    if id.starts_with("title:") { return .Title(id[6..].clone()) }
+    .Item { label: label_of(s, id), keys: if action(s.actions, id) is .Some(a) { lab_system.keys(a.keys) } else { lab_system.keys(page_words(s, id).1) }, ready: can_run(s, id) }
+}

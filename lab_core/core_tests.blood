@@ -1,0 +1,349 @@
+namespace lab_core
+
+priv fn why_length(text: str, unit: LengthUnit) -> str {
+    try {
+        let v = parse_length(text, unit)?
+        std.text.fmt_f64_fixed(v, 4)
+    } catch { ParseError { text } => text }
+}
+
+test "lengths read and print as in LabSetup" {
+    assert why_length("47.244 in", .Millimetre) == "1199.9976"
+    assert why_length("1' 6\"", .Millimetre) == "457.2000"
+    assert why_length("1 ft 6 in", .Millimetre) == "457.2000"
+    assert why_length("-1' 6\"", .Millimetre) == "-457.2000"
+    assert why_length(" -12.5 mm ", .Inch) == "-12.5000"
+    assert why_length("10", .Inch) == "254.0000"
+    assert why_length("1.5 M", .Millimetre) == "1500.0000"
+    assert why_length("1200", .Millimetre) == "1200.0000"
+    for wrong in ["12,5", "1e3", "", "   ", "abc", "5 xyz", "1.2.3", "1/2", "5 mm 3", "1' 6 cm", "1' -6", "-"] {
+        assert (try parse_length(wrong, .Millimetre)).ok().is_none()
+    }
+    assert format_length(1200.0, .Inch) == "47.244"
+    assert format_length(0.126, .Millimetre) == "0.13"
+    assert format_length(-0.001, .Millimetre) == "0"
+    assert format_count(1234567) == "1,234,567"
+    assert format_angle_deg(-std.f64.PI) == "180"
+    assert format_angle_deg(3.0 * std.f64.PI / 2.0) == "-90"
+}
+
+priv fn table_with(move outline: Outline, move grid: HoleGrid) -> Platform {
+    Platform { id: 1, name: "T", kind: .OpticalTable, outline: move outline, thickness: 210.0, top_height: 800.0, hole_grid: .Some(move grid) }
+}
+
+priv fn rect(w: f64, h: f64) -> Outline { .Rectangle { size: math.DVec2.new(w, h) } }
+
+test "hole counts, places and labels match LabSetup" {
+    let s = compute_holes(table_with(rect(1200.0, 900.0), HoleGrid.metric()))?
+    assert s.len() == 1728 && s.cols == 48 && s.rows == 36
+    assert s.hole_at(HoleRef { col: 0, row: 0 }) == .Some(math.DVec2.new(-587.5, -437.5))
+    assert s.hole_at(HoleRef { col: 48, row: 0 }) == .None
+    assert s.summary() == "1,728 holes · 48 × 36 grid"
+    let far = s.nearest(math.DVec2.new(10000.0, 10000.0)) ?? LatticeIndex { i: 0, j: 0 }
+    assert s.label(far) == .Some(HoleRef { col: 47, row: 35 })
+    let inch = compute_holes(table_with(rect(48.0 * INCH, 24.0 * INCH), HoleGrid.imperial()))?
+    assert inch.len() == 48 * 24
+    let round = compute_holes(table_with(.RoundedRectangle { size: math.DVec2.new(1200.0, 900.0), radius: 50.0 }, HoleGrid.metric()))?
+    assert round.len() == 1716 && !round.contains_label(HoleRef { col: 1, row: 0 }) && round.contains_label(HoleRef { col: 1, row: 1 })
+    let l = compute_holes(table_with(.LShape { size: math.DVec2.new(1200.0, 900.0), notch: math.DVec2.new(400.0, 300.0), notch_corner: .XPosYPos }, HoleGrid.metric()))?
+    assert l.len() == 1536 && l.contains(LatticeIndex { i: 31, j: 30 }) && !l.contains(LatticeIndex { i: 32, j: 30 })
+    let grid = HoleGrid.metric()
+    grid.exclusions.push(ExclusionZone { name: "Zone 1", shape: .Circle { center: math.DVec2.ZERO, radius: 50.0 } })
+    let zoned = compute_holes(table_with(rect(1200.0, 900.0), grid))?
+    assert zoned.len() == 1716 && zoned.contains(LatticeIndex { i: 25, j: 19 }) && !zoned.contains(LatticeIndex { i: 24, j: 18 })
+    let tight = HoleGrid.metric()
+    tight.margin = 31.0
+    assert compute_holes(table_with(rect(60.0, 60.0), tight))?.summary() == "No holes"
+    let narrow = HoleGrid.metric()
+    narrow.pitch = math.DVec2.new(25.0, 6.9)
+    assert (try compute_holes(table_with(rect(1200.0, 900.0), narrow))).ok().is_none()
+}
+
+test "hole labels read back" {
+    assert HoleRef { col: 13, row: 2 }.text() == "C14"
+    assert HoleRef { col: 0, row: 26 }.text() == "AA1"
+    for row in 0..60 {
+        for col in [0u64, 47u64] {
+            let h = HoleRef { col, row }
+            assert HoleRef.parse(h.text()) == .Some(h)
+        }
+    }
+    for wrong in ["", "14", "C", "C0", "C-1", "1C"] { assert HoleRef.parse(wrong) == .None }
+}
+
+test "the demo is LabSetup's demo" {
+    let d = demo_document()
+    assert d.problems().len() == 0
+    assert d.nodes.len() == 34 && d.next_id == 36
+    for name in ["M1", "M2", "PBS", "HWP"] {
+        let i = d.nodes.find_index { n => n.name == name } ?? 0
+        assert (d.nodes[i].position.z - BEAM_HEIGHT).abs() < 1e-9
+    }
+    for n in d.nodes {
+        assert d.root_platform(n.id) == .Some(1)
+        if n.name.ends_with("· post") && n.shape is .Cylinder { length, .. } {
+            let top = n.position.z + length / 2.0
+            assert top >= 50.0 && top < BEAM_HEIGHT
+        }
+    }
+    let q = facing(math.DVec3.new(-1.0, 1.0, 0.0).normalize_or_zero())
+    assert q.mul_vec3(math.DVec3.new(1.0, 0.0, 0.0)).truncate().length() < 1e-9
+}
+
+test "presets build valid platforms with LabSetup's names and places" {
+    let empty = Document.new("Empty")
+    assert presets().len() == 35
+    for p in presets() { platform_from_preset(empty, p, 1, .None).validate()? }
+    let d = default_document()
+    assert d.problems().len() == 0 && d.platforms[0].name == "Table A" && !d.room.walls
+    let bb = preset("bb-m-600x600") ?? presets()[0].clone()
+    assert compute_holes(platform_from_preset(empty, bb, 1, .None))?.len() == 576
+    let floor = platform_from_preset(d, bb, 10, .None)
+    assert floor.name == "Breadboard 1" && floor.position == math.DVec2.new(1000.0, 0.0) && floor.top_height == 12.7
+    let on = platform_from_preset(d, bb, 10, .Some(d.platforms[0].id))
+    assert on.top_height == 812.7 && on.position == d.platforms[0].position
+    assert letters(701) == "ZZ" && letters(702) == "AAA"
+}
+
+/// Applies an edit and its inverse, and checks that the project is back as it was.
+priv fn round_trip(d: Document, command: Command) -> ChangeSet fails { CommandError } {
+    let work = d.clone()
+    let done = apply(mut work, command.clone())?
+    let after = work.clone()
+    let back = apply(mut work, move done.inverse)?
+    assert work.content_eq(d)
+    assert work.problems().len() == 0
+    let _ = apply(mut work, move back.inverse)?
+    assert work.content_eq(after)
+    move done.changes
+}
+
+test "every edit can be taken back exactly" {
+    let d = demo_document()
+    let id = d.nodes[5].id
+    let extra = d.nodes[5].clone()
+    extra.id = d.next_id
+    assert round_trip(d, .AddNode { node: extra.clone(), index: .Some(2) })?.nodes_added == [extra.id]
+    assert round_trip(d, .RemoveNodes([id]))?.nodes_removed == [id]
+    assert round_trip(d, .PlaceAssembly([extra.clone()]))?.nodes_added.len() == 1
+    let _ = round_trip(d, .SetPlacement { id, position: math.DVec3.splat(1.0), rotation: math.DQuat.from_rotation_z(1.0) })?
+    let _ = round_trip(d, .Rename { id, name: "Renamed" })?
+    let _ = round_trip(d, .SetAttach { id, parent: .Node(d.nodes[0].id), attach: .Free, position: math.DVec3.splat(2.0), rotation: math.DQuat.IDENTITY })?
+    let params = Params {}
+    params.set("length", .Number(5.0))
+    let _ = round_trip(d, .SetParams { id, params })?
+    let _ = round_trip(d, .SetLocked { id, locked: true })?
+    let _ = round_trip(d, .SetNote { id, note: "Align first" })?
+    let _ = round_trip(d, .SetSymbol2d { id, symbol: .Some("lens") })?
+    let _ = round_trip(d, .SetSelectLock { target: .Platform(1), on: true })?
+    let board = platform_from_preset(d, preset("bb-m-600x600") ?? presets()[0].clone(), d.next_id, .Some(1))
+    let _ = round_trip(d, .AddPlatform { platform: board, index: .Some(0) })?
+    assert round_trip(d, .RemovePlatform(1))?.nodes_removed.len() == d.nodes.len()
+    let edited = d.platforms[0].clone()
+    edited.outline = .RoundedRectangle { size: math.DVec2.new(1200.0, 900.0), radius: 50.0 }
+    let _ = round_trip(d, .UpdatePlatform(edited))?
+    let room = d.room.clone()
+    room.openings.push(Opening { id: d.next_id, name: "Door 1", wall: 0, offset: 600.0, width: 1000.0, height: 2100.0, sill: 0.0 })
+    assert round_trip(d, .SetRoom(room))?.room_changed
+    assert round_trip(d, .SetSvgExport("{\"symbols\":true}"))?.export_changed
+    assert round_trip(d, .SetBeamPins([BeamPin { name: "Pin 1", at: math.DVec3.new(10.0, 20.0, 75.0) }]))?.pins_changed
+    let group = Group { id: d.next_id, name: "Group 1", members: [d.nodes[0].id, d.nodes[1].id] }
+    let _ = round_trip(d, .AddGroup { group: group.clone(), index: .None })?
+    let grouped = d.clone()
+    let _ = apply(mut grouped, .AddGroup { group: group.clone(), index: .None })?
+    let _ = round_trip(grouped, .SetGroupMembers { id: group.id, members: [d.nodes[0].id] })?
+    let _ = round_trip(grouped, .RenameGroup { id: group.id, name: "Laser" })?
+    let _ = round_trip(grouped, .RemoveGroup(group.id))?
+    let _ = round_trip(d, .Batch([.Rename { id, name: "A" }, .SetLocked { id, locked: true }]))?
+}
+
+priv fn refused(d: Document, command: Command) -> str {
+    let work = d.clone()
+    try {
+        let _ = apply(mut work, command.clone())?
+        "accepted"
+    } catch {
+        CommandError { text } => {
+            assert work.content_eq(d) && work.next_id == d.next_id
+            text
+        }
+    }
+}
+
+test "a refused edit leaves the project alone" {
+    let d = demo_document()
+    assert refused(d, .RemoveNodes([9999u64])) == "no node with id NodeId(9999)"
+    let copy = d.nodes[0].clone()
+    assert refused(d, .AddNode { node: copy.clone(), index: .None }) == "a node with id NodeId(2) already exists"
+    copy.id = 1
+    assert refused(d, .AddNode { node: copy.clone(), index: .None }) == "id 1 is already in use"
+    copy.id = d.next_id
+    copy.parent = .Platform(4242)
+    assert refused(d, .AddNode { node: copy.clone(), index: .None }) == "node NodeId(36) refers to a platform that does not exist"
+    copy.id = MAX_ID + 1
+    copy.parent = .Room
+    assert refused(d, .AddNode { node: copy.clone(), index: .None }) == "id 2147483648 is too large"
+    assert refused(d, .RemovePlatform(4242)) == "no platform with id PlatformId(4242)"
+    let thin = d.platforms[0].clone()
+    thin.thickness = 0.0
+    assert refused(d, .UpdatePlatform(thin)) != "accepted"
+    let low = d.room.clone()
+    low.wall_height = 10.0
+    assert refused(d, .SetRoom(low)) != "accepted"
+    // A batch that fails half way takes back its first half.
+    assert refused(d, .Batch([.Rename { id: 2, name: "x" }, .RemoveNodes([9999u64])])) == "no node with id NodeId(9999)"
+}
+
+priv fn place(id: u64, x: f64) -> Command { .SetPlacement { id, position: math.DVec3.new(x, 0.0, 10.0), rotation: math.DQuat.IDENTITY } }
+
+test "undo and redo follow the saved state" {
+    let d = demo_document()
+    let start = d.clone()
+    let h = History {}
+    let id = d.nodes[0].id
+    let _ = h.execute(mut d, place(id, 1.0))?
+    let s1 = h.state_id()
+    let _ = h.execute(mut d, place(id, 2.0))?
+    let s2 = h.state_id()
+    assert s1 != 0 && s2 != s1
+    assert h.undo(mut d)?.is_some() && h.state_id() == s1
+    assert h.undo(mut d)?.is_some() && h.state_id() == 0 && d.content_eq(start)
+    assert h.undo(mut d)?.is_none()
+    assert h.redo(mut d)?.is_some() && h.state_id() == s1
+    // A new edit after an undo never gets an old state number.
+    let _ = h.execute(mut d, place(id, 3.0))?
+    assert h.state_id() != s2 && !h.can_redo()
+    assert h.undo_label() == "Move Laser (ECDL, 780 nm)"
+    let same: Command = .Rename { id, name: d.nodes[0].name.clone() }
+    let before = h.state_id()
+    assert h.execute(mut d, same)?.is_empty() && h.state_id() == before
+}
+
+test "the undo limit keeps an old state marked as changed" {
+    let d = demo_document()
+    let h = History { limit: 2 }
+    let id = d.nodes[0].id
+    for x in [1.0f64, 2.0, 3.0] { let _ = h.execute(mut d, place(id, x))? }
+    while h.can_undo() { let _ = h.undo(mut d)? }
+    assert h.state_id() != 0 && d.nodes[0].position.x == 1.0
+    while h.can_redo() { let _ = h.redo(mut d)? }
+    assert d.nodes[0].position.x == 3.0
+}
+
+test "a drag is one undo step until it ends" {
+    let d = demo_document()
+    let start = d.clone()
+    let h = History {}
+    let id = d.nodes[0].id
+    for x in [1.0f64, 2.0, 3.0] { let _ = h.execute_coalescing(mut d, place(id, x), "Move Laser", "drag")? }
+    let _ = h.undo(mut d)?
+    assert !h.can_undo() && d.content_eq(start) && h.state_id() == 0
+    let _ = h.redo(mut d)?
+    assert d.nodes[0].position.x == 3.0
+    h.clear()
+    for x in [1.0f64, 2.0] { let _ = h.execute_coalescing(mut d, place(id, x), "Move", "drag")? }
+    h.end_gesture()
+    let _ = h.execute_coalescing(mut d, place(id, 3.0), "Move", "drag")?
+    let _ = h.execute_coalescing(mut d, place(id, 4.0), "Move", "other")?
+    let _ = h.execute(mut d, place(id, 5.0))?
+    let _ = h.execute_coalescing(mut d, place(id, 6.0), "Move", "other")?
+    let steps: u64 = 0
+    while h.can_undo() { let _ = h.undo(mut d)?; steps += 1 }
+    assert steps == 5
+}
+
+test "an undo that cannot be made drops the history" {
+    let d = demo_document()
+    let h = History {}
+    let extra = d.nodes[0].clone()
+    extra.id = d.next_id
+    let _ = h.execute(mut d, .AddNode { node: extra, index: .None })?
+    let _ = d.nodes.pop()?
+    let before = h.state_id()
+    assert (try h.undo(mut d)).ok().is_none()
+    assert !h.can_undo() && !h.can_redo() && h.state_id() != before && h.state_id() != 0
+}
+
+test "deleting a part puts its group right, and one undo brings both back" {
+    let d = demo_document()
+    let h = History {}
+    let a = d.nodes[0].id
+    let b = d.nodes[1].id
+    let _ = h.execute(mut d, .AddGroup { group: Group { id: d.next_id, name: "Pair", members: [a, b] }, index: .None })?
+    let before = d.clone()
+    let _ = h.execute(mut d, remove_nodes_command(d, [a]))?
+    assert d.groups[0].members == [b]
+    let _ = h.undo(mut d)?
+    assert d.content_eq(before)
+    let _ = h.execute(mut d, remove_platform_command(d, 1))?
+    assert d.groups.len() == 0 && d.nodes.len() == 0
+    let _ = h.undo(mut d)?
+    assert d.content_eq(before)
+}
+
+test "a project reads back equal, with the parts this trial does not know" {
+    let d = demo_document()
+    let back = Document.from_json(d.to_json())?
+    assert back.doc.content_eq(d) && back.lossless && back.repairs.len() == 0 && back.doc.next_id == d.next_id
+    let text = d.to_json().replace("\"next_id\"", "\"future\":{\"a\":[1,2.5,\"x\"]},\"next_id\"")
+    let kept = Document.from_json(text)?
+    assert kept.lossless && kept.doc.extra.len() == 1
+    assert kept.doc.to_json().contains("\"future\":{\"a\":[1,2.5,\"x\"]}")
+    // A key inside a value that has no place for it is noticed, so saving over the file is refused.
+    let lost = Document.from_json(d.to_json().replace("\"Legs\":{", "\"Legs\":{\"wheels\":true,"))?
+    assert !lost.lossless
+}
+
+priv fn load_problem(text: str) -> str {
+    try {
+        let _ = Document.from_json(text)?
+        "opened"
+    } catch { LoadError { text } => text }
+}
+
+test "files that are not LabSetup projects are refused with a reason" {
+    let d = demo_document()
+    assert load_problem("[]") == "not an OptoTable project (the file does not contain a JSON object)"
+    assert load_problem("{}") == "not an OptoTable project (the format version is missing)"
+    assert load_problem(d.to_json().replace("\"schema_version\":3", "\"schema_version\":4")) == "it was saved by a newer OptoTable (format 4); update OptoTable to open it (this version reads format 3)"
+    assert load_problem("{\"schema_version\":3}") == "the project file is damaged: missing field `platforms`"
+    assert load_problem(d.to_json()[0..200]).starts_with("the project file is damaged")
+    let twice = d.clone()
+    twice.nodes[1].id = twice.nodes[0].id
+    assert load_problem(twice.to_json()) == "the project contains invalid data: Id 2 is used by 2 items"
+}
+
+test "small faults are repaired while opening" {
+    let d = demo_document()
+    d.next_id = 3
+    d.nodes[0].rotation = math.DQuat { w: 2.0 }
+    d.groups.push(Group { id: 2, name: "Old", members: [d.nodes[0].id, 999u64] })
+    let r = Document.from_json(d.to_json())?
+    assert r.doc.next_id == 37 && r.doc.nodes[0].rotation == math.DQuat.IDENTITY
+    assert r.doc.groups[0].members.len() == 1 && r.doc.groups[0].id == 36
+    assert r.repairs.len() == 4
+}
+
+priv fn read_error(json: str) -> str { try { let _ = Document.from_json(json)?; "" } catch { LoadError { text } => text } }
+
+test "projects of the formats 1 and 2 are converted as in v0.0.27" {
+    let old = "{\"schema_version\":1,\"name\":\"Old\",\"next_id\":4,\"room\":{\"size\":[8000,6000],\"height\":20000},\"platforms\":[{\"id\":1,\"name\":\"T\",\"size\":[600,610],\"thickness\":58,\"position\":[0,0],\"rotation_z\":0,\"top_height\":700,\"support\":{\"Legs\":{\"size\":80,\"inset\":50}},\"hole_grid\":{\"pitch\":25,\"margin\":12.5,\"thread\":\"M6\"}},{\"id\":2,\"name\":\"B\",\"size\":[300,450],\"thickness\":12.7,\"position\":[0,0],\"rotation_z\":0,\"top_height\":712.7,\"support\":{\"OnPlatform\":{\"parent\":1,\"standoff\":0}},\"hole_grid\":null}],\"nodes\":[{\"id\":3,\"name\":\"N\",\"part\":\"demo:mirror-1in\",\"platform\":1,\"position\":[0,0,0],\"rotation\":[0,0,0,1],\"shape\":{\"Box\":{\"size\":[30,12,9]}},\"finish\":{\"Painted\":{\"rgb\":[58,64,74]}},\"pickable\":true}]}"
+    let got = Document.from_json(old)?
+    let d = got.doc
+    assert got.migrated_from == .Some(1u64)
+    assert got.repairs[0] == "The room height of 20000 mm was changed to 10000 mm (walls are 500–10000 mm high)." && got.repairs[1] == "Converted from an older format."
+    assert d.room.wall_height == 10000.0 && d.room.outline.len() == 4 && d.room.outline[2] == math.DVec2.new(4000.0, 3000.0)
+    assert d.platforms[0].kind == .OpticalTable && d.platforms[1].kind == .Breadboard && d.platforms[1].hole_grid.is_none()
+    // 610 mm is no whole number of holes: the first hole stays where format 1 had it.
+    let .Some(g) = d.platforms[0].hole_grid else { assert false; return }
+    assert g.origin == .At(math.DVec2.new(-287.5, -292.5)) && compute_holes(d.platforms[0])?.len() == 24 * 24
+    let .Some(n) = d.node(3) else { assert false; return }
+    assert n.parent == .Platform(1) && !n.locked
+    let again = Document.from_json(d.to_json())?
+    assert again.migrated_from.is_none() && again.doc.content_eq(d)
+    let two = Document.from_json(old.replace("\"schema_version\":1", "\"schema_version\":2").replace("\"room\":{\"size\":[8000,6000],\"height\":20000}", "\"room\":{\"outline\":[[0,0],[5000,0],[5000,4000],[0,4000]],\"wall_height\":2500,\"wall_thickness\":150,\"openings\":[]}").replace("\"size\":[600,610]", "\"kind\":\"OpticalTable\",\"surface\":\"Stainless\",\"outline\":{\"Rectangle\":{\"size\":[600,600]}}").replace("\"size\":[300,450]", "\"kind\":\"Breadboard\",\"surface\":\"BlackAnodized\",\"outline\":{\"Rectangle\":{\"size\":[300,450]}}").replace("{\"pitch\":25,\"margin\":12.5,\"thread\":\"M6\"}", "null"))?
+    assert two.migrated_from == .Some(2u64) && two.doc.nodes[0].parent == .Platform(1) && two.repairs == ["Converted from an older format."]
+    assert read_error("{\"schema_version\":1}") == "could not convert from format 1: the room is missing"
+    assert read_error("{\"schema_version\":2}") == "could not convert from format 2: the node list is missing"
+    assert read_error("{\"schema_version\":1,\"room\":{\"size\":[1,2],\"height\":3},\"platforms\":[{\"size\":3}]}") == "could not convert from format 1: the size of platform 1 is missing or invalid"
+}

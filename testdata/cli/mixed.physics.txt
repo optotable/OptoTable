@@ -1,0 +1,14 @@
+testdata/mixed.labsetup: Beam leaves table: beam from generic:laser-head row runs off the edge of its table
+testdata/mixed.labsetup: Clipped beam: beam Ø2.4 mm is 82% of the 3.0 mm clear aperture of generic:aom row
+testdata/mixed.labsetup: Not attached (note): generic:aom row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:bs-cube-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:dichroic-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:hwp-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:isolator row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:laser-head row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:lens-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:mirror-2in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:pbs-cube-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:polarizer-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): generic:qwp-1in row is not attached to anything
+testdata/mixed.labsetup: Not attached (note): thorlabs:PDA36A/M row is not attached to anything

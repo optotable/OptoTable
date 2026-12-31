@@ -1,0 +1,108 @@
+Beam leaves table: beam from P2 runs off the edge of its table
+Beam leaves table: beam from P23 runs off the edge of its table
+Beam leaves table: beam from P46 runs off the edge of its table
+Blocked beam: beam from P0 is blocked by P49
+Blocked beam: beam from P1 is blocked by P49
+Blocked beam: beam from P2 is blocked by P48
+Blocked beam: beam from P22 is blocked by P20
+Blocked beam: beam from P3 is blocked by P20
+Collision: D1 (transmitted) · base collides with P18
+Collision: D1 (transmitted) · post holder collides with P18
+Collision: HWP collides with P3
+Collision: HWP · post holder collides with P3
+Collision: L1 (f = 100 mm) collides with P3
+Collision: L1 (f = 100 mm) · post holder collides with P3
+Collision: Laser (ECDL, 780 nm) collides with P48
+Collision: P0 collides with P44
+Collision: P0 collides with P48
+Collision: P1 collides with P5
+Collision: P10 collides with P25
+Collision: P10 collides with P33
+Collision: P2 collides with P20
+Collision: P2 collides with P22
+Collision: P2 collides with P48
+Collision: P20 collides with P48
+Collision: P20 collides with P49
+Collision: P21 collides with P23
+Collision: P22 collides with P26
+Collision: P22 collides with P48
+Collision: P23 collides with P38
+Collision: P26 collides with P48
+Collision: P3 collides with P23
+Collision: P3 collides with P31
+Collision: P30 collides with P46
+Collision: P39 collides with P45
+Collision: P41 collides with P43
+Collision: P44 collides with P48
+Not attached (note): D1 (transmitted) is not attached to anything
+Not attached (note): D1 (transmitted) · base is not attached to anything
+Not attached (note): D1 (transmitted) · post holder is not attached to anything
+Not attached (note): D2 (reflected) is not attached to anything
+Not attached (note): D2 (reflected) · base is not attached to anything
+Not attached (note): D2 (reflected) · post holder is not attached to anything
+Not attached (note): HWP is not attached to anything
+Not attached (note): HWP · base is not attached to anything
+Not attached (note): HWP · post holder is not attached to anything
+Not attached (note): L1 (f = 100 mm) is not attached to anything
+Not attached (note): L1 (f = 100 mm) · base is not attached to anything
+Not attached (note): L1 (f = 100 mm) · post holder is not attached to anything
+Not attached (note): Laser (ECDL, 780 nm) is not attached to anything
+Not attached (note): M1 is not attached to anything
+Not attached (note): M1 · base is not attached to anything
+Not attached (note): M1 · post holder is not attached to anything
+Not attached (note): M2 is not attached to anything
+Not attached (note): M2 · base is not attached to anything
+Not attached (note): M2 · post holder is not attached to anything
+Not attached (note): P0 is not attached to anything
+Not attached (note): P1 is not attached to anything
+Not attached (note): P10 is not attached to anything
+Not attached (note): P11 is not attached to anything
+Not attached (note): P12 is not attached to anything
+Not attached (note): P13 is not attached to anything
+Not attached (note): P14 is not attached to anything
+Not attached (note): P15 is not attached to anything
+Not attached (note): P16 is not attached to anything
+Not attached (note): P17 is not attached to anything
+Not attached (note): P18 is not attached to anything
+Not attached (note): P19 is not attached to anything
+Not attached (note): P2 is not attached to anything
+Not attached (note): P20 is not attached to anything
+Not attached (note): P21 is not attached to anything
+Not attached (note): P22 is not attached to anything
+Not attached (note): P23 is not attached to anything
+Not attached (note): P24 is not attached to anything
+Not attached (note): P25 is not attached to anything
+Not attached (note): P26 is not attached to anything
+Not attached (note): P27 is not attached to anything
+Not attached (note): P28 is not attached to anything
+Not attached (note): P29 is not attached to anything
+Not attached (note): P3 is not attached to anything
+Not attached (note): P30 is not attached to anything
+Not attached (note): P31 is not attached to anything
+Not attached (note): P32 is not attached to anything
+Not attached (note): P33 is not attached to anything
+Not attached (note): P34 is not attached to anything
+Not attached (note): P35 is not attached to anything
+Not attached (note): P36 is not attached to anything
+Not attached (note): P37 is not attached to anything
+Not attached (note): P38 is not attached to anything
+Not attached (note): P39 is not attached to anything
+Not attached (note): P4 is not attached to anything
+Not attached (note): P40 is not attached to anything
+Not attached (note): P41 is not attached to anything
+Not attached (note): P42 is not attached to anything
+Not attached (note): P43 is not attached to anything
+Not attached (note): P44 is not attached to anything
+Not attached (note): P45 is not attached to anything
+Not attached (note): P46 is not attached to anything
+Not attached (note): P47 is not attached to anything
+Not attached (note): P48 is not attached to anything
+Not attached (note): P49 is not attached to anything
+Not attached (note): P5 is not attached to anything
+Not attached (note): P6 is not attached to anything
+Not attached (note): P7 is not attached to anything
+Not attached (note): P8 is not attached to anything
+Not attached (note): P9 is not attached to anything
+Not attached (note): PBS is not attached to anything
+Not attached (note): PBS · base is not attached to anything
+Not attached (note): PBS · post holder is not attached to anything

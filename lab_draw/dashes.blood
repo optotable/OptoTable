@@ -1,0 +1,153 @@
+/// Dashed lines as pieces of line. The toolkit's picture of an SVG draws every line whole, so the page for the
+/// screen and for a PNG file gets its dashes here. An SVG file keeps the real thing.
+namespace lab_draw
+
+priv fn attr_of(tag: str, name: str) -> Option<str> {
+    let key = " $name=\""
+    let .Some(at) = (try tag.find(key)).ok() else { return .None }
+    let from = at + key.len()
+    let n = (try tag[from..].find("\"")).ok() ?? 0
+    .Some(tag[from..from + n].clone())
+}
+
+priv fn length_of(tag: str, name: str) -> f64 { if attr_of(tag, name) is .Some(x) { (try std.num.parse_f64(x.trim())).ok() ?? 0.0 } else { 0.0 } }
+
+/// The tag without some of its attributes.
+priv fn without(tag: str, names: [str]) -> str {
+    let out = tag.clone()
+    for n in names {
+        let key = " $n=\""
+        let .Some(at) = (try out.find(key)).ok() else { continue }
+        let from = at + key.len()
+        let end = from + ((try out[from..].find("\"")).ok() ?? 0) + 1
+        out = "${out[0..at]}${out[end..]}"
+    }
+    move out
+}
+
+/// The tag without its end.
+priv fn unclosed(tag: str) -> str { let n = tag.len(); if tag.ends_with("/>") { tag[0..n - 2].clone() } else if tag.ends_with(">") { tag[0..n - 1].clone() } else { tag.clone() } }
+
+/// The outline of a tag as lines; none for one that is not known here.
+priv fn outline_of(tag: str) -> Vec<Vec<math.DVec2>> {
+    let out: Vec<Vec<math.DVec2>> = []
+    if tag.starts_with("<line ") { return [[math.DVec2.new(length_of(tag, "x1"), length_of(tag, "y1")), math.DVec2.new(length_of(tag, "x2"), length_of(tag, "y2"))]] }
+    if tag.starts_with("<rect ") {
+        let a = math.DVec2.new(length_of(tag, "x"), length_of(tag, "y"))
+        let w = length_of(tag, "width")
+        let h = length_of(tag, "height")
+        return [[a, math.DVec2.new(a.x + w, a.y), math.DVec2.new(a.x + w, a.y + h), math.DVec2.new(a.x, a.y + h), a]]
+    }
+    if tag.starts_with("<ellipse ") || tag.starts_with("<circle ") {
+        let c = math.DVec2.new(length_of(tag, "cx"), length_of(tag, "cy"))
+        let round = tag.starts_with("<circle ")
+        let r = math.DVec2.new(length_of(tag, if round { "r" } else { "rx" }), length_of(tag, if round { "r" } else { "ry" }))
+        return [[c.add(math.DVec2.new(r.x * std.f64.cos(std.f64.TAU * i.to_f64() / 180.0), r.y * std.f64.sin(std.f64.TAU * i.to_f64() / 180.0))) for i in 0..181]]
+    }
+    let .Some(d) = attr_of(tag, "d") else { return [] }
+    // The paths with dashes have only M, L and Z.
+    let words = d.replace("M", " M ").replace("L", " L ").replace("Z", " Z ").replace(",", " ")
+    let now: Vec<math.DVec2> = []
+    let x: Option<f64> = .None
+    for w in std.text.split(words, " ") {
+        match w {
+            "" | "L" => {}
+            "M" => { if now.len() > 1 { out.push(std.mem.replace(mut now, [])) } else { now = [] } }
+            "Z" => { if now.len() > 1 { let first = now[0]; now.push(first); out.push(std.mem.replace(mut now, [])) } }
+            _ => {
+                let .Some(n) = (try std.num.parse_f64(w)).ok() else { return [] }
+                if x is .Some(q) { now.push(math.DVec2.new(q, n)); x = .None } else { x = .Some(n) }
+            }
+        }
+    }
+    if now.len() > 1 { out.push(move now) }
+    move out
+}
+
+/// More pieces than this in one line are not seen as dashes any more.
+const MOST_DASHES: f64 = 3000.0
+
+/// The pieces of a line that the dashes show, as the "d" of a path.
+fn dashed_path(line: Vec<math.DVec2>, dash: Vec<f64>) -> str {
+    let out = ""
+    let all: f64 = 0.0
+    let each: f64 = 0.0
+    for i in 1..line.len() { all += line[i].distance(line[i - 1]) }
+    for x in dash { each += x }
+    if each <= 0.0 || all / each > MOST_DASHES { for i in 0..line.len() { out.push("${if i == 0 { "M" } else { "L" }}${f3(line[i].x)} ${f3(line[i].y)}") }; return move out }
+    // Which piece of the pattern is being drawn, and what is left of it.
+    let k: u64 = 0
+    let left = dash[0]
+    out.push("M${f3(line[0].x)} ${f3(line[0].y)}")
+    for i in 1..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        let far = a.distance(b)
+        let at: f64 = 0.0
+        while far - at > left {
+            at += left
+            let p = a.lerp(b, at / far)
+            k += 1
+            left = dash[k % dash.len()]
+            out.push("${if k % 2 == 1 { "L" } else { "M" }}${f3(p.x)} ${f3(p.y)}")
+        }
+        left -= far - at
+        if k % 2 == 0 { out.push("L${f3(b.x)} ${f3(b.y)}") }
+    }
+    move out
+}
+
+priv const GEOMETRY: [str; 16] = ["id", "d", "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2", "stroke-dasharray"]
+
+/// One tag with a dashed line, drawn in pieces.
+priv fn in_pieces(tag: str, pattern: str) -> str {
+    let dash: Vec<f64> = []
+    for w in std.text.split(pattern.replace(",", " "), " ") { if (try std.num.parse_f64(w)).ok() is .Some(x) { dash.push(x) } }
+    // An odd number of lengths is used twice.
+    if dash.len() % 2 == 1 { let again = dash.clone(); for x in again { dash.push(x) } }
+    let lines = outline_of(tag)
+    if dash.len() == 0 || lines.len() == 0 { return tag.clone() }
+    let d: Vec<str> = [dashed_path(l, dash) for l in lines]
+    let look = without(without(tag, GEOMETRY), ["fill"])
+    let cut = (try look.find(" ")).ok() ?? look.len()
+    let tail = look[cut..].clone()
+    let rest = unclosed(tail)
+    let line = "<path d=\"${std.text.join(d, "")}\" fill=\"none\"$rest/>"
+    if attr_of(tag, "fill") == .Some("none") || tag.starts_with("<line ") { return move line }
+    // What is inside the line stays one piece.
+    "${unclosed(without(tag, ["stroke-dasharray", "stroke"]))} stroke=\"none\"/>$line"
+}
+
+/// The drawing with every dashed line in pieces.
+pub fn with_dashes(svg: str) -> str {
+    let key = " stroke-dasharray=\""
+    if !svg.contains(key) { return svg.clone() }
+    let out = ""
+    let rest: u64 = 0
+    while (try svg[rest..].find(key)).ok() is .Some(n) {
+        let at = rest + n
+        let from = rest + ((try svg[rest..at].rfind("<")).ok() ?? 0)
+        let to = at + ((try svg[at..].find(">")).ok() ?? 0) + 1
+        let tag = svg[from..to].clone()
+        out.push(svg[rest..from])
+        let pattern = attr_of(tag, "stroke-dasharray") ?? ""
+        if tag.starts_with("<g") {
+            // The dashes of a group are those of the lines in it.
+            let end = to + ((try svg[to..].find("</g>")).ok() ?? 0)
+            out.push(without(tag, ["stroke-dasharray"]))
+            let p = to
+            while p < end {
+                let q = p + ((try svg[p..end].find(">")).ok() ?? end - p - 1) + 1
+                let inner = svg[p..q].clone()
+                out.push(if inner.starts_with("<") { in_pieces(inner, pattern) } else { inner })
+                p = q
+            }
+            rest = end
+        } else {
+            out.push(in_pieces(tag, pattern))
+            rest = to
+        }
+    }
+    out.push(svg[rest..])
+    move out
+}

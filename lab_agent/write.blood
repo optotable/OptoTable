@@ -1,0 +1,446 @@
+/// Turns a request that changes the project into one edit, with its name in the undo list. The project itself is not
+/// touched here.
+namespace lab_agent
+
+/// One undo step of an agent: the edit, its name, and what is selected after it.
+pub struct Edit { command: lab_core.Command, label: str, select: Option<lab_core.SelectionTarget> = .None }
+
+/// What the laser fields of the properties panel change.
+pub const LASER_PARAMS: [str; 6] = ["beam_wavelength_nm", "beam_waist_mm", "beam_m2", "beam_on", "beam_pol_angle_deg", "beam_pol_ellipticity_deg"]
+
+priv fn optic_takes(key: str, d: lab_core.PartDef) -> bool {
+    let kinds = [lab_optics.PortKind.of(p.kind, d) for p in d.optical_ports]
+    match key {
+        "wp_angle_deg" => kinds.contains(.Hwp) || kinds.contains(.Qwp)
+        "iso_angle_deg" => kinds.contains(.Isolator)
+        "focal_length_mm" => kinds.contains(.Lens)
+        "bs_reflect" => kinds.contains(.Bs)
+        "pol_angle_deg" => kinds.contains(.Polarizer)
+        "dichroic_cutoff_nm" | "dichroic_reflect_above" => kinds.contains(.Dichroic)
+        "aom_deflection_deg" | "aom_efficiency" => kinds.contains(.Aom)
+        "linked_to" | "fiber_mfd_mm" => d.optical_ports.any({ p => p.kind == "fiber" })
+        "detector_efficiency" => d.optical_ports.any({ p => p.kind == "detector" })
+        _ => false
+    }
+}
+
+/// `[z, y, x]` in degrees as a rotation.
+fn turned(v: math.DVec3) -> math.DQuat { math.DQuat.from_euler(.Zyx, lab_core.to_radians(v.x), lab_core.to_radians(v.y), lab_core.to_radians(v.z)) }
+
+priv fn node_at(x: Desk, id: u64) -> view lab_core.Node from { x } fails { LiveError } {
+    let .Some(n) = x.doc.node(id) else { fail missing("no node $id") }
+    n
+}
+priv fn table_at(x: Desk, id: u64) -> view lab_core.Platform from { x } fails { LiveError } {
+    let .Some(p) = x.doc.platform(id) else { fail missing("no platform $id") }
+    p
+}
+priv fn part_at(x: Desk, id: str) -> view lab_core.PartDef from { x } fails { LiveError } {
+    let .Some(d) = x.catalog.get(id) else { fail missing("no part $id in the catalog") }
+    d
+}
+priv fn plain(v: f64) -> str { lab_draw.plain(v) }
+
+/// The hole that was asked for, its place on the table, and its label.
+priv fn hole_at(x: Desk, platform: u64, h: HoleArg) -> (lab_core.LatticeIndex, math.DVec2, str) fails { LiveError } {
+    let p = table_at(x, platform)?
+    let .Some(holes) = holes_of(x, platform) else { fail refused("platform ${p.name} has no holes") }
+    match h {
+        .Label(s) => {
+            let .Some(r) = lab_core.HoleRef.parse(s) else { fail bad("bad hole label ${std.json.encode(s)}") }
+            let .Some(at) = holes.hole_at(r) else { fail missing("no hole ${r.text()} on platform ${p.name}") }
+            (holes.index_of(r), at, r.text())
+        }
+        .Index(i) => {
+            if !holes.contains(i) { fail missing("no hole [${i.i},${i.j}] on platform ${p.name}") }
+            (i, holes.position(i), if holes.label(i) is .Some(r) { r.text() } else { hole_text(h) })
+        }
+    }
+}
+priv fn hole_text(h: HoleArg) -> str { match h { .Label(s) => s.clone(), .Index(i) => "[${i.i},${i.j}]" } }
+
+/// Where a part sits when it is screwed into a hole, turned about it.
+priv fn seat_in(x: Desk, d: lab_core.PartDef, r: Request) -> lab_mates.Placement fails { LiveError } {
+    let table = r.need("platform")
+    let h = hole_at(x, table, r.hole() ?? .Label(""))?
+    let pose = lab_mates.seat_pose(d, h.1, lab_core.to_radians(r.num("rotate_z") ?? 0.0))
+    placed(.Platform(table), .Hole { hole: h.0 }, pose)
+}
+
+priv fn placed(parent: lab_core.Parent, move attach: lab_core.Attach, pose: (math.DVec3, math.DQuat)) -> lab_mates.Placement { lab_mates.Placement { parent, attach: move attach, position: pose.0, rotation: pose.1, at: pose.0, turn: pose.1 } }
+
+priv fn place(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let d = part_at(x, r.words("part"))?
+    let id = x.doc.next_id
+    let turn = lab_core.to_radians(r.num("rotate_z") ?? 0.0)
+    let where = match r.way {
+        "hole" => seat_in(x, d, r)?
+        "mate" => {
+            let below = node_at(x, r.need("on"))?
+            let .Some(pd) = x.catalog.get(below.part) else { fail missing("part ${below.part} of node ${below.id} is not in the catalog") }
+            let hold = r.words("parent_conn")
+            let own = r.words("conn")
+            let .Some(pc) = pd.connector(hold) else { fail missing("part ${pd.id} has no connector $hold") }
+            let .Some(cc) = d.connector(own) else { fail missing("part ${d.id} has no connector $own") }
+            if !lab_mates.compatible(cc.kind, pc.kind) { fail refused("${d.id}.$own does not fit ${pd.id}.$hold") }
+            let slide = r.num("slide") ?? 0.0
+            let twist = lab_core.to_radians(r.num("twist") ?? 0.0)
+            placed(.Node(below.id), .Mate { self_conn: own, parent_conn: hold, slide, twist }, lab_mates.mate_pose(pc.frame, cc.frame, slide, twist))
+        }
+        "platform" => {
+            let p = table_at(x, r.need("platform"))?
+            placed(.Platform(p.id), .Free, lab_mates.seat_pose(d, r.v2("position") ?? math.DVec2.ZERO, turn))
+        }
+        _ => {
+            let parent = r.parent("parent") ?? .Room
+            if parent is .Platform(p) { let _ = table_at(x, p)? }
+            if parent is .Node(n) { let _ = node_at(x, n)? }
+            placed(parent, .Free, (r.v3("position") ?? math.DVec3.ZERO, if r.v3("rotation") is .Some(v) { turned(v) } else { math.DQuat.IDENTITY }))
+        }
+    }
+    let n = lab_view.part_node(d, id, where)
+    if r.text("name") is .Some(name) { n.name = name.clone() }
+    Edit { command: .AddNode { node: move n, index: .None }, label: "Agent: place ${d.name}", select: .Some(.Node(id)) }
+}
+
+/// What stands on the foot of a stack, from the bottom up: the part, its connector, that of the part below, and the slide.
+priv fn chain(x: Desk, r: Request, slide: f64) -> Option<Vec<(str, lab_mates.Placement)>> {
+    let holder = r.words("holder")
+    let links: Vec<(str, str, str, f64)> = []
+    let below = holder.clone()
+    if r.text("base") is .Some(b) { links.push((holder.clone(), "bottom".clone(), "top".clone(), 0.0)); below = b.clone() }
+    links.push((r.words("post"), "bottom".clone(), "bore".clone(), slide))
+    links.push((r.words("mount"), "base_tap".clone(), "top".clone(), 0.0))
+    if r.text("optic") is .Some(o) { links.push((o.clone(), "edge".clone(), "optic_seat".clone(), 0.0)) }
+    let out: Vec<(str, lab_mates.Placement)> = []
+    for l in links {
+        let .Some(d) = x.catalog.get(l.0) else { return .None }
+        let .Some(own) = d.connector(l.1) else { return .None }
+        let .Some(under) = x.catalog.get(below) else { return .None }
+        let .Some(hold) = under.connector(l.2) else { return .None }
+        if !lab_mates.compatible(own.kind, hold.kind) { return .None }
+        out.push((l.0.clone(), placed(.Room, .Mate { self_conn: l.1.clone(), parent_conn: l.2.clone(), slide: l.3, twist: 0.0 }, lab_mates.mate_pose(hold.frame, own.frame, l.3, 0.0))))
+        below = l.0.clone()
+    }
+    .Some(move out)
+}
+
+priv fn no_chain() -> LiveError { missing("a stack part or connector is not in the catalog, or two stack parts do not fit (thread or bore mismatch)") }
+
+/// The height of the light above the foot of the stack when the post is not slid.
+priv fn height_at_zero(x: Desk, r: Request) -> f64 fails { LiveError } {
+    let .Some(all) = chain(x, r, 0.0) else { fail no_chain() }
+    let p = math.DVec3.ZERO
+    let q = math.DQuat.IDENTITY
+    for l in all { p = p.add(q.mul_vec3(l.1.position)); q = q.mul(l.1.rotation) }
+    let top = r.text("optic")
+    let .Some(d) = x.catalog.get(top ?? r.words("mount")) else { fail no_chain() }
+    let .Some(c) = d.connector(if r.text("optic").is_some() { "edge" } else { "optic_seat" }) else { fail no_chain() }
+    p.add(q.mul_vec3(c.frame.origin)).z
+}
+
+priv fn bore_range(x: Desk, holder: str) -> Option<(f64, f64)> fails { LiveError } {
+    let .Some(d) = x.catalog.get(holder) else { fail missing("holder $holder has no bore connector") }
+    let .Some(c) = d.connector("bore") else { fail missing("holder $holder has no bore connector") }
+    if c.kind is .Bore { lo, hi, has_range: true, .. } { .Some((lo, hi)) } else { .None }
+}
+
+priv fn n1(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 1) }
+
+priv fn place_stack(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let foot = r.text("base") ?? r.words("holder")
+    let root = part_at(x, foot)?
+    let seat = seat_in(x, root, r)?
+    let high = r.num("axis_height")
+    let given_slide = r.num("slide")
+    if high.is_some() == given_slide.is_some() { fail bad("stack needs exactly one of axis_height and slide") }
+    let slide = given_slide ?? 0.0
+    if high is .Some(h) {
+        let zero = height_at_zero(x, r)?
+        slide = h - seat.position.z - zero
+        if bore_range(x, r.words("holder"))? is .Some(b) && (slide < b.0 - 1e-9 || slide > b.1 + 1e-9) { fail refused("beam height ${plain(h - seat.position.z)} mm is out of reach for this post (${n1(zero + b.0)}–${n1(zero + b.1)} mm)") }
+    } else if bore_range(x, r.words("holder"))? is .Some(b) && (slide < b.0 - 1e-9 || slide > b.1 + 1e-9) { fail refused("slide ${plain(slide)} mm is outside the bore range (${plain(b.0)}–${plain(b.1)} mm)") }
+    let .Some(all) = chain(x, r, slide) else { fail no_chain() }
+    let first = x.doc.next_id
+    let nodes: Vec<lab_core.Node> = [lab_view.part_node(root, first, seat)]
+    for l in all {
+        let n = lab_view.part_node(part_at(x, l.0)?, first + nodes.len(), l.1)
+        n.parent = .Node(first + nodes.len() - 1)
+        nodes.push(move n)
+    }
+    let name = if x.catalog.get(r.words("mount")) is .Some(m) { m.name.clone() } else { r.words("mount") }
+    Edit { command: .PlaceAssembly { nodes: move nodes }, label: "Agent: stack $name at ${hole_text(r.hole() ?? .Label(""))}", select: .Some(.Node(first)) }
+}
+
+priv fn place_bundle(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let name = r.words("name")
+    let .Some(i) = x.bundles.find_index({ b => b.name == name }) else { fail missing("no bundle named ${std.json.encode(name)}; saved bundles: ${std.text.join([b.name.clone() for b in x.bundles], ", ")}") }
+    let b = x.bundles[i]
+    if b.nodes.len() == 0 { fail refused("bundle $name is empty") }
+    let .Some(d) = x.catalog.get(b.nodes[0].part) else { fail missing("bundle $name starts with ${b.nodes[0].part}, which is not in the catalog") }
+    let h = hole_at(x, r.need("platform"), r.hole() ?? .Label(""))?
+    let at = lab_mates.seat_pose(d, h.1, 0.0)
+    let gone = [n.part.clone() for n in b.nodes if n.shape == .Part && x.catalog.get(n.part).is_none()]
+    if gone.len() > 0 { fail missing("bundle $name uses parts not in the catalog: ${std.text.join(gone, ", ")}") }
+    let turn = math.DQuat.from_rotation_z(lab_core.to_radians(r.num("rotate_z") ?? 0.0))
+    let .Some(made) = lab_catalog.bundle_command(x.doc, x.catalog.parts, b, .Platform(r.need("platform")), .Hole { hole: h.0 }, at.0, turn.mul(b.nodes[0].rotation)) else { fail refused("bundle $name is empty") }
+    Edit { command: move made.0, label: "Agent: place bundle $name at ${hole_text(r.hole() ?? .Label(""))}", select: .Some(.Node(made.1)) }
+}
+
+priv fn feature_at(all: Vec<NamedFeature>, owner: str, id: str) -> lab_core.Feature fails { LiveError } {
+    let .Some(i) = all.find_index { f => f.id == id } else { fail no_feature(owner, id) }
+    all[i].feature.clone()
+}
+priv fn no_feature(owner: str, id: str) -> LiveError { missing("$owner has no feature '$id'; use features to list them") }
+
+priv fn constrain(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let child = node_at(x, r.need("node"))?
+    if child.locked { fail refused("node ${child.name} is locked") }
+    let own = features_at(x, child.id)?
+    let to = r.parent("to") ?? .Room
+    let there: Vec<NamedFeature> = []
+    let name = ""
+    let holes: Option<lab_core.HoleSet> = .None
+    match to {
+        .Room => fail bad("constrain needs a node or platform to constrain to")
+        .Platform(p) => { name = table_at(x, p)?.name.clone(); holes = holes_of(x, p) }
+        .Node(n) => {
+            let up = node_at(x, n)?
+            if up.id == child.id || x.doc.descendants(child.id).contains(up.id) { fail refused("node ${up.name} is carried by ${child.name}") }
+            there = features_at(x, n)?
+            name = up.name.clone()
+        }
+    }
+    let all = lab_mates.constraints_to(child, to)
+    let .Some(rows) = r.args.get_view("constraints") else { fail bad("missing field `constraints`") }
+    let .List(items) = rows else { fail bad("missing field `constraints`") }
+    for i in 0..items.len() {
+        let c = Request { cmd: "constrain", group: .Write, args: items[i].clone() }
+        let cf = feature_at(own, "node ${child.id}", c.words("child"))?
+        let pid = c.words("parent")
+        let pf = match to {
+            .Platform(p) => if table_feature_of(holes, pid) is .Some(f) { move f } else { fail no_feature("platform $p", pid) }
+            .Node(n) => feature_at(there, "node $n", pid)?
+            .Room => cf.clone()
+        }
+        let .Some(usual) = lab_mates.default_kind(cf, pf) else { fail refused("these features can't be constrained to each other") }
+        let kind: lab_core.ConstraintKind = match c.words("kind") { "mate" => .Mate, "flush" => .Flush, "concentric" => .Concentric, "angle" => .Angle, _ => usual }
+        let flat = cf is .Plane { .. }
+        if kind == .Concentric && flat { fail refused("Concentric needs two axes") }
+        if (kind == .Mate || kind == .Flush) && !flat { fail refused("${kind.name()} needs two faces") }
+        let flip = c.flag("flip") ?? false
+        if c.flag("flip").is_none() && cf is .Axis { dir: a, .. } && pf is .Axis { dir: b, .. } && lab_mates.frame_of(x.doc, .Node(child.id)) is .Some(q) && lab_mates.frame_of(x.doc, to) is .Some(w) { flip = lab_mates.least_motion_flip(q.1, a, w.1, b) }
+        all.push(lab_core.Constraint { kind, child: move cf, parent: move pf, offset: c.num("offset") ?? 0.0, angle: lab_core.to_radians(c.num("angle") ?? 0.0), flip, lock_rotation: c.flag("lock_rotation") ?? false })
+    }
+    let .Some(command) = lab_mates.constrain(x.doc, child.id, to, move all) else { fail missing("no node ${child.id}") }
+    Edit { command: move command, label: "Agent: constrain ${child.name} to $name", select: .Some(.Node(child.id)) }
+}
+
+priv fn move_node(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let n = node_at(x, r.need("node"))?
+    let to = r.v3("position")
+    let turn = r.v3("rotation")
+    if to.is_none() && turn.is_none() { fail bad("move needs position and/or rotation") }
+    if n.locked { fail refused("node ${n.name} is locked") }
+    if n.attach != .Free { fail refused("node ${n.name} is attached; use detach first") }
+    Edit { command: .SetPlacement { id: n.id, position: to ?? n.position, rotation: if turn is .Some(v) { turned(v) } else { n.rotation } }, label: "Agent: move ${n.name}", select: .Some(.Node(n.id)) }
+}
+
+priv fn detach(x: Desk, id: u64) -> Edit fails { LiveError } {
+    let n = node_at(x, id)?
+    if n.locked { fail refused("node ${n.name} is locked") }
+    if n.parent == .Room && n.attach == .Free { fail refused("node ${n.name} is already free in the room") }
+    let .Some(q) = x.doc.world_pose(id) else { fail refused("the node has a broken parent chain") }
+    Edit { command: .SetAttach { id, parent: .Room, attach: .Free, position: q.0, rotation: q.1 }, label: "Agent: detach ${n.name}", select: .Some(.Node(id)) }
+}
+
+priv fn set_params(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let n = node_at(x, r.need("node"))?
+    let params = n.params.clone()
+    let def = x.catalog.get(n.part)
+    let .Some(given_params) = r.args.get_view("params") else { fail bad("missing field `params`") }
+    for k in sorted_keys(given_params) {
+        let known = false
+        if def is .Some(d) {
+            if d.geometry is .Parametric { params: own, .. } && own.items.any({ p => p.key == k }) { known = true }
+            if LASER_PARAMS.any({ p => p == k }) && d.optical_ports.any({ p => lab_optics.PortKind.of(p.kind, d) == .Source }) { known = true }
+            if optic_takes(k, d) { known = true }
+        }
+        if !known { fail bad("part ${n.part} has no parameter '$k'") }
+        let .Some(v) = given_params.get_view(k) else { continue }
+        match v {
+            .Number(_) => params.set(k, .Number(v.as_f64() ?? 0.0))
+            .Str(s) => params.set(k, .Text(s.clone()))
+            .Bool(b) => params.set(k, .Flag(b))
+            _ => fail bad("parameter $k: expected a number, string or boolean")
+        }
+    }
+    Edit { command: .SetParams { id: n.id, params: move params }, label: "Agent: set parameters of ${n.name}", select: .Some(.Node(n.id)) }
+}
+
+priv fn set_symbol(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let n = node_at(x, r.need("node"))?
+    if n.shape != .Part { fail refused("node ${n.name} is not a catalog part, so it has no 2D symbol") }
+    let want = r.words("symbol")
+    let names = symbol_choices()
+    let .Some(i) = names.find_index { s => std.text.lower(s) == std.text.lower(want) } else { fail missing("no 2D symbol '$want'; read symbols for the names") }
+    let all = lab_draw.symbols()
+    let id: Option<str> = if i == 0 { .None } else if i == 1 { .Some("none".clone()) } else { .Some(all[i - 2].id.clone()) }
+    if n.symbol_2d == id { fail refused("nothing to change") }
+    Edit { command: .SetSymbol2d { id: n.id, symbol: move id }, label: "Agent: set the 2D symbol of ${n.name} to ${names[i]}", select: .Some(.Node(n.id)) }
+}
+
+priv fn aim(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let n = node_at(x, r.need("node"))?
+    let target = r.id("target")
+    let point = r.v3("point")
+    let hole = r.hole()
+    let table = r.id("platform")
+    let to: lab_optics.AimTarget = .Point(point ?? math.DVec3.ZERO)
+    if target is .Some(t) && point.is_none() && hole.is_none() && table.is_none() { to = .Node(node_at(x, t)?.id) } else if point.is_some() && target.is_none() && hole.is_none() && table.is_none() { } else if hole is .Some(h) && target.is_none() && point.is_none() {
+        let p = table ?? x.doc.root_platform(n.id) ?? (if x.doc.platforms.len() == 1 { x.doc.platforms[0].id } else { fail bad("aim_mirror with hole needs 'platform' when there are several platforms") })
+        let at = hole_at(x, p, h)?
+        let .Some(pose) = x.doc.platform_pose(p) else { fail refused("platform has no pose") }
+        to = .Point(pose.0.add(math.DQuat.from_rotation_z(pose.1).mul_vec3(at.1.extend(0.0))))
+    } else { fail bad("aim_mirror needs one of target (node id), hole (with optional platform), or point [x,y,z]") }
+    let a = try { lab_optics.aim_mirror(x.doc, x.catalog.parts, n.id, to)? } catch { lab_optics.AimError { text } => fail refused(text) }
+    Edit { command: a.command.clone(), label: "Agent: ${a.label}", select: .Some(.Node(n.id)) }
+}
+
+priv fn add_pin(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let at = math.DVec3.ZERO
+    let path = r.text("path")
+    let z = r.num("z")
+    if r.v3("point") is .Some(p) && path.is_none() && z.is_none() { at = p } else if !r.has("point") && path.is_some() && z is .Some(far) {
+        let v = view_path(x, find_path(x, path, .None)?)?
+        let .Some(q) = v.reading(x.trace, far) else { fail missing(off_path(far, v.length)) }
+        at = q.at
+    } else { fail bad("pin_add needs point [x,y,z], or path and z") }
+    if lab_draw.beam_camera(x.trace, at).is_none() { fail refused("no beam within ${plain(lab_optics.PROBE_TOL_MM)} mm of that point") }
+    let pins = try { lab_draw.pin_added(x.doc.beam_pins, at, r.words("name"))? } catch { lab_draw.PinError { text } => fail refused(text) }
+    let .Some(p) = pins else { fail refused("a pin is already at that point") }
+    Edit { command: .SetBeamPins { pins: p.clone() }, label: "Agent: pin beam point" }
+}
+
+priv fn change_pin(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let n = r.need("pin")
+    let i: u64 = if n == 0 { 1000000 } else { n - 1 }
+    if r.cmd == "pin_remove" {
+        let .Some(p) = lab_draw.pin_removed(x.doc.beam_pins, i) else { fail missing("no pin $n") }
+        return Edit { command: .SetBeamPins { pins: p.clone() }, label: "Agent: delete pin $n" }
+    }
+    let pins = try { lab_draw.pin_renamed(x.doc.beam_pins, i, r.words("name"))? } catch { lab_draw.PinError { text } => fail bad(if n == 0 { "no pin 0" } else { text }) }
+    let .Some(p) = pins else { fail refused("pin $n already has that name") }
+    Edit { command: .SetBeamPins { pins: p.clone() }, label: "Agent: rename pin $n" }
+}
+
+priv fn with_zone(x: Desk, table: u64, i: u64, shape: lab_core.ZoneShape, name: str) -> lab_core.Command fails { LiveError } {
+    let made = lab_core.set_zone(x.doc, table, i, shape)
+    let .Some(c) = move made else { fail refused("that zone is not valid on this platform (size or position)") }
+    let .UpdatePlatform { platform } = move c else { fail refused("nothing to change") }
+    let p = move platform
+    if name.trim() != "" && p.hole_grid is .Some(g) { let h = g.clone(); h.exclusions[i].name = name.trim().clone(); p.hole_grid = .Some(move h) }
+    .UpdatePlatform { platform: move p }
+}
+
+priv fn change_zone(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let p = table_at(x, r.need("platform"))?
+    let on: Option<lab_core.SelectionTarget> = .Some(.Platform(p.id))
+    let zones: Vec<lab_core.ExclusionZone> = if p.hole_grid is .Some(g) { g.exclusions.clone() } else { [] }
+    let center = r.v2("center")
+    let size = r.v2("size")
+    let radius = r.num("radius")
+    if r.cmd == "zone_add" {
+        if p.hole_grid.is_none() { fail refused("${p.name} has no hole grid") }
+        let b = p.outline.bounds()
+        let c = center ?? b.0.add(b.1).scale(0.5)
+        let shape: lab_core.ZoneShape = match r.words("shape") { "rect" => .Rect { center: c, size: size ?? math.DVec2.splat(100.0) }, "circle" => .Circle { center: c, radius: radius ?? 50.0 }, _ => fail bad("shape must be rect or circle") }
+        return Edit { command: with_zone(x, p.id, zones.len(), shape, r.words("name"))?, label: "Agent: add zone ${zones.len() + 1} on ${p.name}", select: on }
+    }
+    let n = r.need("zone")
+    if n < 1 || n > zones.len() { fail missing("${p.name} has no zone $n (${zones.len()} zones)") }
+    if r.cmd == "zone_remove" {
+        let made = try { lab_core.table_action(x.doc, p.id, "platform.zone.${n - 1}.delete")? } catch { lab_core.CommandError { text } => fail refused(text) }
+        let .Some(c) = made else { fail refused("nothing to change") }
+        return Edit { command: c.command.clone(), label: "Agent: delete zone $n on ${p.name}", select: on }
+    }
+    let shape: lab_core.ZoneShape = match zones[n - 1].shape {
+        .Rect { center: c, size: s } => if radius.is_none() { .Rect { center: center ?? c, size: size ?? s } } else { fail bad("a rect zone takes size, a circle zone takes radius") }
+        .Circle { center: c, radius: q } => if size.is_none() { .Circle { center: center ?? c, radius: radius ?? q } } else { fail bad("a rect zone takes size, a circle zone takes radius") }
+    }
+    Edit { command: with_zone(x, p.id, n - 1, shape, r.words("name"))?, label: "Agent: edit zone $n on ${p.name}", select: on }
+}
+
+priv fn set_room(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let room = x.doc.room.clone()
+    let moved: u64 = 0
+    try {
+        if r.num("width").is_some() || r.num("depth").is_some() {
+            let .Some(now) = room.rectangle() else { fail refused("the room is not a centred rectangle; change its corners by hand") }
+            let m = room.with_rectangle(math.DVec2.new(r.num("width") ?? now.x, r.num("depth") ?? now.y))?
+            moved += m.1.len()
+            room = m.0.clone()
+        }
+        if r.num("height").is_some() || r.num("thickness").is_some() {
+            let m = room.with_dimensions(r.num("height") ?? room.wall_height, r.num("thickness") ?? room.wall_thickness)?
+            moved += m.1.len()
+            room = m.0.clone()
+        }
+    } catch { lab_core.RoomError { text } => fail refused(text), _ => ? }
+    if room == x.doc.room { fail bad("room_set needs width, depth, height or thickness that differ from now") }
+    let fit = if moved > 0 { " ($moved doors or windows moved to fit)" } else { "" }
+    Edit { command: .SetRoom { room: move room }, label: "Agent: change the room$fit" }
+}
+
+priv fn add_platform(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let on: u64 = if r.id("on") is .Some(p) { table_at(x, p)?.id } else { 0 }
+    let made = try { lab_core.table_action(x.doc, on, "platform.add.${r.words("preset")}")? } catch { lab_core.CommandError { text } => fail refused(text) }
+    let .Some(c) = made else { fail refused("nothing to change") }
+    let .AddPlatform { platform, .. } = c.command else { fail refused("nothing to change") }
+    let p = platform.clone()
+    if r.v2("position") is .Some(at) { p.position = at }
+    if r.num("rotation") is .Some(deg) { p.rotation_z = lab_core.to_radians(deg) }
+    let id = p.id
+    Edit { command: .AddPlatform { platform: move p, index: .None }, label: "Agent: ${c.label}", select: .Some(.Platform(id)) }
+}
+
+priv fn edit_for(x: Desk, r: Request) -> Edit fails { LiveError } {
+    match r.cmd {
+        "place" => place(x, r)?
+        "stack" => place_stack(x, r)?
+        "place_bundle" => place_bundle(x, r)?
+        "constrain" => constrain(x, r)?
+        "move" => move_node(x, r)?
+        "detach" => detach(x, r.need("node"))?
+        "set_params" => set_params(x, r)?
+        "set_symbol" => set_symbol(x, r)?
+        "aim_mirror" => aim(x, r)?
+        "pin_add" => add_pin(x, r)?
+        "pin_remove" | "pin_rename" => change_pin(x, r)?
+        "zone_add" | "zone_edit" | "zone_remove" => change_zone(x, r)?
+        "room_set" => set_room(x, r)?
+        "platform_add" => add_platform(x, r)?
+        "rename" => { let n = node_at(x, r.need("node"))?; Edit { command: .Rename { id: n.id, name: r.words("name") }, label: "Agent: rename ${n.name} to ${r.words("name")}", select: .Some(.Node(n.id)) } }
+        "note" => { let n = node_at(x, r.need("node"))?; Edit { command: .SetNote { id: n.id, note: r.words("text") }, label: "Agent: note on ${n.name}", select: .Some(.Node(n.id)) } }
+        "remove" => {
+            let ids = r.ids("nodes")
+            if ids.len() == 0 { fail bad("remove needs at least one node") }
+            for id in ids { let _ = node_at(x, id)? }
+            Edit { command: lab_core.remove_nodes_command(x.doc, ids.clone()), label: "Agent: remove ${ids.len()} parts" }
+        }
+        "room_walls" => {
+            let on = r.flag("on") ?? false
+            if x.doc.room.walls == on { fail refused(if on { "the room is already shown" } else { "the room is already removed" }) }
+            Edit { command: lab_core.toggle_walls(x.doc), label: if on { "Agent: Add Room" } else { "Agent: Remove Room" } }
+        }
+        _ => fail bad("undo and redo are handled by the app")
+    }
+}
+
+/// The edit for a request, tried on a copy of the project first.
+pub fn resolve(x: Desk, r: Request) -> Edit fails { LiveError } {
+    let e = edit_for(x, r)?
+    let copy = x.doc.to_owned()
+    try { let _ = lab_core.apply_with_groups(mut copy, e.command.clone())? } catch { lab_core.CommandError { text } => fail refused(text) }
+    move e
+}

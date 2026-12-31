@@ -1,0 +1,107 @@
+/// `optotable-cli mcp`: a Model Context Protocol server over the standard streams, one JSON message per line. Each live
+/// command is a tool, and a call becomes the same request line that `optotable-cli live` sends. Nothing is kept between
+/// calls: the doc token stays the guard against changing a project that the agent did not read.
+namespace lab_agent
+
+priv const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+/// The name of our entry in the settings of the agents.
+pub const SERVER: str = "optotable"
+/// The names that our entry had before: that of LabSetup up to 0.0.27, and that of this program before 0.1.0.
+pub const OLD_SERVERS: [str; 2] = ["labsetup", "labsetup-blood"]
+
+pub const INSTRUCTIONS: str = "OptoTable lays out optical tables (breadboards, posts, mounts, optics) in 3D. These tools drive the OptoTable window the user has open, and the user watches each step.\n- Call optotable_status first and pass its doc token as `doc` on every write. A doc_changed error means the user switched projects: read status again.\n- Read optotable_platforms and optotable_holes before placing in a hole (labels like C14), and optotable_features before optotable_constrain.\n- Prefer optotable_stack (holder + post + mount at a beam height) and optotable_place_bundle (saved assemblies) over placing part by part. Find parts with optotable_catalog.\n- Units are mm and degrees; rotations are [z,y,x]. Each write is one undo step.\n- Edits don't move beams: call optotable_recalculate_beams, then check with optotable_problems (collisions, blocked beams), optotable_snapshot and optotable_list. Measure the beam (optotable_beam_profile, optotable_beam_at) before you say a setup works. To show the user something, use optotable_show_path and optotable_frame.\n- If a call says OptoTable isn't running, ask the user to open OptoTable and turn on 'Allow AI agents' in Settings. If several windows run, pass `pid`.\nRules:\n- Do only what the user asked. Don't move, rename or rearrange parts they didn't mention.\n- Ask the user before removing parts, and never undo the user's own edits; undo only your own steps.\n- Before a change of many parts, say what you will do and wait for a yes.\n- Use only parts from the catalog or library (optotable_catalog, optotable_book); create a new item only when the user asks for one.\n- Never build a look-alike of a real part from boxes or other parts. If it isn't in the library, find it with optotable_book and import it.\n- Always attach what you place with constraints: holes, optotable_stack, optotable_place_bundle, or optotable_constrain (read optotable_features first). Never leave a part at a free position.\n- Build setups as they are in a real experiment: the real optical layout and beam path, one beam height, real spacings, mounts and posts. If you don't know how the experiment is built, ask.\n- Ask before downloading catalog parts (optotable_book_add, optotable_book_import).\n- Never guess catalog ids or node ids: look them up. When a call fails, read its error before trying again.\n- File actions (optotable_file) need the user's Allow in OptoTable; poll optotable_file_status. A refused request (denied, or 'stopped by user') is final: don't retry it. When done, tell the user what changed."
+
+/// A tool call that waits for the window's answer.
+pub struct Call { id: str, cmd: str, pid: Option<u64>, line: str }
+
+/// What one message leads to.
+pub enum McpStep {
+    /// A notification: there is no answer.
+    Quiet
+    Reply(str)
+    Ask(Call)
+}
+
+priv fn text_part(s: str) -> str { "{\"text\":${jt(s)},\"type\":\"text\"}" }
+priv fn result(id: str, body: str) -> str { "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$body}" }
+priv fn failure(id: str, code: i64, message: str) -> str { "{\"error\":{\"code\":$code,\"message\":${jt(message)}},\"id\":$id,\"jsonrpc\":\"2.0\"}" }
+
+priv fn str_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) && x is .Str(s) { s.clone() } else { "" } }
+
+/// The schema of a tool with `pid`, and with `doc` for a write.
+priv fn schema_of(t: Tool) -> str {
+    let .Some(v) = (try std.json.Value.parse(t.schema)).ok() else { return t.schema.clone() }
+    let props: Vec<(str, str)> = []
+    if v.get_view("properties") is .Some(p) { for k in sorted_keys(p) { if p.get_view(k) is .Some(x) { props.push((k.clone(), sorted_text(x))) } } }
+    props.push(("pid", "{\"description\":\"OptoTable process id, when several windows run\",\"type\":\"integer\"}"))
+    if t.group == .Write { props.push(("doc", "{\"description\":\"doc token from optotable_status\",\"type\":\"string\"}")) }
+    let f: Vec<(str, str)> = [("properties", obj(props))]
+    for k in sorted_keys(v) { if k != "properties" { if v.get_view(k) is .Some(x) { f.push((k.clone(), sorted_text(x))) } } }
+    obj(f)
+}
+
+pub fn mcp_tools() -> str {
+    "{\"tools\":${list_of([obj([("name", jt("optotable_${t.cmd.replace("-", "_")}")), ("description", jt("${t.summary}\nExample arguments: ${t.example_args}")), ("inputSchema", schema_of(t))]) for t in tools()])}}"
+}
+
+/// The prompt that clients show as a slash command. It repeats the instructions, for clients that do not pass them on.
+priv fn prompt(params: std.json.Value) -> Option<str> {
+    if str_at(params, "name") != SERVER { return .None }
+    let asked = if params.get_view("arguments") is .Some(a) { std.text.trim(str_at(a, "request")) } else { "" }
+    let task = if asked == "" { "Then ask me what to build or change." } else { "Then do this: $asked" }
+    let body = "Work on the project open in OptoTable with the optotable_* tools. Start with optotable_status. $task\n\n${INSTRUCTIONS}"
+    .Some("{\"description\":\"OptoTable\",\"messages\":[{\"content\":${text_part(body)},\"role\":\"user\"}]}")
+}
+
+/// One line from the client.
+pub fn mcp_line(line: str, version: str) -> McpStep {
+    if std.text.trim(line) == "" { return .Quiet }
+    let msg = try { std.json.Value.parse(line)? } catch { e => return .Reply(failure("null", -32700, "parse error: ${e.format()}")) }
+    let id = if msg.get_view("id") is .Some(v) && !v.is_null() { v.encode() } else { return .Quiet }
+    let nothing: std.json.Value = .Null
+    let params = msg.get_view("params") ?? nothing
+    let method = str_at(msg, "method")
+    match method {
+        "initialize" => {
+            let asked = str_at(params, "protocolVersion")
+            let v = if VERSIONS.any({ x => x == asked }) { asked.clone() } else { "${VERSIONS[0]}" }
+            .Reply(result(id, "{\"capabilities\":{\"prompts\":{},\"tools\":{}},\"instructions\":${jt(INSTRUCTIONS)},\"protocolVersion\":\"$v\",\"serverInfo\":{\"name\":\"${SERVER}\",\"version\":${jt(version)}}}"))
+        }
+        "ping" => .Reply(result(id, "{}"))
+        "tools/list" => .Reply(result(id, mcp_tools()))
+        "prompts/list" => .Reply(result(id, "{\"prompts\":[{\"arguments\":[{\"description\":\"What to build or change\",\"name\":\"request\",\"required\":false}],\"description\":\"Build or change the setup open in OptoTable\",\"name\":\"${SERVER}\",\"title\":\"OptoTable\"}]}"))
+        "prompts/get" => if prompt(params) is .Some(p) { .Reply(result(id, p)) } else { .Reply(failure(id, -32602, "unknown prompt '${str_at(params, "name")}'")) }
+        "tools/call" => call_step(id, params)
+        _ => .Reply(failure(id, -32601, "method not found: $method"))
+    }
+}
+
+priv fn call_step(id: str, params: std.json.Value) -> McpStep {
+    let name = str_at(params, "name")
+    let known: Option<Tool> = if name.starts_with("optotable_") { find_tool(name[10..]) } else { .None }
+    let .Some(t) = known else { return .Reply(failure(id, -32602, "unknown tool '$name'")) }
+    let args = std.json.object()
+    let pid: Option<u64> = .None
+    let doc: Option<str> = .None
+    if params.get_view("arguments") is .Some(a) {
+        for k in sorted_keys(a) {
+            let .Some(v) = a.get_view(k) else { continue }
+            if k == "pid" { pid = v.as_u64() } else if k == "doc" { if v is .Str(s) { doc = .Some(s.clone()) } } else { args.push(k, v.clone()) }
+        }
+    }
+    .Ask(Call { id: id.clone(), cmd: t.cmd.clone(), pid, line: request_line(t.cmd, args.finish(), doc) })
+}
+
+/// The answer to a tool call: the window's reply line, or why there is none. A snapshot brings its picture along.
+pub fn mcp_answer(c: Call, reply: str, failed: bool) -> str needs { std.sys.Fs } {
+    let said = std.text.trim_end(reply)
+    let body: Option<std.json.Value> = if failed { .None } else { (try std.json.Value.parse(said)).ok() }
+    let fine = if body is .Some(b) && b.get_view("ok") is .Some(o) && o is .Bool(x) { x } else { false }
+    if !fine { return result(c.id, "{\"content\":[${text_part(said)}],\"isError\":true}") }
+    if c.cmd == "snapshot" && body is .Some(b) && b.get_view("result") is .Some(r) {
+        if (try std.sys.Fs.read(str_at(r, "path"))).ok() is .Some(png) {
+            return result(c.id, "{\"content\":[{\"data\":\"${std.enc.base64_str(png, .Standard)}\",\"mimeType\":\"image/png\",\"type\":\"image\"},${text_part(said)}]}")
+        }
+    }
+    result(c.id, "{\"content\":[${text_part(said)}]}")
+}

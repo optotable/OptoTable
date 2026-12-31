@@ -1,0 +1,81 @@
+/// The Compare tab: what is different between a saved version of the project and the open one.
+namespace lab_app
+
+/// One line. `node` is the part that a click selects; 0 when there is nothing to select.
+pub struct CompareLine { kind: str, title: str, detail: str, node: u64 = 0 }
+
+pub struct Comparing {
+    /// Empty until a file was chosen.
+    title: str = ""
+    summary: str = ""
+    lines: Vec<CompareLine> = []
+    /// The parts that "Highlight All" selects.
+    touched: Vec<u64> = []
+}
+
+pub fn compare_lines(d: lab_draw.Diff) -> Vec<CompareLine> {
+    let out: Vec<CompareLine> = []
+    for e in d.added { out.push(CompareLine { kind: "Added", title: "#${e.id} ${e.name}", detail: e.part.clone(), node: e.id }) }
+    for e in d.removed { out.push(CompareLine { kind: "Removed", title: "#${e.id} ${e.name}", detail: "${e.part} (not in current version)" }) }
+    for m in d.moved { out.push(CompareLine { kind: "Moved", title: "#${m.id} ${m.name}", detail: m.describe(), node: m.id }) }
+    for c in d.changed { out.push(CompareLine { kind: "Changed", title: "#${c.id} ${c.name}", detail: c.describe(), node: c.id }) }
+    for p in d.platforms { out.push(CompareLine { kind: "Platform", title: "#${p.id} ${p.name} ${p.kind.name()}", detail: p.detail.clone() }) }
+    for c in d.sources { out.push(CompareLine { kind: "Beam source", title: "#${c.id} ${c.name} ${c.kind.name()}", detail: c.detail.clone(), node: if c.kind == .Removed { 0 } else { c.id } }) }
+    for c in d.constraints { out.push(CompareLine { kind: "Constraint", title: "#${c.id} ${c.name} ${c.kind.name()}", detail: c.detail.clone(), node: if c.kind == .Removed { 0 } else { c.id } }) }
+    move out
+}
+
+/// Compares the open project with an older version of it and shows what is different.
+pub fn State.compare_with(mut s: State, old: lab_core.Document, name: str) {
+    let d = lab_draw.compare(old, s.project.doc, s.parts)
+    let summary = if d.count() == 0 { "Identical — no differences." } else { "${d.added.len()} added · ${d.removed.len()} removed · ${d.moved.len()} moved · ${d.changed.len()} changed · ${d.platforms.len()} platform · ${d.sources.len()} beam · ${d.constraints.len()} constraint" }
+    s.comparing = Comparing { title: "Compare with “$name”", summary, lines: compare_lines(d), touched: d.touched() }
+    show_tab(mut s, "compare")
+    if s.comparing.touched.len() > 0 { s.highlight_all() }
+}
+
+fn State.highlight_all(mut s: State) {
+    let ids: Vec<u64> = [id for id in s.comparing.touched if s.project.doc.node(id).is_some()]
+    if ids.len() == 0 { return }
+    s.picked = lab_core.Selection.of_nodes(ids)
+    run_action(mut s, "view.frame_selection")
+}
+
+/// Selects the part of a line and shows it large.
+fn State.compare_pick(mut s: State, i: u64) {
+    if i >= s.comparing.lines.len() { return }
+    let id = s.comparing.lines[i].node
+    if id == 0 { return }
+    if s.project.doc.node(id).is_none() { s.trouble("That part is no longer in the document."); return }
+    select(mut s, id)
+    run_action(mut s, "view.frame_selection")
+}
+
+pub fn compare_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, high: f32) {
+    let c = s.comparing
+    let words = if c.title == "" { "Compare this project with another version of it." } else if c.summary == "" { c.title.clone() } else { "${c.title}  ·  ${c.summary}" }
+    v.row("top", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "words", lab_widgets.cut(mut v, words, lab_widgets.caption(), w - 290.0), 11.0, lab_widgets.REGULAR, t.soft)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        action_pill(s, mut v, "Highlight All (${c.touched.len()})", t, "compare.highlight", 0, .Hug)
+        action_pill(s, mut v, "Choose File…", t, "compare.choose", 0, .Hug)
+    }
+    v.scroll("rows", ui.Box { h: .Fixed((high - 40.0).max(20.0)) }) { mut v =>
+        if c.title != "" && c.lines.len() == 0 { v.row("none", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", "No differences found between these two versions.", 13.0, lab_widgets.REGULAR, t.soft) } }
+        for i in 0..c.lines.len() {
+            let l = c.lines.get_view(i) ?? continue
+            v.col("c$i", ui.Box { style: v.style(ui.Style { hover_bg: if l.node != 0 { .Some(t.control_hover) } else { .None } }), w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+                v.row("row", ui.Box { h: .Fixed(27.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.row("kind", ui.Box { w: .Fixed(68.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", l.kind, 11.0, lab_widgets.BOLD, match l.kind { "Added" => t.ok, "Removed" => t.danger, "Moved" => t.accent_text, _ => t.warning }) }
+                    let name = lab_widgets.cut(mut v, l.title, ui.Font.sized(13.0, lab_widgets.SEMIBOLD), (w - 110.0) * 0.6)
+                    let used = v.measure_text(name, ui.Font.sized(13.0, lab_widgets.SEMIBOLD))
+                    lab_widgets.ink_text(mut v, "title", name, 13.0, lab_widgets.SEMIBOLD, t.text)
+                    lab_widgets.ink_text(mut v, "detail", lab_widgets.cut(mut v, l.detail, lab_widgets.caption(), w - 120.0 - used), 11.0, lab_widgets.REGULAR, t.soft)
+                }
+                lab_widgets.line_h(mut v, "line", t)
+            }
+            v.describe_label("${l.kind}: ${l.title}, ${l.detail}")
+            if l.node != 0 { v.on_click(.Compared(i)) }
+        }
+    }
+}

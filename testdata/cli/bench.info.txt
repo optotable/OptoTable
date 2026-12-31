@@ -1,0 +1,5 @@
+title:        Demo — Rb-87 beam path
+format:       3
+platforms:    2
+parts:        34
+constraints:  2

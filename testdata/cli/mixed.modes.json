@@ -1,0 +1,699 @@
+{
+  "conventions": {
+    "matrix": "output = U * input; rows are output modes, columns are input modes; element [r][c] = real[r][c] + i*imag[r][c]",
+    "phase": "time dependence exp(-i w t); a beam of optical path L gains exp(+i 2 pi L / wavelength)",
+    "polarization": "H is the lab horizontal for the beam direction, V = direction x H"
+  },
+  "elements": [
+    {
+      "inputs": [],
+      "kind": "source",
+      "name": "generic:laser-head row",
+      "node": 2,
+      "outputs": [
+        "p0:H",
+        "p0:V"
+      ],
+      "params": {},
+      "part": "generic:laser-head"
+    },
+    {
+      "inputs": [
+        "p0:H",
+        "p0:V"
+      ],
+      "kind": "isolator",
+      "name": "generic:isolator row",
+      "node": 3,
+      "outputs": [
+        "p1:H",
+        "p1:V"
+      ],
+      "params": {
+        "angle_deg": 10.0
+      },
+      "part": "generic:isolator"
+    },
+    {
+      "inputs": [
+        "p1:H",
+        "p1:V"
+      ],
+      "kind": "half_wave_plate",
+      "name": "generic:hwp-1in row",
+      "node": 4,
+      "outputs": [
+        "p2:H",
+        "p2:V"
+      ],
+      "params": {
+        "angle_deg": 17.0,
+        "retardance_deg": 180.0
+      },
+      "part": "generic:hwp-1in"
+    },
+    {
+      "inputs": [
+        "p2:H",
+        "p2:V"
+      ],
+      "kind": "lens",
+      "name": "generic:lens-1in row",
+      "node": 5,
+      "outputs": [
+        "p3:H",
+        "p3:V"
+      ],
+      "params": {
+        "focal_length_mm": -150.0
+      },
+      "part": "generic:lens-1in"
+    },
+    {
+      "inputs": [
+        "p3:H",
+        "p3:V"
+      ],
+      "kind": "polarizing_beam_splitter",
+      "name": "generic:pbs-cube-1in row",
+      "node": 6,
+      "outputs": [
+        "p4:H",
+        "p4:V",
+        "p13:H",
+        "p13:V"
+      ],
+      "params": {
+        "reflects": "component perpendicular to the plane of incidence",
+        "transmits": "component in the plane of incidence"
+      },
+      "part": "generic:pbs-cube-1in"
+    },
+    {
+      "inputs": [
+        "p4:H",
+        "p4:V"
+      ],
+      "kind": "quarter_wave_plate",
+      "name": "generic:qwp-1in row",
+      "node": 7,
+      "outputs": [
+        "p5:H",
+        "p5:V"
+      ],
+      "params": {
+        "angle_deg": 30.0,
+        "retardance_deg": 90.0
+      },
+      "part": "generic:qwp-1in"
+    },
+    {
+      "inputs": [
+        "p5:H",
+        "p5:V",
+        "p6:H",
+        "p6:V"
+      ],
+      "kind": "modulator",
+      "name": "generic:aom row",
+      "node": 8,
+      "outputs": [
+        "p6:H",
+        "p6:V",
+        "p7:H",
+        "p7:V"
+      ],
+      "params": {},
+      "part": "generic:aom"
+    },
+    {
+      "inputs": [
+        "p7:H",
+        "p7:V"
+      ],
+      "kind": "dichroic_mirror",
+      "name": "generic:dichroic-1in row",
+      "node": 9,
+      "outputs": [
+        "p8:H",
+        "p8:V"
+      ],
+      "params": {
+        "cutoff_nm": 800.0,
+        "reflects": "below the cutoff"
+      },
+      "part": "generic:dichroic-1in"
+    },
+    {
+      "inputs": [
+        "p8:H",
+        "p8:V"
+      ],
+      "kind": "polarizer",
+      "name": "generic:polarizer-1in row",
+      "node": 10,
+      "outputs": [
+        "p9:H",
+        "p9:V"
+      ],
+      "params": {
+        "angle_deg": 25.0
+      },
+      "part": "generic:polarizer-1in"
+    },
+    {
+      "inputs": [
+        "p9:H",
+        "p9:V"
+      ],
+      "kind": "beam_splitter",
+      "name": "generic:bs-cube-1in row",
+      "node": 11,
+      "outputs": [
+        "p10:H",
+        "p10:V",
+        "p12:H",
+        "p12:V"
+      ],
+      "params": {
+        "reflectance": 0.3,
+        "transmittance": 0.7
+      },
+      "part": "generic:bs-cube-1in"
+    },
+    {
+      "inputs": [
+        "p10:H",
+        "p10:V"
+      ],
+      "kind": "mirror",
+      "name": "generic:mirror-2in row",
+      "node": 12,
+      "outputs": [
+        "p11:H",
+        "p11:V"
+      ],
+      "params": {},
+      "part": "generic:mirror-2in"
+    }
+  ],
+  "format": "labsetup-modes",
+  "inputs": [
+    "p0:H",
+    "p0:V"
+  ],
+  "linear": true,
+  "lossless": false,
+  "lossless_note": "light is lost or absorbed (polarizer, isolator, dichroic, or an unequal split between modes)",
+  "modes": [
+    {
+      "id": "p0:H",
+      "path": "p0",
+      "polarization": "H"
+    },
+    {
+      "id": "p0:V",
+      "path": "p0",
+      "polarization": "V"
+    },
+    {
+      "id": "p1:H",
+      "path": "p1",
+      "polarization": "H"
+    },
+    {
+      "id": "p1:V",
+      "path": "p1",
+      "polarization": "V"
+    },
+    {
+      "id": "p2:H",
+      "path": "p2",
+      "polarization": "H"
+    },
+    {
+      "id": "p2:V",
+      "path": "p2",
+      "polarization": "V"
+    },
+    {
+      "id": "p3:H",
+      "path": "p3",
+      "polarization": "H"
+    },
+    {
+      "id": "p3:V",
+      "path": "p3",
+      "polarization": "V"
+    },
+    {
+      "id": "p4:H",
+      "path": "p4",
+      "polarization": "H"
+    },
+    {
+      "id": "p4:V",
+      "path": "p4",
+      "polarization": "V"
+    },
+    {
+      "id": "p5:H",
+      "path": "p5",
+      "polarization": "H"
+    },
+    {
+      "id": "p5:V",
+      "path": "p5",
+      "polarization": "V"
+    },
+    {
+      "id": "p6:H",
+      "path": "p6",
+      "polarization": "H"
+    },
+    {
+      "id": "p6:V",
+      "path": "p6",
+      "polarization": "V"
+    },
+    {
+      "id": "p7:H",
+      "path": "p7",
+      "polarization": "H"
+    },
+    {
+      "id": "p7:V",
+      "path": "p7",
+      "polarization": "V"
+    },
+    {
+      "id": "p8:H",
+      "path": "p8",
+      "polarization": "H"
+    },
+    {
+      "id": "p8:V",
+      "path": "p8",
+      "polarization": "V"
+    },
+    {
+      "id": "p9:H",
+      "path": "p9",
+      "polarization": "H"
+    },
+    {
+      "id": "p9:V",
+      "path": "p9",
+      "polarization": "V"
+    },
+    {
+      "id": "p10:H",
+      "path": "p10",
+      "polarization": "H"
+    },
+    {
+      "id": "p10:V",
+      "path": "p10",
+      "polarization": "V"
+    },
+    {
+      "id": "p11:H",
+      "path": "p11",
+      "polarization": "H"
+    },
+    {
+      "id": "p11:V",
+      "path": "p11",
+      "polarization": "V"
+    },
+    {
+      "id": "p12:H",
+      "path": "p12",
+      "polarization": "H"
+    },
+    {
+      "id": "p12:V",
+      "path": "p12",
+      "polarization": "V"
+    },
+    {
+      "id": "p13:H",
+      "path": "p13",
+      "polarization": "H"
+    },
+    {
+      "id": "p13:V",
+      "path": "p13",
+      "polarization": "V"
+    }
+  ],
+  "outputs": [
+    "p11:H",
+    "p11:V",
+    "p12:H",
+    "p12:V",
+    "p13:H",
+    "p13:V"
+  ],
+  "paths": [
+    {
+      "direction": [
+        0.9553364891256062,
+        0.2955202066613393,
+        0.0
+      ],
+      "from": "generic:laser-head row",
+      "id": "p0",
+      "length_mm": 149.99999999999991,
+      "modes": [
+        "p0:H",
+        "p0:V"
+      ],
+      "path_length_before_mm": 0.0,
+      "phase_rad": 2.1238936241822444,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        -306.9014201065226,
+        -177.98409299760283,
+        875.0
+      ],
+      "to": "generic:isolator row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.955336489125606,
+        0.2955202066613393,
+        0.0
+      ],
+      "from": "generic:isolator row",
+      "id": "p1",
+      "length_mm": 70.0,
+      "modes": [
+        "p1:H",
+        "p1:V"
+      ],
+      "path_length_before_mm": 149.99999999999991,
+      "phase_rad": 3.9233035016747166,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        -163.60094673768177,
+        -133.65606199840195,
+        875.0
+      ],
+      "to": "generic:hwp-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256062,
+        0.2955202066613392,
+        0.0
+      ],
+      "from": "generic:hwp-1in row",
+      "id": "p2",
+      "length_mm": 40.0,
+      "modes": [
+        "p2:H",
+        "p2:V"
+      ],
+      "path_length_before_mm": 219.99999999999991,
+      "phase_rad": 2.2418877152510106,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        -96.72739249888934,
+        -112.9696475321082,
+        875.0
+      ],
+      "to": "generic:lens-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256061,
+        0.29552020666133927,
+        0.0
+      ],
+      "from": "generic:lens-1in row",
+      "id": "p3",
+      "length_mm": 69.99999999999987,
+      "modes": [
+        "p3:H",
+        "p3:V"
+      ],
+      "path_length_before_mm": 259.9999999999999,
+      "phase_rad": 3.9233035006851864,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        -58.5139329338651,
+        -101.14883926565463,
+        875.0
+      ],
+      "to": "generic:pbs-cube-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256062,
+        0.29552020666133944,
+        0.0
+      ],
+      "from": "generic:pbs-cube-1in row",
+      "id": "p4",
+      "length_mm": 60.00000000000013,
+      "modes": [
+        "p4:H",
+        "p4:V"
+      ],
+      "path_length_before_mm": 329.9999999999998,
+      "phase_rad": 3.3628315738369423,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        8.35962130492721,
+        -80.46242479936092,
+        875.0
+      ],
+      "to": "generic:qwp-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256061,
+        0.2955202066613392,
+        0.0
+      ],
+      "from": "generic:qwp-1in row",
+      "id": "p5",
+      "length_mm": 29.999999999999986,
+      "modes": [
+        "p5:H",
+        "p5:V"
+      ],
+      "path_length_before_mm": 389.9999999999999,
+      "phase_rad": 1.6814157863072907,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        65.6798106524637,
+        -62.731212399680516,
+        875.0
+      ],
+      "to": "generic:aom row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.955336489125606,
+        0.29552020666133927,
+        0.0
+      ],
+      "from": "generic:aom row",
+      "id": "p6",
+      "length_mm": 60.00000000000001,
+      "modes": [
+        "p6:H",
+        "p6:V"
+      ],
+      "path_length_before_mm": 419.9999999999999,
+      "phase_rad": 3.3628315729056197,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        94.33990532623187,
+        -53.86560619984034,
+        875.0
+      ],
+      "to": "generic:aom row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.955336489125606,
+        0.2955202066613394,
+        0.0
+      ],
+      "from": "generic:aom row",
+      "id": "p7",
+      "length_mm": 80.00000000000017,
+      "modes": [
+        "p7:H",
+        "p7:V"
+      ],
+      "path_length_before_mm": 479.9999999999999,
+      "phase_rad": 4.48377543178259,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        151.66009467376824,
+        -36.134393800159984,
+        875.0
+      ],
+      "to": "generic:dichroic-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256062,
+        0.2955202066613393,
+        0.0
+      ],
+      "from": "generic:dichroic-1in row",
+      "id": "p8",
+      "length_mm": 69.99999999999984,
+      "modes": [
+        "p8:H",
+        "p8:V"
+      ],
+      "path_length_before_mm": 560.0000000000001,
+      "phase_rad": 3.9233035005105634,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        228.0870138038169,
+        -12.492777267252784,
+        875.0
+      ],
+      "to": "generic:polarizer-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.9553364891256061,
+        0.29552020666133944,
+        0.0
+      ],
+      "from": "generic:polarizer-1in row",
+      "id": "p9",
+      "length_mm": 49.99999999999969,
+      "modes": [
+        "p9:H",
+        "p9:V"
+      ],
+      "path_length_before_mm": 630.0,
+      "phase_rad": 2.802359641691801,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        294.96056804260917,
+        8.193637199040921,
+        875.0
+      ],
+      "to": "generic:bs-cube-1in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        0.955336489125606,
+        0.2955202066613394,
+        0.0
+      ],
+      "from": "generic:bs-cube-1in row",
+      "id": "p10",
+      "length_mm": 100.00000000000027,
+      "modes": [
+        "p10:H",
+        "p10:V"
+      ],
+      "path_length_before_mm": 679.9999999999997,
+      "phase_rad": 5.604719290135691,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        342.7273924988892,
+        22.9696475321078,
+        875.0
+      ],
+      "to": "generic:mirror-2in row",
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        -0.8895062358758634,
+        -0.4569230310872421,
+        0.0
+      ],
+      "from": "generic:mirror-2in row",
+      "id": "p11",
+      "length_mm": 5000.000000000004,
+      "modes": [
+        "p11:H",
+        "p11:V"
+      ],
+      "path_length_before_mm": 780.0,
+      "phase_rad": 3.775810912185989,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        438.26104141145004,
+        52.52166819824182,
+        875.0
+      ],
+      "to": null,
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        -0.2955202066613391,
+        0.9553364891256062,
+        0.0
+      ],
+      "from": "generic:bs-cube-1in row",
+      "id": "p12",
+      "length_mm": 4999.999999999999,
+      "modes": [
+        "p12:H",
+        "p12:V"
+      ],
+      "path_length_before_mm": 679.9999999999997,
+      "phase_rad": 3.7758108823836665,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        342.7273924988892,
+        22.9696475321078,
+        875.0
+      ],
+      "to": null,
+      "wavelength_nm": 852.0
+    },
+    {
+      "direction": [
+        -0.2955202066613391,
+        0.9553364891256062,
+        0.0
+      ],
+      "from": "generic:pbs-cube-1in row",
+      "id": "p13",
+      "length_mm": 4999.999999999999,
+      "modes": [
+        "p13:H",
+        "p13:V"
+      ],
+      "path_length_before_mm": 329.9999999999998,
+      "phase_rad": 3.7758108823836665,
+      "source": "generic:laser-head row",
+      "start_mm": [
+        8.35962130492721,
+        -80.46242479936092,
+        875.0
+      ],
+      "to": null,
+      "wavelength_nm": 852.0
+    }
+  ],
+  "title": "Mixed optics",
+  "unitary": null,
+  "version": 1
+}

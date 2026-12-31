@@ -1,0 +1,112 @@
+/// The 2D page of a large project, made beside the window: an edit does not wait for it. Until the page is new the window
+/// says so, and whatever uses the page makes it at once with `State.page_ready`, so that nothing takes the old one.
+namespace lab_app
+
+/// What a page is made from.
+pub struct PageJob {
+    /// Grows with every change that the page shows.
+    stamp: u64
+    doc: lab_core.Document
+    /// The parts, when they changed since the job before.
+    parts: Option<lab_core.Parts> = .None
+    trace: lab_optics.Trace
+    stale: Vec<u64>
+    /// The editor without its old page.
+    ed: lab_draw.Editor
+    picked: Vec<u64>
+    lead: u64
+    wide: u64
+    high: u64
+}
+
+/// A finished page with its pixels.
+pub struct PageMade {
+    stamp: u64
+    sheet: lab_draw.Diagram
+    page: lab_draw.Page
+    issues: Vec<lab_draw.PageIssue>
+    pixels: Vec<u8>
+    wide: u64
+    high: u64
+    /// What was selected when it was asked for.
+    picked: Vec<u64>
+    sel: Vec<lab_draw.Item>
+}
+
+/// The worker's own things: what stays from one page to the next.
+pub struct PageMaker {
+    parts: lab_core.Parts = lab_core.Parts {}
+    sheet: lab_draw.Diagram = lab_draw.Diagram { name: "" }
+    all: Vec<lab_draw.Symbol>
+    letters: lab_draw.Letters
+    bands: Bands = Bands {}
+}
+
+/// Takes over the settings of the project, and the parts selected in the rest of the window unless something drawn is
+/// selected here.
+fn follow_page(mut e: lab_draw.Editor, g: lab_draw.Diagram, move draft: lab_core.PageSettings, picked: Vec<u64>, lead: u64) {
+    e.reload(g, move draft)
+    if lead != 0 && e.notes().len() == 0 && !e.has(.Part(lead)) { e.select_parts(g, picked) }
+}
+
+pub fn PageMaker.make(mut m: PageMaker, move j: PageJob) -> PageMade needs { std.tasks.Tasks } {
+    let sel = j.ed.sel.clone()
+    if std.mem.replace(mut j.parts, .None) is .Some(p) { m.parts = move p }
+    m.sheet = lab_draw.diagram_after(m.sheet, j.doc, m.parts, j.trace, m.all)
+    m.sheet.old = j.stale.clone()
+    follow_page(mut j.ed, m.sheet, j.doc.drawing(), j.picked, j.lead)
+    j.ed.draw(m.sheet, m.all)
+    let text = lab_draw.with_dashes(j.ed.page.svg)
+    if m.letters.ready() { text = m.letters.draw_into(text) }
+    let pixels = m.bands.pixels(text, j.wide, j.high) ?? []
+    PageMade { stamp: j.stamp, sheet: m.sheet.clone(), issues: j.ed.checks(m.sheet), page: std.mem.replace(mut j.ed.page, lab_draw.Page {}), pixels: move pixels, wide: j.wide, high: j.high, picked: j.picked.clone(), sel: move sel }
+}
+
+/// Makes pages until the list of jobs is closed. Of the jobs that wait only the newest counts.
+pub fn make_pages(fonts: Vec<str>, jobs: std.sync.Channel<PageJob>, done: std.sync.Channel<PageMade>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let m = PageMaker { all: lab_draw.symbols(), letters: page_letters(fonts) }
+    while true {
+        let .Some(j) = (try jobs.recv()).ok() else { return }
+        while (jobs.try_recv()).ok() is .Some(next) {
+            if next.parts.is_none() { next.parts = std.mem.replace(mut j.parts, .None) }
+            j = move next
+        }
+        let _ = done.try_send(m.make(move j))
+    }
+}
+
+/// Whether the page is not made now: nothing shows it, or a worker makes it.
+fn State.page_waits(s: State) -> bool {
+    let n = s.project.doc.nodes.len()
+    if s.shown != .Diagram { return n > PAGE_WAITS }
+    s.page_beside && n > PAGE_BESIDE && !s.ed.busy() && s.layer != .ExportSvg
+}
+
+/// The shown page is an old one, and the new one is being made.
+pub fn State.page_is_old(s: State) -> bool { s.shown == .Diagram && s.page_due }
+
+/// The job for the page as it has to be now.
+pub fn State.page_job(mut s: State, wide: u64, high: u64) -> PageJob {
+    let e = s.ed
+    let ed = lab_draw.Editor { sel: e.sel.clone(), page: lab_draw.Page { fit_lo: e.page.fit_lo, fit_size: e.page.fit_size }, zoom: e.zoom, centre: e.centre, aspect: e.aspect, beams: e.beams }
+    let new = s.parts_sent != .Some(s.parts_rev)
+    s.parts_sent = .Some(s.parts_rev)
+    PageJob { stamp: s.page_want, doc: s.project.doc.clone(), parts: if new { .Some(s.parts.clone()) } else { .None }, trace: s.trace.clone(), stale: s.stale.clone(), ed: move ed, picked: s.picked.nodes(), lead: s.selected(), wide, high }
+}
+
+/// Takes a page that was made beside the window. True when its pixels may be shown. A page that is not the newest any
+/// more shows only how the project was meanwhile: the page stays marked as old, and nothing else of it is used.
+pub fn State.take_page(mut s: State, mut m: PageMade) -> bool {
+    if !s.page_due || m.stamp <= s.page_seen { return false }
+    s.page_seen = m.stamp
+    if m.stamp != s.page_want { return s.page_is_old() }
+    // Something else was selected meanwhile: that belongs on the page as well.
+    if m.picked != s.picked.nodes() || m.sel != s.ed.sel { s.page_want += 1; return s.page_is_old() }
+    s.page_due = false
+    s.sheet = std.mem.replace(mut m.sheet, lab_draw.Diagram { name: "" })
+    s.page_reload()
+    s.ed.page = std.mem.replace(mut m.page, lab_draw.Page {})
+    s.page_issues = std.mem.replace(mut m.issues, [])
+    s.rev += 1
+    s.shown == .Diagram
+}

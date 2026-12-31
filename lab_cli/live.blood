@@ -1,0 +1,103 @@
+/// `optotable-cli live`, `mcp` and `agents`: they talk to a window that runs, and enter this program with the AI agents of the PC.
+namespace lab_cli
+
+/// Settings that are words, also when they look like a number: `--name 5` is "5".
+const WORDS: [str; 15] = ["part", "id", "name", "text", "search", "hole", "holder", "post", "mount", "base", "optic", "conn", "parent_conn", "path", "symbol"]
+const SWITCHES: [str; 7] = ["flip", "lock_rotation", "on", "all", "stack", "clear", "overlay"]
+const NOT_RUNNING: str = "OptoTable isn't running, or 'Allow AI agents' is off in Settings."
+/// How long a window has to take the line, and to answer it: beams and pictures of a large room take their time.
+const CONNECT_MS: u64 = 2000
+const ANSWER_MS: u64 = 30000
+
+priv fn live_value(key: str, text: str) -> std.json.Value {
+    let plain: std.json.Value = .Str(text.clone())
+    let .Some(v) = (try std.json.Value.parse(text)).ok() else { return move plain }
+    if key == "hole" && v.is_array() { return move v }
+    if WORDS.any({ w => w == key }) { return move plain }
+    if v is .Bool(_) { return if SWITCHES.any({ w => w == key }) { move v } else { move plain } }
+    if v is .Number(_) || v.is_array() || v.is_object() { move v } else { move plain }
+}
+
+fn parse_live(args: Vec<str>) -> Cmd fails { UsageError } {
+    if args.len() < 2 { fail wrong("'live' needs a command (try 'optotable-cli live --help')") }
+    let cmd = args[1].clone()
+    if cmd == "--help" || cmd == "-h" || cmd == "help" { return .LiveHelp }
+    let pid: Option<u64> = .None
+    let doc: Option<str> = .None
+    let set: Vec<(str, std.json.Value)> = []
+    let over: Option<std.json.Value> = .None
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" { return .LiveHelp }
+        if !a.starts_with("--") || a == "--" { fail wrong("unexpected argument '$a'") }
+        if i + 1 >= args.len() { fail wrong("$a needs a value") }
+        let v = args[i + 1].clone()
+        i += 2
+        match a {
+            "--pid" => { let .Some(n) = (try std.text.parse_u64(v)).ok() else { fail wrong("--pid needs a number, got '$v'") }; pid = .Some(n) }
+            "--doc" => doc = .Some(move v)
+            "--json" => { let .Some(o) = (try std.json.Value.parse(v)).ok() else { fail wrong("--json needs a JSON object") }; if !o.is_object() { fail wrong("--json needs a JSON object") }; over = .Some(move o) }
+            _ => { let key = a[2..].clone().replace("-", "_"); set.retain({ x => x.0 != key }); let val = live_value(key, v); set.push((key.clone(), move val)) }
+        }
+    }
+    let o = std.json.object()
+    for x in set { if over is .Some(v) && v.get_view(x.0).is_some() { continue }; o.push(x.0, x.1.clone()) }
+    if over is .Some(v) && v is .Object { keys, .. } { for i in 0..keys.len() { let k = keys[i].clone();  if v.get_view(k) is .Some(x) { o.push(k, x.clone()) } } }
+    .Live { pid, line: lab_agent.request_line(cmd, o.finish(), doc) }
+}
+
+/// The window to talk to: that of `pid`, or the only one.
+fn pick_window(pid: Option<u64>, all: Vec<(u64, str)>) -> str needs { lab_pipe.Os, std.sys.Env } fails { UsageError } {
+    if pid is .Some(n) { return lab_pipe.pipe_name(n) }
+    if all.len() == 0 { fail wrong(NOT_RUNNING) }
+    if all.len() > 1 { fail wrong("several OptoTable windows are running, pick one with --pid:\n${std.text.join(["pid ${w.0}" for w in all], "\n")}") }
+    all[0].1.clone()
+}
+
+/// Sends one line to a window and gives its answer.
+pub fn call_window(pid: Option<u64>, line: str) -> str needs { lab_pipe.Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { UsageError } {
+    let name = pick_window(pid, lab_pipe.windows())?
+    try { lab_pipe.ask(name, line, CONNECT_MS, ANSWER_MS)? } catch { lab_pipe.PipeError { text } => fail wrong(if text == "" { NOT_RUNNING } else { "live: $text" }) }
+}
+
+fn live(pid: Option<u64>, line: str) -> Reply needs { lab_pipe.Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try {
+        let said = call_window(pid, line)?
+        let good = if (try std.json.Value.parse(said)).ok() is .Some(v) && v.get_view("ok") is .Some(o) && o is .Bool(b) { b } else { false }
+        Reply { code: if good { 0 } else { 1 }, out: "$said\n" }
+    } catch { UsageError { text } => Reply { code: 2, err: "optotable-cli: $text\n" } }
+}
+
+/// One line of an MCP client and its answer; empty for a notification.
+fn mcp_turn(line: str) -> str needs { lab_pipe.Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match lab_agent.mcp_line(line, lab_system.VERSION) {
+        .Quiet => ""
+        .Reply(text) => text.clone()
+        .Ask(c) => {
+            let bad = false
+            let said = try { call_window(c.pid, c.line)? } catch { UsageError { text } => { bad = true; text.clone() } }
+            lab_agent.mcp_answer(c, said, bad)
+        }
+    }
+}
+
+/// Answers an MCP client until it closes the stream. Nothing else is written to it.
+pub fn serve_mcp() -> u8 needs { lab_pipe.Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let r = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let got = try { r.next_line()? } catch { std.Malformed => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"error\":{\"code\":-32700,\"message\":\"parse error: not UTF-8\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n")); continue }, _ => return 2 }
+        let .Some(line) = got else { return 0 }
+        let said = mcp_turn(line)
+        if said != "" && (try std.sys.Stdio.write_out(std.bytes.of_str("$said\n"))).ok().is_none() { return 0 }
+    }
+}
+
+/// `optotable-cli agents`: enters `exe` with every agent of the list, takes it out again, or tells how it is.
+pub fn agents(what: str, exe: str, all: Vec<lab_agent.Agent>) -> Reply needs { std.sys.Fs } {
+    if what == "status" { return Reply { out: std.text.join(["${x.0}: ${x.1}\n" for x in lab_agent.agent_states(all, exe)], "") } }
+    let done = lab_agent.change_agents(all, if what == "install" { .Some(exe.clone()) } else { .None })
+    let out = std.text.join(["${x.0}: ${x.1.text()}\n" for x in done], "")
+    if what == "install" { out.push("\nOther MCP-capable agents: add this to their MCP config:\n${lab_agent.snippet(exe)}\nAgents can control OptoTable while it runs with 'Allow AI agents' On in Settings.\n") }
+    Reply { code: if done.any({ x => x.1 is .Failed(_) }) { 1 } else { 0 }, out: move out }
+}

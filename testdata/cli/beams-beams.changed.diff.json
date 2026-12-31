@@ -1,0 +1,583 @@
+{
+  "added": [
+    {
+      "id": 20,
+      "name": "L3, \"new\"",
+      "part": "generic:lens-1in"
+    }
+  ],
+  "changed": [
+    {
+      "changes": [
+        {
+          "from": "0.4",
+          "key": "beam_waist_mm",
+          "to": "0.45"
+        },
+        {
+          "from": "780",
+          "key": "beam_wavelength_nm",
+          "to": "795"
+        }
+      ],
+      "id": 2,
+      "name": "Laser A"
+    },
+    {
+      "changes": [
+        {
+          "from": "QWP1",
+          "key": "name",
+          "to": "QWP new"
+        },
+        {
+          "from": "",
+          "key": "note",
+          "to": "turned\nby hand"
+        }
+      ],
+      "id": 5,
+      "name": "QWP new"
+    },
+    {
+      "changes": [
+        {
+          "from": "AnodizedBlack",
+          "key": "finish",
+          "to": "Painted { rgb: [1, 2, 3] }"
+        }
+      ],
+      "id": 6,
+      "name": "BS1"
+    },
+    {
+      "changes": [
+        {
+          "from": "120",
+          "key": "focal_length_mm",
+          "to": "150"
+        }
+      ],
+      "id": 7,
+      "name": "L1"
+    },
+    {
+      "changes": [
+        {
+          "from": "(default)",
+          "key": "beam_on",
+          "to": "false"
+        }
+      ],
+      "id": 15,
+      "name": "Laser B"
+    }
+  ],
+  "constraints": [
+    {
+      "detail": "Mate (offset 1.50 mm, angle 14.32°)",
+      "id": 10,
+      "kind": "added",
+      "name": "D fiber"
+    }
+  ],
+  "moved": [
+    {
+      "distance_mm": 33.9387666271779,
+      "from": {
+        "position_mm": [
+          -550.0,
+          0.0,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 2,
+      "name": "Laser A",
+      "to": {
+        "position_mm": [
+          -519.8900036666178,
+          -14.999266681333195,
+          795.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 31.997585535186857,
+      "from": {
+        "position_mm": [
+          -300.0,
+          0.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 3,
+      "name": "HWP1",
+      "to": {
+        "position_mm": [
+          -269.94000199997333,
+          -9.999600007999923,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 31.410941618871885,
+      "from": {
+        "position_mm": [
+          -200.0,
+          0.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 4,
+      "name": "PBS1",
+      "to": {
+        "position_mm": [
+          -169.96000133331555,
+          -7.999733338666616,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 31.02657699503443,
+      "from": {
+        "position_mm": [
+          -120.0,
+          0.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 5,
+      "name": "QWP new",
+      "to": {
+        "position_mm": [
+          -89.97600079998934,
+          -6.399840003199969,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 30.72083228053939,
+      "from": {
+        "position_mm": [
+          -40.0,
+          0.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 6,
+      "name": "BS1",
+      "to": {
+        "position_mm": [
+          -9.992000266663112,
+          -4.799946667733323,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 42.64554733764068,
+      "from": {
+        "position_mm": [
+          60.0,
+          0.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 7,
+      "name": "L1",
+      "to": {
+        "position_mm": [
+          102.33053148229357,
+          -2.5531964580708184,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 30.30267204867876,
+      "from": {
+        "position_mm": [
+          250.0,
+          0.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 8,
+      "name": "Coupler",
+      "to": {
+        "position_mm": [
+          279.9500016666444,
+          0.9996666733332704,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 34.297457596893366,
+      "from": {
+        "position_mm": [
+          300.0,
+          -200.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 9,
+      "name": "Fiber out",
+      "to": {
+        "position_mm": [
+          333.93973533863993,
+          -197.96040132531562,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          91.14591559026167,
+          -0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 34.52409995438403,
+      "from": {
+        "position_mm": [
+          0.0,
+          -200.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 10,
+      "name": "D fiber",
+      "to": {
+        "position_mm": [
+          33.999733338666616,
+          -203.96000133331555,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          91.14591559026167,
+          -0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 25.868681623802498,
+      "from": {
+        "position_mm": [
+          -40.0,
+          250.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          0.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 11,
+      "name": "D side",
+      "to": {
+        "position_mm": [
+          -14.991666939996385,
+          245.1500549989111,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          1.1459155902616462,
+          -0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.145915590263084
+    },
+    {
+      "distance_mm": 28.56394484570168,
+      "from": {
+        "position_mm": [
+          -200.0,
+          150.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -135.0,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 12,
+      "name": "M1",
+      "to": {
+        "position_mm": [
+          -172.9598013373155,
+          141.97026766132004,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -128.85408440973836,
+          -0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 6.145915590261429
+    },
+    {
+      "distance_mm": 27.333191758876005,
+      "from": {
+        "position_mm": [
+          200.0,
+          150.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 14,
+      "name": "D top",
+      "to": {
+        "position_mm": [
+          226.9602013293156,
+          149.9697343386533,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 40.2523324304183,
+      "from": {
+        "position_mm": [
+          -550.0,
+          -350.0,
+          800.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 15,
+      "name": "Laser B",
+      "to": {
+        "position_mm": [
+          -512.8904703239511,
+          -364.92926901463545,
+          795.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 38.375210565945245,
+      "from": {
+        "position_mm": [
+          -250.0,
+          -350.0,
+          875.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 16,
+      "name": "L2",
+      "to": {
+        "position_mm": [
+          -212.95046832397784,
+          -358.9296690066355,
+          870.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    },
+    {
+      "distance_mm": 37.30229696986638,
+      "from": {
+        "position_mm": [
+          100.0,
+          -350.0,
+          850.0
+        ],
+        "rotation_zyx_deg": [
+          -90.00000000000001,
+          -0.0,
+          0.0
+        ]
+      },
+      "id": 17,
+      "name": "Coupler B",
+      "to": {
+        "position_mm": [
+          136.97953400932437,
+          -351.93013566396894,
+          845.5
+        ],
+        "rotation_zyx_deg": [
+          -88.85408440973835,
+          0.0,
+          0.0
+        ]
+      },
+      "turn_deg": 1.1459155902618117
+    }
+  ],
+  "platforms": [
+    {
+      "detail": "moved 30.27 mm, height -4.50 mm, turned 1.15°",
+      "id": 1,
+      "kind": "moved",
+      "name": "Table"
+    },
+    {
+      "detail": "outline Rectangle { size: DVec2(1500.0, 900.0) } → LShape { size: DVec2(1600.0, 900.0), notch: DVec2(200.0, 100.5), notch_corner: XPosYPos }, thickness 210 → 210 mm",
+      "id": 1,
+      "kind": "resized",
+      "name": "Table"
+    },
+    {
+      "detail": "Table OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 150.0 } → Table OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [ExclusionZone { name: \"Post\", shape: Circle { center: DVec2(10.0, 20.5), radius: 30.0 } }, ExclusionZone { name: \"Box\", shape: Rect { center: DVec2(0.0, 0.0), size: DVec2(50.0, 25.0) } }] }) Legs { size: 120.0, inset: 150.0 }",
+      "id": 1,
+      "kind": "changed",
+      "name": "Table"
+    },
+    {
+      "detail": "",
+      "id": 21,
+      "kind": "added",
+      "name": "Board"
+    }
+  ],
+  "removed": [
+    {
+      "id": 13,
+      "name": "HWP2",
+      "part": "generic:hwp-1in"
+    }
+  ],
+  "sources": [
+    {
+      "detail": "wavelength_nm 780 → 795; waist_mm 0.4 → 0.45; moved 33.09 mm; turned 1.15°",
+      "id": 2,
+      "kind": "changed",
+      "name": "Laser A"
+    },
+    {
+      "detail": "633 nm",
+      "id": 15,
+      "kind": "removed",
+      "name": "Laser B"
+    }
+  ]
+}

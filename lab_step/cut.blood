@@ -1,0 +1,362 @@
+/// Cuts a flat region with holes into triangles: a Delaunay triangulation that keeps given edges.
+/// Corners lie on whole numbers up to 2^25, so that the side of a line is always decided without error.
+namespace lab_step
+
+priv const NO_ONE: u32 = 4294967295
+priv const SIDE: f64 = 33554432.0
+priv const QUARTER: f64 = 8388608.0
+
+/// A triangle: corners against the clock's direction, and across from each corner the next triangle.
+/// `edge` says of the side across from a corner: 1 when it must stay, 2 when it parts inside from outside.
+@derive(Copy)
+priv struct Cell { v: [u32; 3], next: [u32; 3], edge: [u8; 3], inside: bool = false }
+
+struct Cut {
+    xs: Vec<f64> = []
+    ys: Vec<f64> = []
+    cells: Vec<Cell> = []
+    /// One triangle at each corner.
+    home: Vec<u32> = []
+    /// How much one step in x and in y counts when lengths are compared.
+    wx: f64 = 1.0
+    wy: f64 = 1.0
+    last: u32 = 0
+    todo: Vec<(u32, u8)> = []
+    /// Set when two given edges cross.
+    crossed: u64 = 0
+}
+
+@inline
+priv fn after(i: u64) -> u64 { if i == 2 { 0 } else { i + 1 } }
+@inline
+priv fn before(i: u64) -> u64 { if i == 0 { 2 } else { i - 1 } }
+
+/// An empty square. The first four corners are its own.
+fn Cut.new(wx: f64, wy: f64) -> Cut {
+    let c = Cut { wx, wy }
+    for p in [(0.0f64, 0.0f64), (SIDE, 0.0), (SIDE, SIDE), (0.0, SIDE)] { c.xs.push(p.0); c.ys.push(p.1); c.home.push(0) }
+    c.cells.push(Cell { v: [0, 1, 2], next: [NO_ONE, 1, NO_ONE], edge: [0, 0, 0] })
+    c.cells.push(Cell { v: [0, 2, 3], next: [NO_ONE, NO_ONE, 0], edge: [0, 0, 0] })
+    c.home[3] = 1
+    move c
+}
+
+/// Twice the area of a triangle, positive against the clock's direction. Exact.
+@inline
+fn Cut.side(c: Cut, a: u32, b: u32, p: u32) -> f64 {
+    let ax = c.xs[a.to_u64()]
+    let ay = c.ys[a.to_u64()]
+    (c.xs[b.to_u64()] - ax) * (c.ys[p.to_u64()] - ay) - (c.ys[b.to_u64()] - ay) * (c.xs[p.to_u64()] - ax)
+}
+
+/// True when `p` lies clearly in the circle through a, b and c.
+@inline
+priv fn Cut.in_circle(c: Cut, a: u32, b: u32, d: u32, p: u32) -> bool {
+    let px = c.xs[p.to_u64()]
+    let py = c.ys[p.to_u64()]
+    let ax = (c.xs[a.to_u64()] - px) * c.wx
+    let ay = (c.ys[a.to_u64()] - py) * c.wy
+    let bx = (c.xs[b.to_u64()] - px) * c.wx
+    let by = (c.ys[b.to_u64()] - py) * c.wy
+    let dx = (c.xs[d.to_u64()] - px) * c.wx
+    let dy = (c.ys[d.to_u64()] - py) * c.wy
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let d2 = dx * dx + dy * dy
+    let x = a2 * (bx * dy - by * dx)
+    let y = b2 * (ax * dy - ay * dx)
+    let z = d2 * (ax * by - ay * bx)
+    x - y + z > 1e-9 * (x.abs() + y.abs() + z.abs())
+}
+
+@inline
+priv fn place(t: Cell, v: u32) -> u64 { if t.v[0] == v { 0 } else if t.v[1] == v { 1 } else { 2 } }
+
+/// Tells the triangle across side `i` of `t` that `t` is now its neighbour.
+fn Cut.join(mut c: Cut, t: u32, i: u64) {
+    let o = c.cells[t.to_u64()].next[i]
+    if o == NO_ONE { return }
+    // The side is known by its two corners.
+    let a = c.cells[t.to_u64()].v[after(i)]
+    let b = c.cells[t.to_u64()].v[before(i)]
+    for k in 0..3u64 { if c.cells[o.to_u64()].v[after(k)] == b && c.cells[o.to_u64()].v[before(k)] == a { c.cells[o.to_u64()].next[k] = t } }
+}
+
+/// The triangle that holds a place, and the side it lies on or 3. The corner itself is given as 4, 5 or 6.
+fn Cut.find(c: Cut, x: f64, y: f64) -> (u32, u64) {
+    let t = c.last
+    let steps: u64 = 0
+    let most = c.cells.len() + 8
+    while steps < most {
+        steps += 1
+        let q = c.cells[t.to_u64()]
+        let moved = false
+        let flat: u64 = 0
+        let on: u64 = 3
+        for j in 0..3u64 {
+            // Start with another side each time, or the walk can go in a circle.
+            let i = (j + steps) % 3
+            let a = q.v[after(i)].to_u64()
+            let b = q.v[before(i)].to_u64()
+            let s = (c.xs[b] - c.xs[a]) * (y - c.ys[a]) - (c.ys[b] - c.ys[a]) * (x - c.xs[a])
+            if s < 0.0 {
+                if q.next[i] == NO_ONE { return (t, 7) }
+                t = q.next[i]
+                moved = true
+                break
+            }
+            if s == 0.0 { flat += 1; on = if flat == 2 { 4 + 3 - on - i } else { i } }
+        }
+        if !moved { return (t, on) }
+    }
+    (c.last, 7)
+}
+
+/// Turns the shared side of two triangles. The side across from corner `i` of `t` becomes the other diagonal.
+fn Cut.flip(mut c: Cut, t: u32, i: u64) {
+    let a = c.cells[t.to_u64()]
+    let o = a.next[i]
+    let b = c.cells[o.to_u64()]
+    let p = a.v[i]
+    let q = a.v[after(i)]
+    let r = a.v[before(i)]
+    let j: u64 = if b.v[0] != q && b.v[0] != r { 0 } else if b.v[1] != q && b.v[1] != r { 1 } else { 2 }
+    let s = b.v[j]
+    // Before: p q r and s r q. After: p q s and s r p.
+    c.cells[t.to_u64()] = Cell { v: [p, q, s], next: [b.next[after(j)], o, a.next[before(i)]], edge: [b.edge[after(j)], 0, a.edge[before(i)]], inside: a.inside }
+    c.cells[o.to_u64()] = Cell { v: [s, r, p], next: [a.next[after(i)], t, b.next[before(j)]], edge: [a.edge[after(i)], 0, b.edge[before(j)]], inside: a.inside }
+    c.join(t, 0)
+    c.join(t, 2)
+    c.join(o, 0)
+    c.join(o, 2)
+    c.home[p.to_u64()] = t
+    c.home[q.to_u64()] = t
+    c.home[s.to_u64()] = o
+    c.home[r.to_u64()] = o
+}
+
+/// Turns sides until every triangle is as round as it can be.
+fn Cut.settle(mut c: Cut) {
+    let most = 60 * c.cells.len() + 1000
+    let n: u64 = 0
+    while c.todo.len() > 0 {
+        let (t, k) = c.todo.pop() ?? (0, 0)
+        let i = k.to_u64()
+        n += 1
+        if n > most { c.todo.clear(); return }
+        let a = c.cells[t.to_u64()]
+        let o = a.next[i]
+        if o == NO_ONE || a.edge[i] != 0 { continue }
+        let b = c.cells[o.to_u64()]
+        let q = a.v[after(i)]
+        let r = a.v[before(i)]
+        let j: u64 = if b.v[0] != q && b.v[0] != r { 0 } else if b.v[1] != q && b.v[1] != r { 1 } else { 2 }
+        let s = b.v[j]
+        let p = a.v[i]
+        if !c.in_circle(p, q, r, s) || c.side(p, q, s) <= 0.0 || c.side(p, s, r) <= 0.0 { continue }
+        c.flip(t, i)
+        for m in [0u8, 2] { c.todo.push((t, m)); c.todo.push((o, m)) }
+    }
+}
+
+/// Puts a corner at a place and returns its number. A corner that is already there is used again.
+fn Cut.add(mut c: Cut, x: f64, y: f64) -> u32 {
+    let f = c.find(x, y)
+    let t = f.0
+    c.last = t
+    if f.1 >= 7 { return NO_ONE }
+    if f.1 >= 4 { return c.cells[t.to_u64()].v[f.1 - 4] }
+    let n = c.xs.len().to_u32()
+    c.xs.push(x)
+    c.ys.push(y)
+    c.home.push(t)
+    let q = c.cells[t.to_u64()]
+    let k = c.cells.len().to_u32()
+    if f.1 == 3 {
+        // Three triangles in place of one.
+        c.cells[t.to_u64()] = Cell { v: [n, q.v[1], q.v[2]], next: [q.next[0], k, k + 1], edge: [q.edge[0], 0, 0], inside: q.inside }
+        c.cells.push(Cell { v: [n, q.v[2], q.v[0]], next: [q.next[1], k + 1, t], edge: [q.edge[1], 0, 0], inside: q.inside })
+        c.cells.push(Cell { v: [n, q.v[0], q.v[1]], next: [q.next[2], t, k], edge: [q.edge[2], 0, 0], inside: q.inside })
+        c.join(t, 0)
+        c.join(k, 0)
+        c.join(k + 1, 0)
+        c.home[q.v[0].to_u64()] = k
+        c.home[q.v[1].to_u64()] = t
+        c.home[q.v[2].to_u64()] = t
+        for m in [t, k, k + 1] { c.todo.push((m, 0)) }
+        c.settle()
+        return n
+    }
+    // On a side: both triangles there become two.
+    let i = f.1
+    let p = q.v[i]
+    let a = q.v[after(i)]
+    let b = q.v[before(i)]
+    let e = q.edge[i]
+    let o = q.next[i]
+    if o == NO_ONE { return NO_ONE }
+    let w = c.cells[o.to_u64()]
+    let j: u64 = if w.v[0] != a && w.v[0] != b { 0 } else if w.v[1] != a && w.v[1] != b { 1 } else { 2 }
+    let s = w.v[j]
+    // p a n, p n b on this side and s b n, s n a on the other.
+    c.cells[t.to_u64()] = Cell { v: [p, a, n], next: [k + 1, k, q.next[before(i)]], edge: [e, 0, q.edge[before(i)]], inside: q.inside }
+    c.cells.push(Cell { v: [p, n, b], next: [o, q.next[after(i)], t], edge: [e, q.edge[after(i)], 0], inside: q.inside })
+    c.cells[o.to_u64()] = Cell { v: [s, b, n], next: [k, k + 1, w.next[before(j)]], edge: [e, 0, w.edge[before(j)]], inside: w.inside }
+    c.cells.push(Cell { v: [s, n, a], next: [t, w.next[after(j)], o], edge: [e, w.edge[after(j)], 0], inside: w.inside })
+    c.join(t, 2)
+    c.join(k, 1)
+    c.join(o, 2)
+    c.join(k + 1, 1)
+    c.home[p.to_u64()] = t
+    c.home[a.to_u64()] = t
+    c.home[b.to_u64()] = k
+    c.home[s.to_u64()] = o
+    c.home[n.to_u64()] = t
+    c.todo.push((t, 2))
+    c.todo.push((k, 1))
+    c.todo.push((o, 2))
+    c.todo.push((k + 1, 1))
+    c.settle()
+    n
+}
+
+/// The triangle at corner `a` whose side goes to `b`, as triangle and the corner across from that side.
+fn Cut.side_of(c: Cut, a: u32, b: u32) -> (u32, u64) {
+    let t = c.home[a.to_u64()]
+    let first = t
+    for i in 0..c.cells.len() {
+        let q = c.cells[t.to_u64()]
+        let k = place(q, a)
+        if q.v[after(k)] == b { return (t, before(k)) }
+        t = q.next[after(k)]
+        if t == NO_ONE || t == first { break }
+    }
+    if t == first { return (NO_ONE, 0) }
+    // A corner of the square is not surrounded: look the other way round too.
+    t = first
+    for i in 0..c.cells.len() {
+        let q = c.cells[t.to_u64()]
+        let k = place(q, a)
+        if q.v[after(k)] == b { return (t, before(k)) }
+        t = q.next[before(k)]
+        if t == NO_ONE { break }
+    }
+    (NO_ONE, 0)
+}
+
+fn Cut.mark(mut c: Cut, a: u32, b: u32) -> bool {
+    for p in [(a, b), (b, a)] {
+        let s = c.side_of(p.0, p.1)
+        if s.0 == NO_ONE { return false }
+        let e = c.cells[s.0.to_u64()].edge[s.1]
+        c.cells[s.0.to_u64()].edge[s.1] = 1 | (e ^ 2)
+    }
+    true
+}
+
+/// Makes sure that the straight line between two corners is a side, and marks it. A side marked an even
+/// number of times does not part inside from outside.
+fn Cut.keep(mut c: Cut, from: u32, to: u32) fails { StepError } {
+    let a = from
+    let tries: u64 = 0
+    while a != to {
+        tries += 1
+        if tries > 10000 { fail StepError { text: "the outline cannot be followed" } }
+        let near = c.side_of(a, to)
+        if near.0 != NO_ONE { if !c.mark(a, to) { fail StepError { text: "the outline cannot be followed" } }; return }
+        // The triangle at `a` through which the line leaves, or a corner on the line.
+        let t = c.home[a.to_u64()]
+        let first = t
+        let out = NO_ONE
+        let hit = NO_ONE
+        for i in 0..c.cells.len() {
+            let q = c.cells[t.to_u64()]
+            let k = place(q, a)
+            let r = q.v[after(k)]
+            let l = q.v[before(k)]
+            let sr = c.side(a, to, r)
+            let sl = c.side(a, to, l)
+            if sr == 0.0 && c.ahead(a, to, r) { hit = r; break }
+            if sr < 0.0 && sl > 0.0 { out = t; break }
+            t = q.next[after(k)]
+            if t == NO_ONE || t == first { break }
+        }
+        if hit != NO_ONE { let _ = c.mark(a, hit); a = hit; continue }
+        if out == NO_ONE { fail StepError { text: "the outline cannot be followed" } }
+        // Every side that the line crosses, up to the first corner on it.
+        let sides: std.VecDeque<(u32, u32)> = std.VecDeque.new()
+        let end = to
+        let q = c.cells[out.to_u64()]
+        let k = place(q, a)
+        let r = q.v[after(k)]
+        let l = q.v[before(k)]
+        let at = out
+        let across = k
+        while true {
+            if c.cells[at.to_u64()].edge[across] != 0 { c.crossed += 1; fail StepError { text: "its outline crosses itself" } }
+            sides.push_back((r, l))
+            let o = c.cells[at.to_u64()].next[across]
+            if o == NO_ONE { fail StepError { text: "the outline cannot be followed" } }
+            let w = c.cells[o.to_u64()]
+            let j: u64 = if w.v[0] != r && w.v[0] != l { 0 } else if w.v[1] != r && w.v[1] != l { 1 } else { 2 }
+            let s = w.v[j]
+            if s == to { break }
+            let d = c.side(a, to, s)
+            if d == 0.0 { end = s; break }
+            // The line goes on through the side next to `s`.
+            if d < 0.0 { across = place(w, r); r = s } else { across = place(w, l); l = s }
+            at = o
+        }
+        let turns: u64 = 0
+        while sides.len() > 0 {
+            turns += 1
+            if turns > 200000 { fail StepError { text: "the outline cannot be followed" } }
+            let (x, y) = sides.pop_front() ?? (0, 0)
+            let s = c.side_of(x, y)
+            if s.0 == NO_ONE { continue }
+            let w = c.cells[s.0.to_u64()]
+            let p = w.v[s.1]
+            let o = c.cells[w.next[s.1].to_u64()]
+            let j: u64 = if o.v[0] != x && o.v[0] != y { 0 } else if o.v[1] != x && o.v[1] != y { 1 } else { 2 }
+            let z = o.v[j]
+            // p x y and z y x: turning needs a quadrilateral without a dent.
+            if c.side(p, x, z) <= 0.0 || c.side(p, z, y) <= 0.0 { sides.push_back((x, y)); continue }
+            c.flip(s.0, s.1)
+            if p != a && p != end && z != a && z != end {
+                let sp = c.side(a, end, p)
+                let sz = c.side(a, end, z)
+                if (sp > 0.0 && sz < 0.0) || (sp < 0.0 && sz > 0.0) { sides.push_back((p, z)) }
+            }
+        }
+        if !c.mark(a, end) { fail StepError { text: "the outline cannot be followed" } }
+        a = end
+    }
+}
+priv fn Cut.ahead(c: Cut, a: u32, b: u32, p: u32) -> bool {
+    let x = (c.xs[b.to_u64()] - c.xs[a.to_u64()]) * (c.xs[p.to_u64()] - c.xs[a.to_u64()]) + (c.ys[b.to_u64()] - c.ys[a.to_u64()]) * (c.ys[p.to_u64()] - c.ys[a.to_u64()])
+    x > 0.0
+}
+
+/// Finds the triangles inside the given edges, and makes all of them round again.
+fn Cut.fill(mut c: Cut) {
+    let seen: Vec<bool> = Vec.filled(c.cells.len(), false)
+    // Corner 0 belongs to the square around everything, so its triangles are outside.
+    let todo: Vec<(u32, bool)> = [(c.home[0], false)]
+    seen[c.home[0].to_u64()] = true
+    while todo.len() > 0 {
+        let (t, inside) = todo.pop() ?? (0, false)
+        c.cells[t.to_u64()].inside = inside
+        let q = c.cells[t.to_u64()]
+        for i in 0..3u64 {
+            let o = q.next[i]
+            if o == NO_ONE || seen[o.to_u64()] { continue }
+            seen[o.to_u64()] = true
+            todo.push((o, if q.edge[i] & 2 == 2 { !inside } else { inside }))
+        }
+    }
+    c.round()
+}
+fn Cut.round(mut c: Cut) {
+    for t in 0..c.cells.len() { for i in 0..3u8 { c.todo.push((t.to_u32(), i)) } }
+    c.settle()
+}

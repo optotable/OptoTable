@@ -1,0 +1,418 @@
+/// The panels of the selected table and of the room: every field and choice of LabSetup's inspector.
+namespace lab_app
+
+/// The place of the picture of an outline on its card, 268 by 150 points, and how many points a millimetre has.
+struct CardView { mid: math.DVec2, k: f64 }
+
+fn card_view(points: [math.DVec2]) -> CardView {
+    let b = lab_geom.bounds(points)
+    let wide = (b.1.x - b.0.x).max(b.1.y - b.0.y)
+    CardView { mid: b.0.add(b.1).scale(0.5), k: 148.5 / (wide + 2.0 * (0.08 * wide).max(10.0)) }
+}
+
+fn CardView.at(c: CardView, p: math.DVec2) -> (f32, f32) { (134.0 + ((p.x - c.mid.x) * c.k).to_f32(), 75.0 - ((p.y - c.mid.y) * c.k).to_f32()) }
+
+/// Where the corners of a table stand on its card.
+pub fn card_points(points: Vec<math.DVec2>) -> Vec<(f32, f32)> { let c = card_view(points); [c.at(p) for p in points] }
+
+priv fn ring_lines(mut c: ui.canvas.Ctx, at: Vec<(f32, f32)>, ink: ui.Color) {
+    for i in 0..at.len() { let a = at[i]; let b = at[(i + 1) % at.len()]; c.line(ui.canvas.Pt { x: a.0, y: a.1 }, ui.canvas.Pt { x: b.0, y: b.1 }, ui.canvas.StrokeStyle { width: 1.5, ink }) }
+}
+
+priv fn ring_fill(mut c: ui.canvas.Ctx, points: Vec<math.DVec2>, at: Vec<(f32, f32)>, ink: ui.Color) {
+    let cuts = lab_geom.triangulate(points)
+    for i in 0..cuts.len() / 3 { let a = at[cuts[3 * i].to_u64()]; let b = at[cuts[3 * i + 1].to_u64()]; let d = at[cuts[3 * i + 2].to_u64()]; c.tri_solid(ui.canvas.Pt { x: a.0, y: a.1 }, ui.canvas.Pt { x: b.0, y: b.1 }, ui.canvas.Pt { x: d.0, y: d.1 }, ink, 0) }
+}
+
+/// The edge of a zone as a ring of points, against the clock.
+pub fn zone_ring(z: lab_core.ZoneShape) -> Vec<math.DVec2> {
+    match z {
+        .Rect { center, size } => { let h = size.scale(0.5); [center.sub(h), math.DVec2.new(center.x + h.x, center.y - h.y), center.add(h), math.DVec2.new(center.x - h.x, center.y + h.y)] }
+        .Circle { center, radius } => { let out: Vec<math.DVec2> = []; for i in 0..48u64 { let a = std.f64.sin_cos(i.to_f64() * std.f64.PI / 24.0); out.push(center.add(math.DVec2.new(a.1, a.0).scale(radius))) }; move out }
+    }
+}
+
+/// The outline with its corners numbered. `hot` is the corner that is typed in now; `walls` numbers the sides too.
+priv fn outline_card(mut v: ui.View<Msg>, t: lab_widgets.Look, flat: Vec<math.DVec2>, corners: Vec<math.DVec2>, zones: Vec<lab_core.ExclusionZone>, hot: Option<u64>, walls: bool) {
+    let c = card_view(corners)
+    let at: Vec<(f32, f32)> = [c.at(p) for p in flat]
+    v.stack("card", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), radius: 10.0, clip_children: true }), w: .Fixed(268.0), h: .Fixed(150.0) }) { mut v =>
+        v.canvas_static("shape", ui.Size { w: 268.0, h: 150.0 }) { mut p =>
+            ring_fill(mut p, flat, at, t.tile)
+            ring_lines(mut p, at, t.soft)
+            for z in zones { let ring = zone_ring(z.shape); let spots: Vec<(f32, f32)> = [c.at(q) for q in ring]; ring_fill(mut p, ring, spots, t.accent.with_alpha(0.1)); ring_lines(mut p, spots, t.accent) }
+        }
+        let n = corners.len()
+        for i in 0..n {
+            let q = c.at(corners[i])
+            let lit = hot == .Some(i)
+            let text = "${i + 1}"
+            let r: f32 = if lit { 9.6 } else { 8.0 }
+            v.col("n$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: q.0 - r, top: q.1 - r } }) { mut v =>
+                v.row("chip", ui.Box { style: v.style(ui.Style { bg: .Some(if lit { t.accent } else { t.dock }), radius: r, border_w: 1.0, border: .Some(if lit { t.accent } else { t.panel_border }) }), w: .Fixed(2.0 * r), h: .Fixed(2.0 * r), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", text, 10.0, lab_widgets.SEMIBOLD, if lit { t.on_accent } else { t.soft }) }
+            }
+        }
+        if walls {
+            let left = lab_geom.signed_area(corners) < 0.0
+            for i in 0..n {
+                let d = corners[(i + 1) % n].sub(corners[i]).normalize_or_zero()
+                let out = if left { math.DVec2.new(-d.y, d.x) } else { math.DVec2.new(d.y, -d.x) }
+                let q = c.at(corners[i].add(corners[(i + 1) % n]).scale(0.5).add(out.scale(0.04 * 148.5 / c.k)))
+                v.col("w$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: q.0 - 3.0, top: q.1 - 7.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", "${i + 1}", 10.0, lab_widgets.SEMIBOLD, t.faint) }
+            }
+        }
+    }
+}
+
+/// The table as it would be with what is typed now; `true` when that cannot be.
+fn State.typed_platform(s: State, p: lab_core.Platform) -> (lab_core.Platform, bool) {
+    let same = p.clone()
+    let .Some(d) = s.draft else { return (move same, false) }
+    let .Table(f) = d.edit else { return (move same, false) }
+    try { if lab_core.typed_table(s.project.doc, p.id, f, d.text, s.unit)? is .Some(q) { return (move q, false) }; (move same, false) } catch { lab_core.CommandError { .. } => (move same, true) }
+}
+
+fn State.typed_walls(s: State) -> (lab_core.Room, bool) {
+    let same = s.project.doc.room.clone()
+    let .Some(d) = s.draft else { return (move same, false) }
+    let .Room(f) = d.edit else { return (move same, false) }
+    try { if lab_core.typed_room(s.project.doc.room, f, d.text, s.unit)? is .Some(q) { return (q.0.clone(), false) }; (move same, false) } catch { lab_core.CommandError { .. } => (move same, true) }
+}
+
+/// The corner whose field has the text that is typed now.
+fn State.hot_corner(s: State) -> Option<u64> {
+    let .Some(d) = s.draft else { return .None }
+    match d.edit {
+        .Table(f) => match f { .CornerX(k) | .CornerY(k) | .CornerR(k) => .Some(k), _ => .None }
+        .Room(f) => match f { .CornerX(k) | .CornerY(k) => .Some(k), _ => .None }
+        _ => .None
+    }
+}
+
+priv fn table_field(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: lab_core.Platform, label: str, f: lab_core.TableField) { if p.shows(f, s.unit).is_some() { field_row(s, mut v, label, if f == .Turn { "°" } else { s.unit.name() }, .Table(f), "", t) } }
+
+priv fn room_field(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, label: str, f: lab_core.RoomField) { if s.project.doc.room.shows(f, s.unit).is_some() { field_row(s, mut v, label, s.unit.name(), .Room(f), "", t) } }
+
+/// A choice of one of several; the actions are "id.0", "id.1" and so on.
+priv fn pick_one(mut v: ui.View<Msg>, id: str, t: lab_widgets.Look, names: [str], lines: [str], now: u64, room: f32, compact: bool) {
+    let all: Vec<(str, str)> = [("$id.$i", names[i].clone()) for i in 0..names.len()]
+    lab_widgets.choices(mut v, id, t, all, lines, "$id.$now", (room - 4.0) / names.len().to_f32(), compact, false, false) { x => .Run(x.clone()) }
+}
+
+/// A name of 64 points and its choice.
+priv fn named_choice(mut v: ui.View<Msg>, label: str, id: str, t: lab_widgets.Look, names: [str], now: u64, room: f32, compact: bool) {
+    v.row("row $id", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(64.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", label, 13.0, lab_widgets.REGULAR, t.soft) }
+        pick_one(mut v, id, t, names, [], now, room - 72.0, compact)
+    }
+}
+
+/// The corners in rows with their numbers, X, Y and maybe the radius, and buttons to add and remove them.
+priv fn corner_table(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, n: u64, table: bool, wrong: bool) {
+    let wide: f32 = if table { 76.0 } else { 88.0 }
+    let hot = s.hot_corner()
+    let from = if table { "platform" } else { "room" }
+    v.col("corners", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+            v.row("n", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "#", 11.0, lab_widgets.REGULAR, t.faint) }
+            for c in [("X (${s.unit.name()})", wide), ("Y (${s.unit.name()})", wide), ("R", 48.0f32)] {
+                if c.0 == "R" && !table { continue }
+                v.row(c.0, ui.Box { w: .Fixed(c.1), h: .Fill, align: .Center, justify: .End }) { mut v => lab_widgets.ink_text(mut v, "text", c.0, 11.0, lab_widgets.REGULAR, t.faint) }
+            }
+        }
+        for i in 0..n {
+            let lit = hot == .Some(i)
+            let bad = lit && wrong
+            v.row("c$i", ui.Box { style: v.style(ui.Style { bg: .Some(if bad { t.danger_soft } else { lab_widgets.clear() }), radius: 6.0 }), h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+                v.row("n", ui.Box { style: v.style(ui.Style { bg: .Some(if bad { t.danger } else if lit { t.accent } else { t.control_high }), radius: 9.0 }), w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "${i + 1}", 10.0, lab_widgets.SEMIBOLD, if lit { t.on_accent } else { t.soft }) }
+                edit_field(s, mut v, "x", "Corner ${i + 1} X", if table { .Table(.CornerX(i)) } else { .Room(.CornerX(i)) }, t, .Fixed(wide), 26.0, lab_widgets.body(), "", "")
+                edit_field(s, mut v, "y", "Corner ${i + 1} Y", if table { .Table(.CornerY(i)) } else { .Room(.CornerY(i)) }, t, .Fixed(wide), 26.0, lab_widgets.body(), "", "")
+                if table { edit_field(s, mut v, "r", "Corner ${i + 1} radius", .Table(.CornerR(i)), t, .Fixed(48.0), 26.0, lab_widgets.body(), "", "") }
+                lab_widgets.round_button(mut v, "insert", "plus", "Add a corner after corner ${i + 1}", t, 16.0, 11.0, true, .Run("$from.corner.$i.insert"))
+                if n > 3 { lab_widgets.round_button(mut v, "delete", "minus", "Remove corner ${i + 1}", t, 16.0, 11.0, true, .Run("$from.corner.$i.delete")) }
+            }
+        }
+        v.row("more", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            lab_widgets.pill(mut v, "add", "+ Add corner", t, true, 0, .Run("$from.corner.append"))
+            lab_widgets.pill(mut v, "paste", "Paste…", t, true, 0, .Run("$from.corners.paste"))
+        }
+    }
+}
+
+/// A small field with its name before it, two in a row.
+priv fn cell(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, key: str, label: str, spoken: str, e: Edit, w: f32) {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+        let name: f32 = if label.len() > 1 { 36.0 } else { 34.0 }
+        v.row("label", ui.Box { w: .Fixed(name), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", label, 11.0, lab_widgets.REGULAR, t.soft) }
+        edit_field(s, mut v, "field", spoken, e, t, .Fixed(w - name - 4.0), 26.0, lab_widgets.body(), "", "")
+    }
+}
+
+/// A card with one zone or door: a name with a cross behind it, then its numbers.
+priv fn row_card(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, key: str, sign: str, name: Edit, spoken: str, delete: str, room: f32, body: |mut ui.View<Msg>, f32| -> ()) {
+    v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(t.control.scale_alpha(0.6)), radius: 8.0, border_w: t.line, border: .Some(t.hairline) }), w: .Fixed(room), h: .Hug, gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+            if sign != "" { lab_widgets.icon(mut v, "sign", sign, 14.0, t.accent) }
+            edit_field(s, mut v, "name", "$spoken name", name, t, .Fixed(room - 16.0 - 28.0 - (if sign != "" { 20.0 } else { 0.0 })), 28.0, body_font(), "", "")
+            lab_widgets.round_button(mut v, "delete", "x", "Remove $spoken", t, 22.0, 11.0, true, .Run(delete.clone()))
+        }
+        body(mut v, (room - 24.0) / 2.0)
+    }
+}
+
+priv fn body_font() -> ui.Font { ui.Font.sized(13.0, lab_widgets.REGULAR) }
+
+fn of_table(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, p: lab_core.Platform, w: f32) {
+    let room = w - 32.0
+    let typed = s.typed_platform(p)
+    v.scroll("table ${p.id}", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        v.col("head", ui.Box { h: .Hug }) { mut v =>
+            edit_field(s, mut v, "name", "Name", .Table(.Name), t, .Fill, 28.0, ui.Font.sized(15.0, lab_widgets.SEMIBOLD), "", "")
+            let b = p.outline.bounds()
+            let kind = match p.kind { .OpticalTable => "Optical table", .Breadboard => "Breadboard", .Custom => "Custom plate" }
+            v.row("line", ui.Box { h: .Fixed(14.0), align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", "$kind · ${s.num(b.1.x - b.0.x)} × ${s.long(b.1.y - b.0.y)}", 11.0, lab_widgets.REGULAR, t.soft) }
+        }
+        pick_one(mut v, "platform.kind", t, ["Table", "Breadboard", "Custom"], [], match p.kind { .OpticalTable => 0, .Breadboard => 1, .Custom => 2 }, room, false)
+        v.row("preset", ui.Box { h: .Hug }) { mut v => lab_widgets.pill_w(mut v, "platform.preset", "Preset…", t, true, 0, .Hug, "Change the table to another size or type", .Run("platform.preset")) }
+
+        divider(mut v, "d1", t)
+        section(mut v, "SHAPE", t)
+        let shape: u64 = match p.outline { .Rectangle { .. } => 0, .RoundedRectangle { .. } => 1, .LShape { .. } => 2, .Polygon { .. } => 3 }
+        pick_one(mut v, "platform.outline.kind", t, ["Rect", "Rounded", "L", "Custom"], [], shape, room, false)
+        table_field(s, mut v, t, p, "Width", .Wide)
+        table_field(s, mut v, t, p, "Depth", .Deep)
+        table_field(s, mut v, t, p, "Corner radius", .Radius)
+        table_field(s, mut v, t, p, "Notch width", .NotchWide)
+        table_field(s, mut v, t, p, "Notch depth", .NotchDeep)
+        if p.outline is .LShape { size: _, notch: _, notch_corner } { named_choice(mut v, "Notch", "platform.outline.notch_corner", t, ["BL", "BR", "TR", "TL"], match notch_corner { .XNegYNeg => 0, .XPosYNeg => 1, .XPosYPos => 2, .XNegYPos => 3 }, room, false) }
+        if p.outline is .Polygon(corners) {
+            lab_widgets.wrapped(mut v, "custom note", "Corners are in the platform frame. Switching back to Rect, Rounded or L re-centres the shape.", room, t.faint)
+            corner_table(s, mut v, t, corners.len(), true, typed.1)
+        }
+        v.row("card place", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            let q = typed.0
+            outline_card(mut v, t, (try q.outline.flatten()).ok() ?? q.outline.points(), q.outline.points(), if q.hole_grid is .Some(g) { g.exclusions.clone() } else { [] }, if shape == 3 { s.hot_corner() } else { .None }, false)
+        }
+
+        divider(mut v, "d2", t)
+        section(mut v, "PLACEMENT", t)
+        table_field(s, mut v, t, p, "X", .X)
+        table_field(s, mut v, t, p, "Y", .Y)
+        table_field(s, mut v, t, p, "Rotation", .Turn)
+        table_field(s, mut v, t, p, "Top height", .Top)
+        table_field(s, mut v, t, p, "Thickness", .Thick)
+
+        divider(mut v, "d3", t)
+        section(mut v, "HOLES", t)
+        let kind: u64 = if p.hole_grid is .Some(g) { match g.standard() { .Metric => 1, .Imperial => 2, .Custom => 3 } } else { 0 }
+        pick_one(mut v, "platform.grid.standard", t, ["None", "Metric", "Imperial", "Custom"], ["", "M6 · 25", "¼-20 · 1\"", ""], kind, room, false)
+        if kind == 3 && p.hole_grid is .Some(g) {
+            named_choice(mut v, "Thread", "platform.grid.thread", t, ["M4", "M6", "8-32", "¼-20"], match g.thread { .M4 => 0, .M6 => 1, .Unc8_32 => 2, .Unc1_4_20 => 3 }, room, true)
+            named_choice(mut v, "Origin", "platform.grid.origin", t, ["Auto", "Fixed"], if g.origin == .Auto { 0 } else { 1 }, room, true)
+        }
+        if p.hole_grid is .Some(g) {
+            table_field(s, mut v, t, p, "Pitch X", .PitchX)
+            table_field(s, mut v, t, p, "Pitch Y", .PitchY)
+            table_field(s, mut v, t, p, "Edge margin", .Margin)
+            let off = if g.origin == .Auto { "The origin follows the outline. Choose Custom holes and Fixed to type it." } else { "" }
+            field_row(s, mut v, "Origin X", s.unit.name(), .Table(.OriginX), off, t)
+            field_row(s, mut v, "Origin Y", s.unit.name(), .Table(.OriginY), off, t)
+            lab_widgets.ink_text(mut v, "summary", try { lab_core.compute_holes(p)?.summary() } catch { _ => "" }, 11.0, lab_widgets.REGULAR, t.soft)
+            if g.origin != .Auto && (s.project.doc.nodes.any { n => n.parent == .Platform(p.id) }) { lab_widgets.wrapped(mut v, "grid note", "Grid fixed because parts are placed on this platform", room, t.faint) }
+        }
+        gap(mut v, "g1", 4.0)
+        section(mut v, "EXCLUSION ZONES", t)
+        let zones: Vec<lab_core.ExclusionZone> = if p.hole_grid is .Some(g) { g.exclusions.clone() } else { [] }
+        for k in 0..zones.len() {
+            let round = zones[k].shape is .Circle { .. }
+            row_card(s, mut v, t, "zone $k", if round { "circle" } else { "square" }, .Table(.ZoneName(k)), "Zone ${k + 1}", "platform.zone.$k.delete", room) { mut v, w =>
+                v.row("at", ui.Box { h: .Hug, gap: 8.0 }) { mut v => cell(s, mut v, t, "x", "X", "Zone ${k + 1} X", .Table(.ZoneX(k)), w); cell(s, mut v, t, "y", "Y", "Zone ${k + 1} Y", .Table(.ZoneY(k)), w) }
+                v.row("size", ui.Box { h: .Hug, gap: 8.0 }) { mut v => if round { cell(s, mut v, t, "r", "R", "Zone ${k + 1} radius", .Table(.ZoneR(k)), w) } else { cell(s, mut v, t, "w", "W", "Zone ${k + 1} width", .Table(.ZoneW(k)), w); cell(s, mut v, t, "h", "H", "Zone ${k + 1} height", .Table(.ZoneH(k)), w) } }
+            }
+        }
+        if zones.len() == 0 { lab_widgets.ink_text(mut v, "zones", "No exclusion zones", 11.0, lab_widgets.REGULAR, t.faint) }
+        v.row("add zone", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            lab_widgets.pill(mut v, "rect", "+ Rectangle", t, kind != 0, 0, .Run("platform.zone.new_rect"))
+            lab_widgets.pill(mut v, "round", "+ Circle", t, kind != 0, 0, .Run("platform.zone.new_circle"))
+        }
+
+        divider(mut v, "d4", t)
+        section(mut v, "SUPPORT", t)
+        pick_one(mut v, "platform.support", t, ["Legs", "Isolators", "None", "On platform"], [], match p.support { .Legs { .. } => 0, .Isolators { .. } => 1, .Fixed => 2, .OnPlatform { .. } => 3 }, room, false)
+        let leg = if p.support is .Isolators { .. } { "Isolator" } else { "Leg" }
+        table_field(s, mut v, t, p, "$leg size", .LegSize)
+        table_field(s, mut v, t, p, "$leg inset", .LegInset)
+        if p.support is .OnPlatform { parent, standoff: _ } {
+            v.row("on", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "On platform", 13.0, lab_widgets.REGULAR, t.soft) }
+            for q in s.project.doc.platforms {
+                if q.id == p.id { continue }
+                let now = q.id == parent
+                v.row("base ${q.id}", ui.Box { style: v.style(ui.Style { bg: .Some(if now { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if now { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(room), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, q.name, body_font(), room - 16.0), 13.0, if now { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }, if now { t.accent_text } else { t.text }) }
+                v.describe_label(q.name)
+                lab_widgets.act(mut v, true, now, "", .Run("platform.support.on.${q.id}"))
+            }
+            table_field(s, mut v, t, p, "Standoff", .Standoff)
+        }
+        named_choice(mut v, "Surface", "platform.surface", t, ["Stainless", "Black"], if p.surface == .Stainless { 0 } else { 1 }, room, true)
+        let outside = lab_core.parts_outside(s.project.doc, typed.0)
+        if outside > 0 { lab_widgets.wrapped(mut v, "warning", "Warning: ${if outside == 1 { "1 part lies" } else { "$outside parts lie" }} outside the outline", room, t.warning) }
+
+        divider(mut v, "d5", t)
+        let on: u64 = 0
+        for n in s.project.doc.nodes { if s.project.doc.root_platform(n.id) == .Some(p.id) { on += 1 } }
+        v.row("end", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            action_pill(s, mut v, if s.veil.plate != 0 { "Show All" } else { "Isolate" }, t, "view.isolate", 0, .Hug)
+            action_pill(s, mut v, "Delete platform", t, "platform.delete", 2, .Hug)
+        }
+        if on > 0 { lab_widgets.ink_text(mut v, "also", if on == 1 { "Also removes 1 part" } else { "Also removes $on parts" }, 11.0, lab_widgets.REGULAR, t.faint) }
+    }
+}
+
+/// "Wall 2 · East · 5.00 m".
+pub fn State.wall_name(s: State, w: u64) -> str {
+    let r = s.project.doc.room
+    "Wall ${w + 1} · ${r.wall_compass(w)} · ${if s.unit == .Millimetre { "${std.text.fmt_f64_fixed(r.wall_length(w) / 1000.0, 2)} m" } else { s.long(r.wall_length(w)) }}"
+}
+
+/// Size, area, doors and windows of the room in one line.
+pub fn room_line(r: lab_core.Room) -> str {
+    let b = lab_geom.bounds(r.outline)
+    let size = b.1.sub(b.0).scale(0.001)
+    let windows: u64 = 0
+    for o in r.openings { if o.sill > 1e-6 { windows += 1 } }
+    let doors = r.openings.len() - windows
+    let out: Vec<str> = ["${std.text.fmt_f64_fixed(size.x, 2)} × ${std.text.fmt_f64_fixed(size.y, 2)} m", "${std.text.fmt_f64_fixed(lab_geom.signed_area(r.outline).abs() / 1e6, 1)} m²"]
+    if doors > 0 { out.push(if doors == 1 { "1 door" } else { "$doors doors" }) }
+    if windows > 0 { out.push(if windows == 1 { "1 window" } else { "$windows windows" }) }
+    std.text.join(out, " · ")
+}
+
+fn of_room(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let room = w - 32.0
+    let r = s.project.doc.room
+    let typed = s.typed_walls()
+    v.scroll("the room", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Room", 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "line", room_line(r), 11.0, lab_widgets.REGULAR, t.soft)
+
+        divider(mut v, "d1", t)
+        section(mut v, "SIZE", t)
+        room_field(s, mut v, t, "Width", .Wide)
+        room_field(s, mut v, t, "Depth", .Deep)
+        room_field(s, mut v, t, "Height", .High)
+        room_field(s, mut v, t, "Wall thickness", .Thick)
+        let box = r.rectangle().is_some()
+        v.row("shape", ui.Box { h: .Hug }) { mut v => lab_widgets.pill(mut v, "make", if box { "Make L-shape" } else { "Make rectangle" }, t, true, 0, .Run(if box { "room.make_l" } else { "room.make_rect" })) }
+
+        divider(mut v, "d2", t)
+        section(mut v, "OUTLINE", t)
+        v.row("card place", ui.Box { h: .Hug, justify: .Center }) { mut v => outline_card(mut v, t, typed.0.outline.clone(), typed.0.outline.clone(), [], s.hot_corner(), true) }
+        corner_table(s, mut v, t, r.outline.len(), false, typed.1)
+
+        divider(mut v, "d3", t)
+        section(mut v, "DOORS & WINDOWS", t)
+        for o in r.openings {
+            let id = o.id
+            row_card(s, mut v, t, "door $id", "", .Room(.DoorName(id)), o.name, "room.door.$id.delete", room) { mut v, w =>
+                v.row("wall", ui.Box { h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    v.row("label", ui.Box { w: .Fixed(36.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "Wall", 11.0, lab_widgets.REGULAR, t.soft) }
+                    let wide = 2.0 * w + 8.0 - 40.0
+                    v.row("list", ui.Box { style: v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.control_hover), radius: 6.0, border_w: t.line, border: .Some(t.field_border) }), w: .Fixed(wide), h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, s.wall_name(o.wall), body_font(), wide - 34.0), 13.0, lab_widgets.REGULAR, t.text)
+                        v.spacer("free", .Fill, .Fixed(1.0))
+                        lab_widgets.icon(mut v, "sign", "chevron-down", 14.0, t.faint)
+                    }
+                    v.describe_label("${o.name} wall")
+                    lab_widgets.act(mut v, true, false, s.wall_name(o.wall), .Run("room.door.$id.wall"))
+                }
+                v.row("a", ui.Box { h: .Hug, gap: 8.0 }) { mut v => cell(s, mut v, t, "offset", "Offset", "${o.name} offset", .Room(.DoorOffset(id)), w); cell(s, mut v, t, "width", "Width", "${o.name} width", .Room(.DoorWide(id)), w) }
+                v.row("b", ui.Box { h: .Hug, gap: 8.0 }) { mut v => cell(s, mut v, t, "height", "Height", "${o.name} height", .Room(.DoorHigh(id)), w); cell(s, mut v, t, "sill", "Sill", "${o.name} sill", .Room(.DoorSill(id)), w) }
+            }
+        }
+        if r.openings.len() == 0 { lab_widgets.ink_text(mut v, "no doors", "No doors or windows", 11.0, lab_widgets.REGULAR, t.faint) }
+        v.row("add door", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            lab_widgets.pill(mut v, "door", "+ Door", t, true, 0, .Run("room.door.add"))
+            lab_widgets.pill(mut v, "window", "+ Window", t, true, 0, .Run("room.window.add"))
+        }
+
+        divider(mut v, "d4", t)
+        section(mut v, "VIEW", t)
+        named_choice(mut v, "Show walls", "set.walls", t, ["Auto", "Always", "Hidden"], if s.veil.no_walls || s.veil.walls == .Hidden { 2 } else if s.veil.walls == .Always { 1 } else { 0 }, room, true)
+    }
+}
+
+/// The presets as rows of their menu: group, id, name and hint. Those of the unit in use come first.
+pub fn preset_rows(unit: lab_core.LengthUnit, change: bool) -> Vec<(str, str, str, str)> {
+    let all: Vec<Vec<(str, str, str, str)>> = [[], [], []]
+    for p in lab_core.presets() {
+        let inch = p.grid == .Imperial
+        let own = p.kind == .Custom
+        let kind = if p.kind == .OpticalTable { "Optical tables" } else if p.surface == .Stainless { "Steel breadboards" } else { "Breadboards" }
+        let name = if own { "Custom" } else { "$kind (${if inch { "imperial" } else { "metric" }})" }
+        let k: u64 = if own { 2 } else if inch == (unit == .Inch) { 0 } else { 1 }
+        all[k].push((name.clone(), p.id.clone(), p.label.clone(), p.hint.clone()))
+        // The raised board stands on the selected table, so it is not a size for a table that is there.
+        if p.id == "bb-m-300x300" && !change { all[k].push((name, "raised-bb", "Raised breadboard", "300 × 300 mm on 100 mm standoffs, on the selected platform")) }
+    }
+    let out: Vec<(str, str, str, str)> = []
+    for list in all { for r in list { out.push(r.clone()) } }
+    move out
+}
+
+/// The menu of the ready-made tables: `change` applies one to the selected table, else it is added.
+pub fn preset_menu(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Presets { x, y, change } = s.layer else { return }
+    let rows = preset_rows(s.unit, change)
+    let h: f32 = (s.window_h - 60.0).min(440.0)
+    let left = x.min(s.window_w - 284.0).max(4.0)
+    let top = y.min(s.window_h - h - 4.0).max(4.0)
+    v.stack("preset layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(lab_widgets.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left, top } }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.sheet), radius: 10.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35, clip_children: true })
+            v.col("menu", ui.Box { style: st, w: .Fixed(280.0), h: .Fixed(h) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                v.scroll("rows", ui.Box { w: .Fixed(280.0), h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                    v.row("title", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", if change { "Apply a preset size" } else { "Add a table or breadboard" }, 13.0, lab_widgets.SEMIBOLD, t.text) }
+                    for i in 0..rows.len() {
+                        let r = rows[i]
+                        if i == 0 || rows[i - 1].0 != r.0 { v.row("group $i", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => lab_widgets.spaced(mut v, "text", r.0, t.faint) } }
+                        let ready = r.1 != "raised-bb" || s.table() != 0
+                        let st = v.style(ui.Style { hover_bg: if ready { .Some(t.accent_soft) } else { .None }, radius: 5.0 })
+                        v.col(r.1, ui.Box { style: st, w: .Fixed(268.0), h: .Fixed(40.0), justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            lab_widgets.ink_text(mut v, "label", r.2, 13.0, lab_widgets.REGULAR, if ready { t.text } else { t.faint })
+                            lab_widgets.ink_text(mut v, "hint", lab_widgets.cut(mut v, r.3, lab_widgets.caption(), 246.0), 11.0, lab_widgets.REGULAR, t.faint)
+                        }
+                        v.describe_label(r.2)
+                        lab_widgets.act(mut v, ready, false, r.3, .Run(if change { "platform.preset.${r.1}" } else { "platform.add.${r.1}" }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Corners from the clipboard, shown before they are used.
+pub fn paste_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let .Paste { room } = s.layer else { return }
+    sheet(mut v, t, 440.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", if room { "Paste room corners" } else { "Paste platform corners" }, 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.wrapped(mut v, "how", lab_system.keys("One corner per line: x, y[, r] — or tab-separated, in the current units. Copy the lines, then paste them here with Ctrl+V."), 396.0, t.soft)
+        v.scroll("text", ui.Box { style: v.style(ui.Style { bg: .Some(t.field), radius: 6.0, border_w: t.line, border: .Some(if s.pasted_why != "" { t.danger } else { t.field_border }) }), w: .Fixed(398.0), h: .Fixed(200.0), pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            if s.pasted == "" { lab_widgets.ink_text(mut v, "none", "The clipboard has no text.", 13.0, lab_widgets.REGULAR, t.faint) }
+            let lines = std.text.split(s.pasted.replace("\r", ""), "\n")
+            for i in 0..least(lines.len(), 500) { lab_widgets.ink_text(mut v, "l$i", lines[i].replace("\t", "    "), 13.0, lab_widgets.REGULAR, t.text) }
+        }
+        if s.pasted_why != "" { lab_widgets.wrapped(mut v, "why", s.pasted_why, 396.0, t.danger) }
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            lab_widgets.pill(mut v, "again", "Paste", t, true, 0, .Run("set.paste.again"))
+            lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Dismiss)
+            lab_widgets.pill(mut v, "apply", "Apply", t, s.pasted.trim() != "", 1, .Run("set.paste.apply"))
+        }
+        v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Run("set.paste.again"))
+        v.key(.Enter, ui.Mods {}, .Run("set.paste.apply"))
+        v.key(.Enter, ui.Mods { cmd: true }, .Run("set.paste.apply"))
+    }
+}

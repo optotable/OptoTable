@@ -1,0 +1,1015 @@
+{
+  "schema_version": 3,
+  "name": "Demo — Rb-87 beam path",
+  "room": {
+    "outline": [
+      [
+        -3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        2500.0
+      ],
+      [
+        -3000.0,
+        2500.0
+      ]
+    ],
+    "wall_height": 3000.0,
+    "wall_thickness": 150.0,
+    "openings": []
+  },
+  "platforms": [
+    {
+      "id": 1,
+      "name": "Table A",
+      "kind": "OpticalTable",
+      "surface": "Stainless",
+      "outline": {
+        "Rectangle": {
+          "size": [
+            1200.0,
+            900.0
+          ]
+        }
+      },
+      "thickness": 210.0,
+      "top_height": 800.0,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "rotation_z": 0.0,
+      "hole_grid": {
+        "pitch": [
+          25.0,
+          25.0
+        ],
+        "thread": "M6",
+        "margin": 12.5,
+        "origin": "Auto",
+        "exclusions": []
+      },
+      "support": {
+        "Legs": {
+          "size": 120.0,
+          "inset": 120.0
+        }
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": 2,
+      "name": "Laser (ECDL, 780 nm)",
+      "part": "generic:laser-head",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -437.5,
+        -237.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            58,
+            64,
+            74
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 3,
+      "name": "M1 · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        -237.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.9238795325112867,
+        -0.3826834323650897
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 4,
+      "name": "M1 · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        -237.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 5,
+      "name": "M1 · post",
+      "part": "generic:post-12.7-36",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        -237.5,
+        38.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 36.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 6,
+      "name": "M1 · mount",
+      "part": "generic:kinematic-mount-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -130.7824855787278,
+        -244.2175144212722,
+        75.0
+      ],
+      "rotation": [
+        -0.6532814824381883,
+        0.27059805007309856,
+        0.6532814824381883,
+        0.27059805007309856
+      ],
+      "shape": {
+        "Box": {
+          "size": [
+            38.0,
+            38.0,
+            13.0
+          ]
+        }
+      },
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 7,
+      "name": "M1",
+      "part": "generic:mirror-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        -237.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.3826834323650898,
+        0.9238795325112867
+      ],
+      "shape": "Part",
+      "finish": "Mirror",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 8,
+      "name": "M2 · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        162.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.3826834323650898,
+        0.9238795325112867
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 9,
+      "name": "M2 · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        162.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 10,
+      "name": "M2 · post",
+      "part": "generic:post-12.7-36",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        162.5,
+        38.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 36.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 11,
+      "name": "M2 · mount",
+      "part": "generic:kinematic-mount-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -144.2175144212722,
+        169.2175144212722,
+        75.0
+      ],
+      "rotation": [
+        0.2705980500730985,
+        0.6532814824381883,
+        -0.2705980500730985,
+        0.6532814824381883
+      ],
+      "shape": {
+        "Box": {
+          "size": [
+            38.0,
+            38.0,
+            13.0
+          ]
+        }
+      },
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 12,
+      "name": "M2",
+      "part": "generic:mirror-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -137.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.9238795325112867,
+        0.38268343236508984
+      ],
+      "shape": "Part",
+      "finish": "Mirror",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 13,
+      "name": "L1 (f = 100 mm) · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        62.5,
+        162.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        1.0,
+        6.123233995736766e-17
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 14,
+      "name": "L1 (f = 100 mm) · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        62.5,
+        162.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 15,
+      "name": "L1 (f = 100 mm) · post",
+      "part": "generic:post-12.7-36",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        62.5,
+        162.5,
+        38.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 36.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 16,
+      "name": "L1 (f = 100 mm) · mount",
+      "part": "generic:ring-mount-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        62.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.7071067811865476,
+        0.0,
+        0.7071067811865476
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 19.0,
+          "length": 8.0
+        }
+      },
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 17,
+      "name": "L1 (f = 100 mm)",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        62.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 18,
+      "name": "HWP · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        162.5,
+        162.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        1.0,
+        6.123233995736766e-17
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 19,
+      "name": "HWP · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        162.5,
+        162.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 20,
+      "name": "HWP · post",
+      "part": "generic:post-12.7-33",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        162.5,
+        162.5,
+        36.5
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 33.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 21,
+      "name": "HWP · mount",
+      "part": "generic:ring-mount-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        162.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.7071067811865476,
+        0.0,
+        0.7071067811865476
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 22.0,
+          "length": 14.0
+        }
+      },
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 22,
+      "name": "HWP",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        162.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {
+        "wp_angle_deg": 22.5
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 23,
+      "name": "PBS · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        162.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 24,
+      "name": "PBS · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        162.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 25,
+      "name": "PBS · post",
+      "part": "generic:post-12.7-37",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        162.5,
+        38.65
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 37.3
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 26,
+      "name": "PBS · platform",
+      "part": "generic:prism-platform",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        162.5,
+        59.8
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Box": {
+          "size": [
+            30.0,
+            30.0,
+            5.0
+          ]
+        }
+      },
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 27,
+      "name": "PBS",
+      "part": "generic:pbs-cube-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        162.5,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "Glass",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 28,
+      "name": "D1 (transmitted) · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        462.5,
+        162.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 29,
+      "name": "D1 (transmitted) · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        462.5,
+        162.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 30,
+      "name": "D1 (transmitted) · post",
+      "part": "generic:post-12.7-30",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        462.5,
+        162.5,
+        35.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 30.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 31,
+      "name": "D1 (transmitted)",
+      "part": "thorlabs:PDA36A/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        462.5,
+        162.5,
+        50.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 32,
+      "name": "D2 (reflected) · base",
+      "part": "thorlabs:BA1/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        -137.5,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        1.0,
+        6.123233995736766e-17
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 33,
+      "name": "D2 (reflected) · post holder",
+      "part": "thorlabs:PH40/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        -137.5,
+        10.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": "Part",
+      "finish": "AnodizedBlack",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 34,
+      "name": "D2 (reflected) · post",
+      "part": "generic:post-12.7-30",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        -137.5,
+        35.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "shape": {
+        "Cylinder": {
+          "radius": 6.35,
+          "length": 30.0
+        }
+      },
+      "finish": "Stainless",
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 35,
+      "name": "D2 (reflected)",
+      "part": "thorlabs:PDA36A/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        262.5,
+        -137.5,
+        50.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -1.0,
+        6.123233995736766e-17
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    }
+  ],
+  "groups": [],
+  "next_id": 36
+}

@@ -1,0 +1,271 @@
+/// The 2D Diagram workspace: what its buttons, keys and the pointer do. `lab_draw.Editor` has the rules; here every
+/// finished change becomes one undo step of the project, and the selection is shared with the 3D view.
+namespace lab_app
+
+/// What the pointer does on the page.
+@derive(Copy)
+pub enum PaperStep { Down(ui.Button), Move, Up, Wheel(f64), Cancel, Over(u64) }
+
+/// The fields that belong to the page.
+@derive(Copy, Eq)
+pub enum PageField { Label, Text, Color, Angle, Size, Nm, D1, D2, Focus, FocusD, Name, PrintScale }
+
+priv fn PageField.verb(f: PageField) -> str {
+    match f {
+        .Label => "label", .Text => "note-text", .Color => "note-style:color", .Angle => "rot", .Size => "note-style:size", .Nm => "note-style:nm", .D1 => "note-style:d1", .D2 => "note-style:d2"
+        .Focus => "note-style:focus", .FocusD => "note-style:focus-d", .Name => "page:rename", .PrintScale => "page:scale"
+    }
+}
+
+/// The saved text of a field of the page.
+pub fn State.page_text(s: State, f: PageField) -> str {
+    let e = s.ed.draft.clone()
+    if f == .Name { return if e.shown() is .Some(p) { p.name.clone() } else { "Page 1" } }
+    if f == .PrintScale { return if e.shown() is .Some(p) && p.scale > 0.0 { lab_draw.plain(p.scale) } else { "" } }
+    if f == .Label { return if e.part(s.ed.part()) is .Some(p) { p.label.clone() } else { "" } }
+    let .Some(i) = s.ed.note() else { return "" }
+    let .Some(n) = e.notes.get_view(i) else { return "" }
+    match f {
+        .Text => n.text.clone(), .Color => n.color.clone(), .Angle => tidy(n.rotation), .Size => tidy(n.size), .Nm => tidy(n.wavelength), .D1 => tidy(n.d1), .D2 => tidy(n.d2)
+        .Focus => if n.focus is .Some(x) { tidy(x * 100.0) } else { "" }
+        .FocusD => tidy(n.focus_d)
+        _ => ""
+    }
+}
+
+/// A number for a field: at most two decimals.
+fn tidy(x: f64) -> str { lab_core.format_decimal(x, 2) }
+
+/// The typed text of a field of the page.
+fn State.page_type(mut s: State, f: PageField, text: str) { let _ = s.page_run("${f.verb()}:$text") }
+
+/// Whether a button of the page can be clicked now.
+pub fn page_can(s: State, id: str) -> bool {
+    let n = s.ed.sel.len()
+    match id {
+        "group" => n > 1 && !s.ed.is_group()
+        "ungroup" => s.ed.in_group()
+        "delete" => n > 0
+        "hide" | "back3d" => s.ed.parts().len() > 0
+        "note-copy" => s.ed.notes().len() > 0
+        "edit-label" => n == 1
+        "rotate:90" | "flip" => n > 1 || s.ed.part() != 0 || (if s.ed.note() is .Some(i) { s.ed.draft.notes[i].is_symbol() } else { false })
+        "page:delete" => s.ed.draft.pages.len() > 1
+        "symbol:Auto" | "symbol:None" => s.ed.part() != 0
+        _ => true
+    }
+}
+
+/// The action of the page that a button of the ribbon or of the Edit menu stands for; "" for none.
+pub fn page_action(s: State, id: str) -> str {
+    if id.starts_with("2d:") { return id[3..].clone() }
+    if s.shown == .Diagram {
+        match id {
+            "edit.group" => return "group"
+            "edit.ungroup" => return "ungroup"
+            "selection.delete" => return "delete"
+            // A copy of a part is one more part of the 3D layout.
+            "edit.duplicate" => return if s.ed.notes().len() > 0 { "note-copy" } else { "" }
+            "file.export_svg" => return "export"
+            _ => {}
+        }
+    }
+    if !id.starts_with("diagram.") { return "" }
+    let what = id[8..].clone()
+    match what {
+        "rotate" => "rotate:90"
+        "reset_all" => "reset-all"
+        "label" => "edit-label"
+        "toggle.outline" => if s.ed.draft.symbols { "mode:outline" } else { "mode:symbols" }
+        "toggle.bw" => "bw"
+        "palette" | "check" => ""
+        _ => if what.starts_with("toggle.") { what[7..].clone() } else if what.starts_with("tool.") { "tool:${what[5..]}" } else if what.starts_with("page.") { "page:${what[5..]}" } else { move what }
+    }
+}
+
+/// "node.symbols" opens the list of 2D symbols for the selected part, "node.symbol2d.<name>" takes one.
+fn State.symbol_button(mut s: State, id: str) {
+    let .Some(n) = s.project.doc.node(s.selected()) else { return }
+    let now = n.symbol_2d.clone()
+    if id == "node.symbols" {
+        // Under the button; with the keyboard at the top of the side where the properties are.
+        let side = s.side_of("properties")
+        let x = if s.spot.x > s.areas().left + 8.0 || side == 0 { s.spot.x } else if side == 2 { s.window_w - 192.0 } else { s.window_w / 2.0 }
+        s.open_layer(.Symbols { x, y: s.spot.y + 2.0 })
+        let row = "node.symbol2d.${lab_agent.choice_name(s.all, now)}"
+        if layer_rows(s).find_index({ r => r == row }) is .Some(i) { s.menu.highlighted = .Some(i.to_u32()); s.slid[4] = i.to_f32() * 28.0; s.slide_symbols() }
+        return
+    }
+    let name = id[14..].clone()
+    let want: Option<str> = if name == "Auto" { .None } else if name == "None" { .Some("none") } else if s.all.find_index({ y => y.name == name }) is .Some(i) { .Some(s.all[i].id.clone()) } else { return }
+    if want != now { let _ = s.edit_as(.SetSymbol2d { id: s.selected(), symbol: move want }, "Set 2D symbol") }
+}
+
+/// Runs one action of the page. True when a text field of the panel wants the keyboard.
+pub fn State.page_run(mut s: State, action: str) -> bool {
+    if s.shown != .Diagram { show(mut s, .Diagram) }
+    s.page_ready()
+    // Showing a part whose symbol is "None" gives it its automatic symbol back.
+    let what = if (action == "hide" || action == "delete") && s.ed.part() != 0 && s.sheet.is_none(s.ed.part()) { "symbol:Auto" } else { action.clone() }
+    if what == "edit-label" { show_tab(mut s, "diagram"); return s.ed.sel.len() == 1 }
+    if what == "palette-add" || what == "palette-change" {
+        s.palette_change = what == "palette-change"
+        if s.palette_change && s.ed.tool != "" { let _ = s.page_run("select-id:") }
+        return false
+    }
+    if what.starts_with("symbol:") {
+        // The symbol belongs to the part, so this is an edit of the part.
+        let id = s.ed.part()
+        if id == 0 { return false }
+        let want: Option<str> = if what == "symbol:Auto" { .None } else if what == "symbol:None" { .Some("none") } else { .Some(what[7..].clone()) }
+        if s.project.doc.node(id) is .Some(n) && n.symbol_2d == want { return false }
+        s.edit(.SetSymbol2d { id, symbol: move want })
+        return false
+    }
+    let changed = s.ed.action(s.sheet, s.all, what)
+    s.repage()
+    if changed { s.page_commit() }
+    s.page_sync()
+    false
+}
+
+/// Keeps the page in the project when it differs: one undo step. Nothing else depends on it, so nothing else is
+/// made new.
+fn State.page_commit(mut s: State) {
+    let now = s.ed.settings()
+    if now == s.page_saved { return }
+    try {
+        let _ = s.history.execute_labeled(mut s.project.doc, lab_core.set_drawing(now), "Edit diagram")?
+        s.page_saved = move now
+        s.message = "Edit diagram"
+    } catch { lab_core.CommandError { text } => s.trouble(text) }
+}
+
+/// Parts selected on the page are selected in the app as well. A click on empty paper clears both; a selected note
+/// changes nothing there.
+fn State.page_sync(mut s: State) {
+    let parts = s.ed.parts()
+    if parts.len() == 0 && s.ed.notes().len() > 0 { return }
+    if parts == s.picked.nodes() && (parts.len() > 0 || s.picked.first.is_none()) { return }
+    s.picked = lab_core.Selection.of_nodes(parts).kept(s.project.doc)
+}
+
+/// Takes over the settings of the project after an edit, an undo or a change in 3D, and the part selected there.
+fn State.page_reload(mut s: State) {
+    if s.ed.dragging() { return }
+    follow_page(mut s.ed, s.sheet, s.project.doc.drawing(), s.picked.nodes(), s.selected())
+    // The editor leaves out what belongs to parts that are gone; that is no change of the user.
+    s.page_saved = s.ed.settings()
+}
+
+/// Selects on the page what is selected in the app, unless something drawn is selected there.
+fn State.page_follow(mut s: State) {
+    let id = s.selected()
+    if id != 0 && s.ed.notes().len() == 0 && !s.ed.has(.Part(id)) { s.ed.select_parts(s.sheet, s.picked.nodes()) }
+}
+
+/// Makes the page that waited, before something shows or uses it. One that is being made beside the window is not taken.
+fn State.page_ready(mut s: State) {
+    if !s.page_due { return }
+    s.page_due = false
+    s.page_seen = s.page_want
+    s.sheet = s.page_sheet()
+    s.page_reload()
+    s.repage()
+}
+
+/// Draws the 2D page again, with the same beams and parts.
+pub fn State.repage(mut s: State) {
+    let a = s.areas()
+    s.ed.aspect = (a.page_w / a.page_h).to_f64()
+    s.rev += 1
+    if s.page_due { s.page_want += 1; return }
+    s.ed.draw(s.sheet, s.all)
+    if s.shown == .Diagram && !s.ed.dragging() { s.page_issues = s.ed.checks(s.sheet) }
+}
+
+/// One step of the pointer on the page: its place in points of the canvas, and where the canvas lies in the window.
+/// True when a new text wants to be typed.
+fn State.paper_step(mut s: State, step: PaperStep, x: f64, y: f64, mods: ui.Mods, left: f32, top: f32) -> bool {
+    if !(step is .Over(_) || step is .Move) { s.page_ready() }
+    let a = s.areas()
+    let w = a.page_w.to_f64()
+    let h = a.page_h.to_f64()
+    s.ed.ctrl = mods.cmd
+    s.ed.shift = mods.shift
+    match step {
+        .Down(button) => {
+            s.tip = .None
+            if s.ed.busy() { return false }
+            s.by = button
+            s.grip = .Some((x, y))
+            if button != .Left { s.ed.pan_down(x, y, w, h) } else if s.ed.down(s.sheet, s.all, x, y, w, h) { s.repage() }
+        }
+        .Move => if s.ed.busy() { if s.ed.move_to(x, y, w, h) { s.repage() } }
+        .Up => {
+            if s.grip.is_none() { return false }
+            s.grip = .None
+            if s.by == .Right {
+                if s.ed.menu_at(s.sheet, s.all, x, y, w, h) { s.repage(); s.page_sync(); s.open_layer(.Paper { x: left + x.to_f32(), y: top + y.to_f32() }) }
+                return false
+            }
+            let changed = s.ed.up(s.sheet, s.all, x, y, w, h)
+            // The check waited for the end of the drag.
+            if changed { s.repage() }
+            s.page_commit()
+            s.page_sync()
+            let new = s.ed.new_text
+            s.ed.new_text = false
+            // A new text is typed over at once.
+            if new { show_tab(mut s, "diagram"); s.draft = .Some(Draft { edit: .Page(.Text), text: "", fresh: true }) }
+            return new
+        }
+        .Wheel(notches) => if s.ed.wheel(notches, x, y, w, h) { s.repage() }
+        .Cancel => { s.grip = .None; if s.ed.busy() { s.ed.let_go(); s.ed.reload(s.sheet, s.page_saved.clone()); s.repage() } }
+        .Over(on) => s.on_page = on
+    }
+    false
+}
+
+/// For the clock: the first thing that is drawn on the page goes round, held by the pointer.
+pub fn State.page_round(mut s: State, n: u64) {
+    let a = s.areas()
+    if !s.ed.busy() {
+        if s.ed.draft.notes.len() == 0 { return }
+        let _ = s.page_run("select-note:0")
+        let q = s.ed.on_canvas(s.ed.draft.notes[0].a().lerp(s.ed.draft.notes[0].b(), 0.5), a.page_w.to_f64(), a.page_h.to_f64())
+        s.grip = .Some((q.x, q.y))
+        let _ = s.paper_step(.Down(.Left), q.x, q.y, ui.Mods {}, 0.0, 0.0)
+    }
+    let t = std.f64.sin_cos(n.to_f64() * 0.1)
+    let _ = s.paper_step(.Move, a.page_w.to_f64() * (0.5 + 0.2 * t.1), a.page_h.to_f64() * (0.5 + 0.2 * t.0), ui.Mods {}, 0.0, 0.0)
+}
+
+/// How the pointer looks over the page: a crosshair with a tool in the hand, and arrows while the page is pulled.
+pub fn page_pointer(s: State) -> lab_frame.Pointer {
+    if s.shown != .Diagram || s.layer != .None { .Usual } else if s.ed.pan.is_some() { .Move } else if s.ed.tool != "" && s.on_page != 0 { .Cross } else { .Usual }
+}
+
+/// The page as a file: only as large as the drawing, or the area of the page.
+pub fn State.page_file(s: State) -> str { s.sheet.render(s.all, s.ed.settings(), lab_draw.PageOptions {}).svg.clone() }
+
+/// The page for the screen, with its dashes as pieces and its texts as outlines.
+pub fn State.page_picture(mut s: State) -> str { s.drawable(s.ed.page.svg.clone()) }
+
+/// The place of the text field of what is selected, for the keyboard.
+pub fn State.page_field(s: State) -> ui.Id {
+    let side = s.side_of("diagram")
+    let middle = ui.key("root").child("window").child("middle")
+    let dock = if side == 1 { middle.child("centre").child("bottom") } else { middle.child(if side == 0 { "left" } else { "right" }) }
+    dock.child("panel").child("page").child("line Text").child(if s.ed.note().is_some() { "note text" } else { "label text" }).child("field")
+}
+
+/// The keys of the page. The other single keys belong to the 3D view.
+fn page_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    for k in [(ui.KeyIn.Delete, "delete"), (.Backspace, "delete"), (.F { n: 2 }, "edit-label"), (.Char { ch: 'r' }, "rotate:90"), (.Char { ch: 'f' }, "flip")] { bind(mut v, k.0, none, "2d:${k.1}") }
+    bind(mut v, .Char { ch: 'r' }, shift, "2d:rotate:-90")
+    bind(mut v, .Char { ch: 'a' }, ui.Mods { cmd: true }, "2d:select-all")
+    for k in [(ui.KeyIn.Left, "-1,0", "-10,0"), (.Right, "1,0", "10,0"), (.Up, "0,-1", "0,-10"), (.Down, "0,1", "0,10")] { v.key(k.0, none, .Run("2d:move:${k.1}")); v.key(k.0, shift, .Run("2d:move:${k.2}")) }
+}

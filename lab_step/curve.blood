@@ -1,0 +1,423 @@
+/// Curves: a point and a direction for a parameter, the nearest parameter for a point, and where to
+/// put corners so that straight pieces stay close enough. Lengths are millimetres.
+namespace lab_step
+
+/// How far triangles may be from the true shape: a distance in mm and an angle in radians.
+@derive(Copy, Eq)
+pub struct Fine { gap: f64 = 0.05, turn: f64 = 0.1 }
+
+priv const TAU: f64 = 6.283185307179586
+
+@derive(Copy)
+struct Frame { at: math.DVec3, x: math.DVec3, y: math.DVec3, z: math.DVec3 }
+
+/// A frame from its middle, its main axis and a direction that is roughly its x axis.
+fn Frame.of(at: math.DVec3, z: math.DVec3, x: math.DVec3) -> Frame {
+    let k = z.normalize_or_zero()
+    if k.length_sq() < 0.5 { k = math.DVec3.new(0.0, 0.0, 1.0) }
+    let i = x.sub(k.scale(x.dot(k))).normalize_or_zero()
+    if i.length_sq() < 0.5 {
+        let other = if k.x.abs() < 0.9 { math.DVec3.new(1.0, 0.0, 0.0) } else { math.DVec3.new(0.0, 1.0, 0.0) }
+        i = other.sub(k.scale(other.dot(k))).normalize_or_zero()
+    }
+    Frame { at, x: i, y: k.cross(i), z: k }
+}
+@inline
+fn Frame.put(f: Frame, x: f64, y: f64, z: f64) -> math.DVec3 { f.at.add(f.x.scale(x)).add(f.y.scale(y)).add(f.z.scale(z)) }
+@inline
+fn Frame.local(f: Frame, p: math.DVec3) -> math.DVec3 { let d = p.sub(f.at); math.DVec3.new(d.dot(f.x), d.dot(f.y), d.dot(f.z)) }
+
+/// A curve made of polynomial pieces. `weights` is empty when all points count the same.
+priv struct Spline { degree: u64, knots: Vec<f64>, points: Vec<math.DVec3>, weights: Vec<f64> = [] }
+
+enum Curve {
+    Line { at: math.DVec3, dir: math.DVec3 }
+    /// Circles and ellipses.
+    Round { f: Frame, a: f64, b: f64 }
+    Parabola { f: Frame, focal: f64 }
+    Hyperbola { f: Frame, a: f64, b: f64 }
+    Spline { s: Spline }
+}
+
+priv const MOST_DEGREE: u64 = 24
+
+/// The piece of a knot list that holds `t`.
+priv fn span_of(knots: [f64], degree: u64, count: u64, t: f64) -> u64 {
+    let lo = degree
+    let hi = count
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if knots[m] <= t { lo = m } else { hi = m }
+    }
+    // Not a piece of length zero.
+    while lo > degree && knots[lo + 1] <= knots[lo] { lo -= 1 }
+    lo
+}
+
+/// The weights of the control points at `t`, and how they change. Returns the first point they belong to.
+priv fn basis(knots: [f64], degree: u64, count: u64, t: f64, mut n: [f64; 26], mut d: [f64; 26]) -> u64 {
+    let k = span_of(knots, degree, count, t)
+    let left = [0.0f64; 26]
+    let right = [0.0f64; 26]
+    let low = [0.0f64; 26]
+    n[0] = 1.0
+    low[0] = 1.0
+    for j in 1..degree + 1 {
+        if j == degree { for r in 0..degree { low[r] = n[r] } }
+        left[j] = t - knots[k + 1 - j]
+        right[j] = knots[k + j] - t
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let w = right[r + 1] + left[j - r]
+            let x = if w > 0.0 { n[r] / w } else { 0.0 }
+            n[r] = saved + right[r + 1] * x
+            saved = left[j - r] * x
+        }
+        n[j] = saved
+    }
+    let first = k - degree
+    let p = degree.to_f64()
+    for r in 0..degree + 1 {
+        let i = first + r
+        let x: f64 = 0.0
+        if r > 0 { let w = knots[i + degree] - knots[i]; if w > 0.0 { x += p * low[r - 1] / w } }
+        if r < degree { let w = knots[i + degree + 1] - knots[i + 1]; if w > 0.0 { x -= p * low[r] / w } }
+        d[r] = x
+    }
+    first
+}
+
+fn Spline.ends(s: Spline) -> (f64, f64) { (s.knots[s.degree], s.knots[s.points.len()]) }
+
+fn Spline.at(s: Spline, t: f64) -> (math.DVec3, math.DVec3) {
+    let n = [0.0f64; 26]
+    let d = [0.0f64; 26]
+    let e = s.ends()
+    let i = basis(s.knots, s.degree, s.points.len(), t.max(e.0).min(e.1), mut n, mut d)
+    let p = math.DVec3.ZERO
+    let q = math.DVec3.ZERO
+    if s.weights.len() == 0 {
+        for r in 0..s.degree + 1 { p = p.add(s.points[i + r].scale(n[r])); q = q.add(s.points[i + r].scale(d[r])) }
+        return (p, q)
+    }
+    let w: f64 = 0.0
+    let dw: f64 = 0.0
+    for r in 0..s.degree + 1 {
+        let k = s.weights[i + r]
+        p = p.add(s.points[i + r].scale(n[r] * k))
+        q = q.add(s.points[i + r].scale(d[r] * k))
+        w += n[r] * k
+        dw += d[r] * k
+    }
+    let c = p.scale(1.0 / w)
+    (c, q.sub(c.scale(dw)).scale(1.0 / w))
+}
+
+/// The point at `t` and the way the curve goes there.
+fn Curve.at(c: Curve, t: f64) -> (math.DVec3, math.DVec3) {
+    match c {
+        .Line { at, dir } => (at.add(dir.scale(t)), dir)
+        .Round { f, a, b } => {
+            let sc = t.sin_cos()
+            (f.put(a * sc.1, b * sc.0, 0.0), f.x.scale(-a * sc.0).add(f.y.scale(b * sc.1)))
+        }
+        .Parabola { f, focal } => (f.put(focal * t * t, 2.0 * focal * t, 0.0), f.x.scale(2.0 * focal * t).add(f.y.scale(2.0 * focal)))
+        .Hyperbola { f, a, b } => (f.put(a * t.cosh(), b * t.sinh(), 0.0), f.x.scale(a * t.sinh()).add(f.y.scale(b * t.cosh())))
+        .Spline { s } => s.at(t)
+    }
+}
+
+/// The same curve the other way round.
+fn Curve.reversed(c: Curve) -> Curve {
+    match c {
+        .Line { at, dir } => Curve.Line { at, dir: dir.scale(-1.0) }
+        .Round { f, a, b } => Curve.Round { f: Frame { at: f.at, x: f.x, y: f.y.scale(-1.0), z: f.z.scale(-1.0) }, a, b }
+        .Parabola { f, focal } => Curve.Parabola { f: Frame { at: f.at, x: f.x, y: f.y.scale(-1.0), z: f.z.scale(-1.0) }, focal }
+        .Hyperbola { f, a, b } => Curve.Hyperbola { f: Frame { at: f.at, x: f.x, y: f.y.scale(-1.0), z: f.z.scale(-1.0) }, a, b }
+        .Spline { s } => {
+            let k: Vec<f64> = [-x for x in s.knots]
+            let p: Vec<math.DVec3> = [x for x in s.points]
+            let w: Vec<f64> = [x for x in s.weights]
+            k.reverse()
+            p.reverse()
+            w.reverse()
+            Curve.Spline { s: Spline { degree: s.degree, knots: move k, points: move p, weights: move w } }
+        }
+    }
+}
+
+fn Curve.is_line(c: Curve) -> bool { match c { .Line { at: _, dir: _ } => true, _ => false } }
+
+/// The straight measure in which a nearest point is looked for.
+@derive(Copy)
+enum Sight {
+    Space
+    /// Seen along a direction, for a curve that is pushed along it.
+    Along { dir: math.DVec3 }
+    /// Distance from an axis and height on it, for a curve that is turned around it.
+    Around { f: Frame }
+}
+
+@inline
+fn Sight.point(s: Sight, p: math.DVec3) -> math.DVec3 {
+    match s {
+        .Space => p
+        .Along { dir } => p.sub(dir.scale(p.dot(dir)))
+        .Around { f } => { let q = f.local(p); math.DVec3.new(q.x.hypot(q.y), q.z, 0.0) }
+    }
+}
+@inline
+fn Sight.way(s: Sight, p: math.DVec3, d: math.DVec3) -> math.DVec3 {
+    match s {
+        .Space => d
+        .Along { dir } => d.sub(dir.scale(d.dot(dir)))
+        .Around { f } => {
+            let q = f.local(p)
+            let r = q.x.hypot(q.y)
+            let e = math.DVec3.new(d.dot(f.x), d.dot(f.y), d.dot(f.z))
+            math.DVec3.new(if r > 1e-9 { (q.x * e.x + q.y * e.y) / r } else { e.x.hypot(e.y) }, e.z, 0.0)
+        }
+    }
+}
+
+/// A curve with a list of points on it, to find the parameter of any point.
+struct Track { curve: Curve, sight: Sight, lo: f64, hi: f64, period: f64 = 0.0, ts: Vec<f64> = [], ps: Vec<math.DVec3> = [] }
+
+fn Track.new(move curve: Curve, sight: Sight) -> Track {
+    let ts: Vec<f64> = []
+    let r: (f64, f64) = match curve {
+        .Line { at: _, dir: _ } => (-1e6f64, 1e6f64)
+        .Round { f: _, a: _, b: _ } => (0.0, TAU)
+        .Parabola { f: _, focal: _ } => (-100.0, 100.0)
+        .Hyperbola { f: _, a: _, b: _ } => (-8.0, 8.0)
+        .Spline { s } => s.ends()
+    }
+    match curve {
+        .Line { at: _, dir: _ } => {}
+        .Spline { s } => {
+            let pieces = 2 * s.degree + 1
+            for i in s.degree..s.points.len() {
+                let a = s.knots[i]
+                let b = s.knots[i + 1]
+                if b > a { for k in 0..pieces { ts.push(a + (b - a) * k.to_f64() / pieces.to_f64()) } }
+            }
+            ts.push(r.1)
+        }
+        _ => for k in 0..97u64 { ts.push(r.0 + (r.1 - r.0) * k.to_f64() / 96.0) }
+    }
+    let ps: Vec<math.DVec3> = [sight.point(curve.at(t).0) for t in ts]
+    let period = match curve {
+        .Round { f: _, a: _, b: _ } => TAU
+        .Spline { s: _ } => if curve.at(r.0).0.distance(curve.at(r.1).0) < 0.001 { r.1 - r.0 } else { 0.0 }
+        _ => 0.0
+    }
+    Track { curve: move curve, sight, lo: r.0, hi: r.1, period, ts: move ts, ps: move ps }
+}
+
+/// The parameter of the point on the curve nearest to `p`.
+fn Track.nearest(k: Track, p: math.DVec3) -> f64 {
+    let q = k.sight.point(p)
+    if k.curve is .Line { at, dir } {
+        if k.sight is .Around { f } {
+            // Distance and height both change evenly along a line that meets the axis.
+            let a = f.local(at)
+            let d = math.DVec3.new(dir.dot(f.x), dir.dot(f.y), dir.dot(f.z))
+            let flat = d.x.hypot(d.y)
+            let out = if flat > 1e-12 { math.DVec2.new(d.x / flat, d.y / flat) } else { math.DVec2.new(1.0, 0.0) }
+            let r0 = a.x * out.x + a.y * out.y
+            if flat <= 1e-12 { return (q.y - a.z) / d.z }
+            let mid = math.DVec2.new(a.x, a.y).sub(out.scale(r0)).length()
+            if mid > 1e-7 {
+                // It passes the axis at a slant: the distance has a waist of `mid`.
+                let far = (q.x * q.x - mid * mid).max(0.0).sqrt()
+                let tries = [(far - r0) / flat, (-far - r0) / flat, if d.z.abs() > 1e-9 { (q.y - a.z) / d.z } else { -r0 / flat }]
+                let best = tries[0]
+                let least = std.f64.INFINITY
+                for t in tries { let m = (r0 + flat * t).hypot(mid); let miss = (m - q.x).hypot(a.z + d.z * t - q.y); if miss < least - 1e-9 { least = miss; best = t } }
+                return best
+            }
+            // The side of the axis on which the curve lies decides the sign of the distance.
+            let t1 = (q.x - r0) * flat + (q.y - a.z) * d.z
+            let t2 = (-q.x - r0) * flat + (q.y - a.z) * d.z
+            let miss1 = (r0 + flat * t1 - q.x).hypot(a.z + d.z * t1 - q.y)
+            let miss2 = (r0 + flat * t2 + q.x).hypot(a.z + d.z * t2 - q.y)
+            return if miss1 <= miss2 + 1e-9 { t1 } else { t2 }
+        }
+        let a = k.sight.point(at)
+        let d = k.sight.way(at, dir)
+        return q.sub(a).dot(d) / d.length_sq().max(1e-300)
+    }
+    let best = std.f64.INFINITY
+    let t = k.lo
+    for i in 1..k.ts.len() {
+        let a = k.ps[i - 1]
+        let d = k.ps[i].sub(a)
+        let s = (q.sub(a).dot(d) / d.length_sq().max(1e-300)).max(0.0).min(1.0)
+        let far = q.sub(a.add(d.scale(s))).length_sq()
+        if far < best { best = far; t = k.ts[i - 1] + (k.ts[i] - k.ts[i - 1]) * s }
+    }
+    let good = t
+    let least = std.f64.INFINITY
+    for i in 0..12u64 {
+        let c = k.curve.at(t)
+        let r = q.sub(k.sight.point(c.0))
+        let miss = r.length_sq()
+        if miss < least { least = miss; good = t }
+        let d = k.sight.way(c.0, c.1)
+        let step = r.dot(d) / d.length_sq().max(1e-300)
+        let next = t + step
+        if k.period > 0.0 {
+            if next < k.lo { next += k.period }
+            if next > k.hi { next -= k.period }
+        }
+        next = next.max(k.lo).min(k.hi)
+        if (next - t).abs() * d.length() < 1e-11 { break }
+        t = next
+    }
+    good
+}
+
+/// Where a curve that is turned around an axis touches it.
+fn Track.tips(k: Track) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = k.ps.len()
+    for i in 0..n {
+        let r = k.ps[i].x
+        if (i > 0 && k.ps[i - 1].x < r) || (i + 1 < n && k.ps[i + 1].x < r) { continue }
+        let lo = k.ts[if i > 0 { i - 1 } else { i }]
+        let hi = k.ts[if i + 1 < n { i + 1 } else { i }]
+        for turn in 0..60u64 {
+            let a = lo + (hi - lo) / 3.0
+            let b = hi - (hi - lo) / 3.0
+            if k.sight.point(k.curve.at(a).0).x < k.sight.point(k.curve.at(b).0).x { hi = b } else { lo = a }
+        }
+        let t = 0.5 * (lo + hi)
+        if k.sight.point(k.curve.at(t).0).x < 0.0001 { out.push(t) }
+    }
+    move out
+}
+
+/// A closed curve that crosses the axis it is turned around would make its surface twice, or a second one inside
+/// the first. Only the half that reaches farther from the axis is kept.
+fn Track.keep_half(mut k: Track) {
+    if k.period <= 0.0 { return }
+    let tips: Vec<f64> = []
+    for t in k.tips() { if !(tips.any { x => let d = (x - t).rem_euclid(k.period); d < 1e-6 * k.period || d > (1.0 - 1e-6) * k.period }) { tips.push(t) } }
+    if tips.len() != 2 { return }
+    let a = tips[0].min(tips[1])
+    let b = tips[0].max(tips[1])
+    let far = (0.0f64, 0.0f64)
+    for i in 0..k.ts.len() { let x = k.ps[i].x; if k.ts[i] > a && k.ts[i] < b { far.0 = far.0.max(x) } else { far.1 = far.1.max(x) } }
+    if far.1 > far.0 + 1e-6 { let c = a; a = b; b = c + k.period }
+    // A spline has no places beyond its ends.
+    if b > k.hi + 1e-9 && k.curve is .Spline { s: _ } { return }
+    k.lo = a
+    k.hi = b
+    k.period = 0.0
+    k.ts = [a + (b - a) * i.to_f64() / 96.0 for i in 0..97u64]
+    k.ps = [k.sight.point(k.curve.at(t).0) for t in k.ts]
+}
+
+/// The angle that one straight piece of a circle may span.
+priv fn arc_step(r: f64, fine: Fine) -> f64 {
+    if r <= fine.gap { return fine.turn.min(0.5) }
+    fine.turn.min(2.0 * (1.0 - fine.gap / r).acos())
+}
+
+/// Picks parameters between `from` and `to` so that straight pieces keep to `fine`. `tries` are
+/// places to look at first, in order, with both ends.
+priv fn thin(at: |f64| -> math.DVec3, tries: [f64], fine: Fine) -> Vec<f64> {
+    // More places where the curve still bends between two of them.
+    let ts: Vec<f64> = [tries[0]]
+    let ps: Vec<math.DVec3> = [at(tries[0])]
+    let todo: Vec<(f64, u64)> = []
+    for i in 1..tries.len() {
+        todo.push((tries[i], 0))
+        while todo.len() > 0 {
+            let (b, deep) = todo.pop() ?? (0.0, 0)
+            let a = ts[ts.len() - 1]
+            let pa = ps[ps.len() - 1]
+            let pb = at(b)
+            let m = 0.5 * (a + b)
+            let pm = at(m)
+            let turn = angle(pm.sub(pa), pb.sub(pm))
+            let gap = pm.distance(pa.lerp(pb, 0.5))
+            if deep < 7 && gap > 1e-7 && (turn > 0.3 * fine.turn || gap > 0.25 * fine.gap) {
+                todo.push((b, deep + 1))
+                todo.push((m, deep + 1))
+                continue
+            }
+            ts.push(b)
+            ps.push(pb)
+        }
+    }
+    let out: Vec<f64> = [ts[0]]
+    let i: u64 = 0
+    while i + 1 < ts.len() {
+        let j = i + 1
+        while j + 1 < ts.len() && fits(ps, i, j + 1, fine) { j += 1 }
+        out.push(ts[j])
+        i = j
+    }
+    move out
+}
+
+priv fn angle(a: math.DVec3, b: math.DVec3) -> f64 { a.cross(b).length().atan2(a.dot(b)) }
+
+priv fn fits(ps: [math.DVec3], i: u64, j: u64, fine: Fine) -> bool {
+    let d = ps[j].sub(ps[i])
+    let l = d.length()
+    if l < 1e-9 { return false }
+    let e = d.scale(1.0 / l)
+    for k in i..j {
+        let s = ps[k + 1].sub(ps[k])
+        if s.dot(e) < 0.0 || (s.length() > 1e-9 && angle(s, e) > 0.5 * fine.turn) { return false }
+        let r = ps[k].sub(ps[i])
+        if r.sub(e.scale(r.dot(e))).length() > fine.gap { return false }
+    }
+    true
+}
+
+/// Parameters for the corners of a curve from `a` to `b`. `b` may be smaller than `a`.
+fn Curve.corners(c: Curve, a: f64, b: f64, fine: Fine) -> Vec<f64> {
+    let count: u64 = match c {
+        .Line { at: _, dir: _ } => 1
+        .Round { f: _, a: big, b: small } => if (big - small).abs() < 1e-9 * big.max(1.0) { ((b - a).abs() / arc_step(big, fine) - 1e-6).ceil().max(1.0).min(5000.0).to_u64() } else { 0 }
+        _ => 0
+    }
+    if count > 0 { return [a + (b - a) * i.to_f64() / count.to_f64() for i in 0..count + 1] }
+    let tries: Vec<f64> = [a]
+    if c is .Spline { s } {
+        let lo = a.min(b)
+        let hi = a.max(b)
+        let e = s.ends()
+        let round = e.1 - e.0
+        let ks: Vec<f64> = []
+        // A closed curve may go on over its end.
+        for turn in [-1.0f64, 0.0, 1.0] {
+            for i in s.degree..s.points.len() + 1 {
+                let k = s.knots[i] + turn * round
+                if k > lo + 1e-9 * round && k < hi - 1e-9 * round && (ks.len() == 0 || k > ks[ks.len() - 1] + 1e-9 * round) { ks.push(k) }
+            }
+        }
+        if b < a { ks.reverse() }
+        ks.push(b)
+        let last = a
+        let pieces: u64 = if s.degree < 2 && s.weights.len() == 0 { 1 } else if ks.len() < 8 { 8 } else { 3 }
+        for k in ks {
+            for i in 1..pieces + 1 { tries.push(last + (k - last) * i.to_f64() / pieces.to_f64()) }
+            last = k
+        }
+    } else { for i in 1..33u64 { tries.push(a + (b - a) * i.to_f64() / 32.0) } }
+    thin(|t| -> math.DVec3 { c.wrapped(t) }, tries, fine)
+}
+
+/// The point at `t`, where a closed spline goes on over its end.
+fn Curve.wrapped(c: Curve, t: f64) -> math.DVec3 {
+    if c is .Spline { s } {
+        let e = s.ends()
+        if t < e.0 { return s.at(t + e.1 - e.0).0 }
+        if t > e.1 { return s.at(t - e.1 + e.0).0 }
+    }
+    c.at(t).0
+}

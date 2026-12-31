@@ -1,0 +1,417 @@
+namespace lab_app
+
+/// A new diagram in a window of the usual size.
+priv fn new_page() -> State needs { lab_dialogs.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let parts = lab_catalog.load_builtin().catalog.parts
+    let s = State.new(lab_core.default_document(), move parts)
+    s.resized(1440.0, 860.0)
+    press(mut s, .Run("file.new_diagram"))
+    move s
+}
+priv fn mark(mut s: State, tool: str, a: math.DVec2, b: math.DVec2) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { press(mut s, .Run("2d:tool:$tool")); pull_page(mut s, a, b, ui.Mods {}) }
+priv fn at(x: f64, y: f64) -> math.DVec2 { math.DVec2.new(x, y) }
+
+test "a new 2D diagram opens on its symbols, and one of them is put on the page" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = new_page()
+        assert s.shown == .Diagram && s.in_front("symbols") && s.project.doc.platforms.len() == 0 && !s.is_changed() && s.ed.draft.symbols
+        // Every symbol of LabSetup is there, also those of no 3D part.
+        assert s.all.len() == 80
+        press(mut s, .Run("2d:tool:symbol:cavity"))
+        tap(mut s, at(20.0, 10.0))
+        assert s.is_changed() && s.ed.draft.notes.len() == 1 && s.project.doc.drawing().notes[0].symbol == "cavity"
+        // Escape selects nothing, puts a drag back and puts the tool away.
+        press(mut s, .Back)
+        assert s.ed.sel.len() == 0
+        press(mut s, .Run("2d:tool:rect"))
+        assert page_pointer(s) == .Usual
+        press(mut s, .Paper { step: .Over(1), x: 0.0, y: 0.0, mods: ui.Mods {}, left: 0.0, top: 0.0 })
+        assert page_pointer(s) == .Cross
+        press(mut s, .Back)
+        assert s.ed.tool == "" && s.ed.draft.notes.len() == 1
+        let c = s.ed.on_canvas(at(20.0, 10.0), s.picture_place().2.to_f64(), s.picture_place().3.to_f64())
+        press(mut s, .Paper { step: .Down(.Left), x: c.x, y: c.y, mods: ui.Mods {}, left: 0.0, top: 0.0 })
+        press(mut s, .Paper { step: .Move, x: c.x + 50.0, y: c.y, mods: ui.Mods {}, left: 0.0, top: 0.0 })
+        assert s.ed.draft != s.project.doc.drawing()
+        press(mut s, .Back)
+        assert s.ed.draft == s.project.doc.drawing() && !s.ed.busy()
+        // Unsaved work is asked about before the next one.
+        press(mut s, .Run("file.new_diagram"))
+        assert s.layer is .Ask(id) && id == "file.new_diagram"
+    }
+}
+
+test "each change of the page is one undo step, and an empty click is none" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = new_page()
+        for t in ["rect", "ellipse", "line", "beam", "arrow", "dimension"] { mark(mut s, t, at(-100.0, -50.0), at(50.0, 40.0)) }
+        assert s.project.doc.drawing().notes.len() == 6
+        let steps = s.rev
+        tap(mut s, at(-390.0, -190.0))
+        assert s.project.doc.drawing().notes.len() == 6 && s.ed.sel.len() == 0
+        press(mut s, .Run("2d:select-all"))
+        press(mut s, .Run("edit.group"))
+        press(mut s, .Run("2d:move:10,0"))
+        assert s.project.doc.drawing().notes[5].x == s.project.doc.drawing().notes[0].x && s.project.doc.drawing().notes[0].group == 1
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.drawing().notes[0].group == 0 && s.project.doc.drawing().notes.len() == 6 && s.rev > steps
+        for i in 0..6 { press(mut s, .Run("edit.undo")); assert s.project.doc.drawing().notes.len() == 5 - i }
+        for _ in 0..6 { press(mut s, .Run("edit.redo")) }
+        assert s.project.doc.drawing().notes.len() == 6 && s.ed.draft == s.project.doc.drawing()
+        press(mut s, .Run("2d:select-all"))
+        press(mut s, .Run("selection.delete"))
+        assert s.project.doc.drawing().notes.len() == 0
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.drawing().notes.len() == 6
+    }
+}
+
+test "parts and their names are moved on the page, and the 3D layout stays" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        show(mut s, .Diagram)
+        let id = named(s, "M2")
+        let was = s.project.doc.world_pose(id)
+        press(mut s, .Run("2d:select-id:$id"))
+        assert s.selected() == id
+        let name = at(0.0, 0.0)
+        for h in s.ed.page.hits { if h.node == id && h.label is .Some(b) { name = b.0.lerp(b.1, 0.5) } }
+        pull_page(mut s, name, name.add(at(30.0, 20.0)), ui.Mods {})
+        let e = s.project.doc.drawing().parts[0].clone()
+        assert (e.label_dx - 30.0).abs() < 0.01 && (e.label_dy - 20.0).abs() < 0.01 && e.dx == 0.0
+        for k in ["2d:rotate:90", "2d:flip", "2d:move:5,6", "2d:hide"] { press(mut s, .Run(k.clone())) }
+        s.page_type(.Label, "Detector")
+        let f = s.project.doc.drawing().parts[0].clone()
+        assert f.rotation == 90.0 && f.flip && f.dx == 5.0 && f.dy == 6.0 && f.hidden && f.label == "Detector"
+        press(mut s, .Run("diagram.back3d"))
+        assert s.project.doc.drawing().parts[0].dx == 0.0 && s.project.doc.world_pose(id) == was
+        press(mut s, .Run("diagram.reset_all"))
+        assert s.project.doc.drawing().parts.len() == 0
+        // A symbol belongs to the part itself.
+        press(mut s, .Run("2d:symbol:None"))
+        assert s.sheet.is_none(id)
+        press(mut s, .Run("2d:hide"))
+        assert !s.sheet.is_none(id)
+    }
+}
+
+test "the Check tab says what is wrong on the page, and Fix mends it" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        show(mut s, .Diagram)
+        assert s.page_issues.len() == 0
+        press(mut s, .Run("2d:select-id:${named(s, "M1")}"))
+        assert page_can(s, "hide")
+        press(mut s, .Run("2d:hide"))
+        assert s.page_issues.len() == 1 && s.page_issues[0].text == "M1 is hidden but beams reach it"
+        press(mut s, .Run("2d:${s.page_issues[0].fix}"))
+        assert s.page_issues.len() == 0 && !s.project.doc.drawing().parts.any({ p => p.hidden })
+        // The name of M2 pulled over the name of M1.
+        let (one, two) = (at(0.0, 0.0), at(0.0, 0.0))
+        for h in s.ed.page.hits {
+            let .Some(b) = h.label else { continue }
+            if h.node == named(s, "M1") { one = b.0.lerp(b.1, 0.5) }
+            if h.node == named(s, "M2") { two = b.0.lerp(b.1, 0.5) }
+        }
+        press(mut s, .Run("2d:select-id:${named(s, "M2")}"))
+        pull_page(mut s, two, one, ui.Mods {})
+        assert s.page_issues.any({ i => i.text.contains("Labels of") && i.text.contains("M1") && i.text.contains("M2") })
+        let fix = "2d:${s.page_issues[0].fix}"
+        press(mut s, .Run(fix))
+        assert s.page_issues.len() == 0
+        // A page area that leaves optics out.
+        for k in ["2d:zoom:in", "2d:zoom:in", "2d:zoom:in", "2d:zoom:in", "2d:page:area"] { press(mut s, .Run(k.clone())) }
+        assert s.page_issues.any({ i => i.text.contains("is outside the page area") && i.fix == "page:fit" })
+        press(mut s, .Run("2d:page:fit"))
+        assert s.page_issues.len() == 0
+        // Hide has nothing to do with what was only drawn.
+        mark(mut s, "rect", at(0.0, 0.0), at(50.0, 40.0))
+        assert s.ed.note().is_some() && !page_can(s, "hide") && page_can(s, "delete")
+    }
+}
+
+test "tabs move between the sides, and the arrangement is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, lab_dialogs.Host.Memory } {
+        let s = State.new(lab_core.default_document(), lab_core.Parts {})
+        s.resized(1440.0, 860.0)
+        s.folders.library = "data/library"
+        show(mut s, .Diagram)
+        assert s.docks[1].tabs == [["symbols", "layers", "pages"], [], ["diagram", "check"]]
+        press(mut s, .Run("dock:1:pages"))
+        assert s.docks[1].tabs[1] == ["pages"] && s.areas().dock > 0.0 && s.in_front("pages")
+        // Dropped at the right edge, and on another tab.
+        press(mut s, .TabPull { id: "layers", x: 1400.0, y: 400.0 })
+        press(mut s, .TabDrop { x: 1400.0, y: 400.0 })
+        assert s.docks[1].tabs[2] == ["diagram", "check", "layers"] && s.in_front("layers") && s.tab_drag.is_none()
+        press(mut s, .TabPull { id: "layers", x: 700.0, y: 400.0 })
+        press(mut s, .TabDrop { x: 700.0, y: 400.0 })
+        assert s.docks[1].tabs[2].len() == 3
+        press(mut s, .Size { place: .Left, x: 330.0, y: 0.0 })
+        s.write_docks()
+        let t = State.new(lab_core.default_document(), lab_core.Parts {})
+        t.folders.library = "data/library"
+        t.read_docks()
+        assert t.docks[1].tabs == s.docks[1].tabs && t.docks[1].size[0] == 330.0 && t.docks[0].tabs == s.docks[0].tabs
+        press(mut t, .Run("view.panels_reset"))
+        assert docks_json(t.docks) == docks_json(usual_docks())
+        // A damaged file and unknown tabs do no harm.
+        assert docks_json(docks_from_json("{")) == docks_json(usual_docks())
+        assert docks_from_json("{\"panels\":[{\"tabs\":[[\"new\",\"library\"],[],[]],\"sizes\":[0,-1,300]}]}")[0].tabs[0] == ["library", "scene"]
+    }
+}
+
+test "the 3D view and the page are written as pictures of the asked size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        for f in ["library/fonts/Inter-VariableFont.ttf"] { assert s.letters.add(std.sys.Fs.read(f)?) }
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            press(mut s, .Run("file.export_png"))
+            assert s.layer == .ExportPng && s.png == ["880", "424"]
+            press(mut s, .PngSize(0, "8"))
+            press(mut s, .Run("set.png.go"))
+            assert s.png_why == "Width and height must be 16 to 8192 pixels." && s.layer == .ExportPng
+            press(mut s, .Run("set.png.4k"))
+            assert s.png == ["3840", "2160"] && s.png_why == ""
+            for page in [false, true] {
+                show(mut s, if page { .Diagram } else { .Space })
+                // From far away, so that the room does not fill the picture.
+                s.camera.distance = 40000.0
+                press(mut s, .Run("file.export_png"))
+                press(mut s, .PngSize(0, "320"))
+                press(mut s, .PngSize(1, "200"))
+                lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("view$page"))
+                press(mut s, .Run("set.png.go"))
+                assert s.layer == .None && s.png_to.is_some()
+                s.write_png()
+                assert s.message == "Exported view$page.png" && s.png_to.is_none()
+                let pic = image.decode(std.sys.Fs.read("view$page.png")?, image.Caps.default())?
+                assert pic.w == 320 && pic.h == 200
+                // The corner is clear in 3D and white on the page, and both show something.
+                assert pic.pixels[3] == (if page { 255u8 } else { 0 })
+                let shown = 0u64
+                for i in 0..64000u64 { if pic.pixels[4 * i + 3] > 0 && pic.pixels[4 * i].to_u64() < 200 { shown += 1 } }
+                assert shown > 100
+            }
+        }
+    }
+}
+
+test "the drawing is changed in the export sheet, and that is one undo step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            press(mut s, .Run("file.export_svg"))
+            assert s.layer == .ExportSvg && export_words(s) == "No part selected. Click one in the preview or the list."
+            let id = named(s, "M1")
+            press(mut s, .Run("set.svg.select-id:$id"))
+            assert export_words(s) == "M1: unchanged"
+            let from = math.DVec2.ZERO
+            for h in s.export.page.hits { if h.node == id { for q in h.ring { from = from.add(q.scale(1.0 / h.ring.len().to_f64())) } } }
+            let a = s.export.on_canvas(from, PREVIEW_W.to_f64(), PREVIEW_H.to_f64())
+            press(mut s, .Preview { step: .Down(.Left), x: a.x, y: a.y })
+            press(mut s, .Preview { step: .Move, x: a.x + 40.0, y: a.y })
+            press(mut s, .Preview { step: .Up, x: a.x + 40.0, y: a.y })
+            assert export_words(s).starts_with("M1: moved ")
+            press(mut s, .Run("set.svg.mode:symbols"))
+            // Nothing is kept before the file is written.
+            assert !s.is_changed()
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None)
+            press(mut s, .Run("set.svg.go"))
+            assert s.layer == .ExportSvg && !s.is_changed()
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("top"))
+            press(mut s, .Run("set.svg.go"))
+            assert s.layer == .None && s.is_changed() && s.project.doc.drawing().symbols && s.project.doc.drawing().part(id).is_some()
+            assert std.sys.Fs.read_text("top.svg")? == s.page_file()
+            press(mut s, .Run("edit.undo"))
+            assert s.project.doc.svg_export == ""
+        }
+    }
+}
+
+test "the Top view names the parts and measures the tables" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        press(mut s, .Run("view.top"))
+        let all = s.top_items(s.camera, s.size())
+        assert all.0.any({ l => l.text == "Laser (ECDL, 780 nm)" }) && all.0.any({ l => l.rank == 1 }) && all.1.len() == 2 * s.project.doc.platforms.len()
+        let b = s.table_box(s.project.doc.platforms[0].id)
+        assert all.1[0].length == b.1.x - b.0.x && all.1[1].length == b.1.y - b.0.y
+        // Of names that lie on each other the selected one wins.
+        let two: Vec<TopLabel> = [TopLabel { rank: 2, at: at(10.0, 10.0), text: "a" }, TopLabel { rank: 0, at: at(12.0, 12.0), text: "b" }, TopLabel { rank: 1, at: at(200.0, 12.0), text: "c" }]
+        let left: Vec<str> = [l.text.clone() for l in free_labels(two)]
+        assert left == ["b", "c"]
+        let shown = [l.text.clone() for l in all.0]
+        assert spoken(s).any({ x => x.contains(shown[0]) })
+        assert can_run(s, "view.labels") && is_on(s, "view.labels")
+        press(mut s, .Run("view.labels"))
+        assert !s.names_on
+    }
+}
+
+test "a large page is drawn in bands with the same picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        assert s.letters.add(std.sys.Fs.read("library/fonts/Inter-VariableFont.ttf")?)
+        show(mut s, .Diagram)
+        let page = s.page_picture()
+        assert page.len() > 20000
+        let whole = svg.render(std.bytes.of_str(page), 607, 401)?
+        let bands = svg_pixels(page, 607, 401) ?? []
+        assert bands.len() == whole.pixels.len()
+        // The place of a band rounds a few points of an edge the other way by one or two of 255 steps.
+        let other: u64 = 0
+        for i in 0..bands.len() { let a = bands[i].to_u64(); let b = whole.pixels[i].to_u64(); assert (if a > b { a - b } else { b - a }) < 8; if a != b { other += 1 } }
+        assert other < 1000
+        // Shapes near the edge of a band are in both; the picture of a drag keeps the bands that it does not touch.
+        let kept = Bands {}
+        for y in [-300.0f64, -120.0, -118.0, 40.0, 260.0] {
+            let note = "<rect x=\"-400.0\" y=\"$y\" width=\"90.0\" height=\"31.0\" fill=\"#e03131\"/><line x1=\"-300.0\" y1=\"$y\" x2=\"200.0\" y2=\"${y + 60.0}\"/><ellipse cx=\"300.0\" cy=\"$y\" rx=\"40.0\" ry=\"25.0\"/><path d=\"M 0.0 $y L 50.0 ${y + 40.0} L -50.0 ${y + 40.0} Z\"/>"
+            let next = s.drawable(page.replace("</svg>", "<g stroke=\"#111111\" stroke-width=\"6.00\">$note</g>\n</svg>"))
+            assert next.contains("ry=\"25.0\" data-rows=\"")
+            let right = svg.render(std.bytes.of_str(next), 607, 401)?
+            let got = kept.pixels(next, 607, 401) ?? []
+            assert got.len() == right.pixels.len() && got == (svg_pixels(next, 607, 401) ?? [])
+            for i in 0..got.len() { let m = got[i].to_u64(); let k = right.pixels[i].to_u64(); assert (if m > k { m - k } else { k - m }) < 8 }
+        }
+    }
+}
+
+test "looking at the page after a part is gone changes nothing and keeps Redo" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        show(mut s, .Diagram)
+        let gone = 24u64
+        let set = s.project.doc.drawing()
+        set.parts.push(lab_core.PartEdit { id: gone, dx: 4.0 })
+        s.edit(lab_core.set_drawing(set))
+        show(mut s, .Space)
+        s.picked = lab_core.Selection.of_nodes([gone])
+        press(mut s, .Run("selection.delete"))
+        s.picked = lab_core.Selection.of_nodes([2])
+        s.edit(.SetLocked { id: 2, locked: true })
+        press(mut s, .Run("edit.undo"))
+        assert s.history.can_redo()
+        show(mut s, .Diagram)
+        let steps = s.history.undo_label()
+        press(mut s, .Run("2d:zoom:in"))
+        press(mut s, .Run("2d:zoom:fit"))
+        assert s.history.can_redo() && s.history.undo_label() == steps
+    }
+}
+
+test "an ending in capitals is taken as it was chosen" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory } {
+        for p in ["Plan2.SVG", "Plan2.svg", "Plan2"] {
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some(p.clone()))
+            assert choose_name("Export", "x", "svg")? == .Some(if p == "Plan2" { "Plan2.svg".clone() } else { p.clone() })
+        }
+    }
+}
+
+/// A large project with its page open, and a worker that the test plays itself.
+priv fn large_page() -> State needs { std.sys.Env, std.sys.Fs } {
+    let parts = lab_catalog.load_builtin().catalog.parts
+    let s = State.new(lab_view.big_room(parts, 1100), parts.clone())
+    s.resized(1440.0, 860.0)
+    show(mut s, .Diagram)
+    s.page_beside = true
+    move s
+}
+priv fn page_now(s: State) -> str {
+    let t = State.new(s.project.doc.clone(), s.parts.clone())
+    t.resized(s.window_w, s.window_h)
+    t.trace = s.trace.clone()
+    t.stale = s.stale.clone()
+    t.picked = s.picked.clone()
+    t.shown = .Diagram
+    t.page_due = false
+    t.sheet = t.page_sheet()
+    t.page_reload()
+    t.repage()
+    t.ed.page.svg.clone()
+}
+
+test "an edit does not wait for the page of a large project, and the old page is never taken for the new one" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = large_page()
+        let worker = PageMaker { all: lab_draw.symbols(), letters: lab_draw.Letters {} }
+        assert !s.page_is_old() && !tells(s, "Updating the page")
+        let id = s.project.doc.nodes[0].id
+        select(mut s, id)
+        let first = s.ed.page.svg.clone()
+        press(mut s, .Run("tool.rotate_right"))
+        // The window says that the page is old, and the picture is the one before.
+        assert s.page_is_old() && s.ed.page.svg == first && tells(s, "Updating the page") && tells(s, "2D page, being updated")
+        let made = worker.make(s.page_job(400, 300))
+        assert s.take_page(mut made) && !s.page_is_old() && !tells(s, "Updating the page") && made.pixels.len() == 400 * 300 * 4
+        assert s.ed.page.svg != first && s.ed.page.svg == page_now(s) && s.ed.has(.Part(id))
+        // The parts are sent once.
+        press(mut s, .Run("tool.rotate_right"))
+        let job = s.page_job(400, 300)
+        assert job.parts.is_none()
+        // Two edits: the page of the first is shown while the second is made, but stays marked, and nothing else of it is used.
+        press(mut s, .Run("tool.rotate_right"))
+        let before = s.ed.page.svg.clone()
+        let old = worker.make(move job)
+        assert s.take_page(mut old) && s.page_is_old() && s.ed.page.svg == before && tells(s, "Updating the page")
+        let late = worker.make(s.page_job(400, 300))
+        // Something uses the page before that one comes: it is made at once, and what comes later is not shown any more.
+        let file = page_now(s)
+        let png = s.png_picture(200, 150, true)
+        assert png.is_some() && !s.page_is_old() && s.ed.page.svg == file
+        assert !s.take_page(mut late) && s.ed.page.svg == file
+        // Also an old one that comes after the next edit.
+        let slow = s.page_job(400, 300)
+        press(mut s, .Run("tool.rotate_left"))
+        let slow_page = worker.make(move slow)
+        assert !s.take_page(mut slow_page) && s.page_is_old()
+        // Another selection meanwhile: the page is asked for again.
+        let j = s.page_job(400, 300)
+        let other = s.project.doc.nodes[7].id
+        select(mut s, other)
+        let half = worker.make(move j)
+        let _ = s.take_page(mut half)
+        assert s.page_is_old()
+        let full = worker.make(s.page_job(400, 300))
+        assert s.take_page(mut full) && !s.page_is_old() && s.ed.page.svg == page_now(s) && s.ed.has(.Part(other))
+    }
+}
+
+test "whatever uses the page of a large project gets the new one" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = "${dir.path().replace("\\", "/")}/page.svg"
+        let s = large_page()
+        let id = s.project.doc.nodes[0].id
+        select(mut s, id)
+        for i in 0..5u64 {
+            press(mut s, .Run("tool.rotate_right"))
+            assert s.page_is_old()
+            match i {
+                0 => { lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some(file.clone())); press(mut s, .Run("2d:export")); assert std.sys.Fs.read_text(file)? == s.page_file() }
+                1 => press(mut s, .Run("2d:zoom:in"))
+                2 => press(mut s, .Paper { step: .Down(.Left), x: 5.0, y: 5.0, mods: ui.Mods {}, left: 0.0, top: 0.0 })
+                3 => { press(mut s, .Paper { step: .Up, x: 5.0, y: 5.0, mods: ui.Mods {}, left: 0.0, top: 0.0 }); assert !s.page_is_old(); select(mut s, id); press(mut s, .Ratio { at: 0.5, held: false }) }
+                _ => press(mut s, .Paper { step: .Wheel(1.0), x: 50.0, y: 50.0, mods: ui.Mods {}, left: 0.0, top: 0.0 })
+            }
+            assert !s.page_is_old()
+            if i == 2 { press(mut s, .Paper { step: .Up, x: 5.0, y: 5.0, mods: ui.Mods {}, left: 0.0, top: 0.0 }); select(mut s, id) }
+        }
+        // Small projects have the page when the edit is done.
+        let small = demo()
+        show(mut small, .Diagram)
+        small.page_beside = true
+        select(mut small, small.project.doc.nodes[2].id)
+        press(mut small, .Run("tool.rotate_right"))
+        assert !small.page_is_old()
+    }
+}

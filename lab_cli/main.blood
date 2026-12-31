@@ -1,0 +1,15 @@
+namespace lab_cli
+
+pub fn main() -> u8 { provide { std.sys.Host, lab_pipe.Os } { start() } }
+
+priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net, lab_pipe.Os } {
+    let args = std.os.args()
+    let r = try {
+        let c = parse(args)?
+        if c is .Mcp { return serve_mcp() }
+        if c is .Live { pid, line } { live(pid, line) } else if c is .Agents(what) { agents(what, lab_pipe.program_path(), lab_agent.agents_here()) } else { run_with(c, lab_catalog.user_folders()) }
+    } catch { UsageError { text } => Reply { code: 2, err: "optotable-cli: $text\n${usage()}" } }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(r.out))
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(r.err))
+    r.code
+}

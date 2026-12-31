@@ -1,0 +1,127 @@
+/// The update of the Thorlabs catalog: at most one question in 30 seconds, answers kept so that a stopped update
+/// goes on, and the old parts stay until all new ones are there. LabSetup's rules (catalog_update.rs).
+namespace lab_app
+
+/// Seconds between two questions, also over a restart, and before a question is asked again.
+const GAP_S: i64 = 30
+const RETRY_S: i64 = 60
+const TRIES: u64 = 3
+const MOST_ASKED: u64 = 300
+/// Answers older than a week would not fit to new ones.
+const KEEP_S: i64 = 604800
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// Waits, and asks four times a second whether to go on.
+priv fn rest(seconds: i64, go: || -> bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + (if seconds > 0 { seconds } else { 0 }).to_u64() * 1000000000
+    while go() { if std.sys.Clock.now() >= end { return true }; std.sys.Clock.sleep(std.time.millis(250)) }
+    false
+}
+
+priv fn number_in(path: str) -> Option<i64> needs { std.sys.Fs } { if (try std.sys.Fs.read_text(path)).ok() is .Some(t) { (try std.text.parse_i64(t.trim())).ok() } else { .None } }
+
+priv fn clear_folder(dir: str) needs { std.sys.Fs } { if (try std.sys.Fs.list(dir)).ok() is .Some(all) { for e in all { if e.name.ends_with(".json") || e.name == "started" { let _ = try std.sys.Fs.remove("$dir/${e.name}") } } } }
+
+/// How long an update takes that asks this often.
+pub fn duration_text(asked: u64) -> str {
+    let m = (asked * 30 + 59) / 60
+    if m < 60 { "about ${if m == 0 { 1 } else { m }} min" } else { "about ${m / 60} h ${m % 60} min" }
+}
+
+/// Asks the shop for all its parts and puts them in place of the old ones. `known` says how many parts each category
+/// had, `ask` sends one question and gives the answer or what went wrong, and `tell` hears how far it is and says whether to go on. Gives why it stopped;
+/// nothing when all is new, and "Cancelled." when the user stopped it.
+pub fn update_books(f: lab_catalog.Folders, known: Vec<(str, str, u64)>, ask: |str| -> (Vec<u8>, str), tell: |str| -> bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if f.cache == "" { return "Update stopped: there is no folder for it. Press Update to continue." }
+    let dir = "${f.cache}/catalog-update"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    if number_in("$dir/started") is .Some(t) {
+        if now_s() - t > KEEP_S { clear_folder(dir); let _ = tell("Starting over: the saved progress is more than a week old.") }
+    } else { clear_folder(dir) }
+    if number_in("$dir/started").is_none() { let _ = try std.sys.Fs.write("$dir/started", std.bytes.of_str("${now_s()}")) }
+    let plan = lab_catalog.Planner.new(known)
+    let found: Vec<lab_catalog.BookItem> = []
+    let asked: u64 = 0
+    while plan.next() is .Some(q) {
+        if !tell("Updating Thorlabs: ${q.0} · request ${plan.done + 1} of about ${plan.done + plan.left()} · ${duration_text(plan.left())} left") { return "Cancelled." }
+        let large = plan.page > lab_catalog.SMALL_PAGE
+        let file = "$dir/${lab_catalog.page_file(q.1, q.2)}"
+        let old = (try std.sys.Fs.read(file)).ok()
+        let answer: Vec<u8> = []
+        let why = ""
+        if old is .Some(b) { answer = b.clone() } else {
+            if asked >= MOST_ASKED { return "Update stopped after $MOST_ASKED requests. The old parts are kept." }
+            asked += 1
+            for n in 0..(if large { 1 } else { TRIES }) {
+                if n > 0 && !rest(RETRY_S, { => tell("") }) { return "Cancelled." }
+                let last = number_in("${f.cache}/last-request") ?? 0
+                let need = GAP_S - (now_s() - last)
+                if !rest(if need > GAP_S { GAP_S } else { need }, { => tell("") }) { return "Cancelled." }
+                let _ = try std.sys.Fs.write("${f.cache}/last-request", std.bytes.of_str("${now_s()}"))
+                let got = ask(lab_catalog.shop_question(q.1, q.2, plan.page))
+                answer = got.0.clone()
+                why = got.1.clone()
+                if why == "" { break }
+                if why == "Cancelled." { return why }
+            }
+        }
+        // A large page gets one try. When it fails, the rest is asked in small pages.
+        if why != "" { if large { plan.page = lab_catalog.SMALL_PAGE; continue }; return "Update stopped: $why. Press Update to continue." }
+        let page = (try lab_catalog.read_shop_page(answer, q.0)).ok()
+        let .Some(p) = page else {
+            if old.is_none() && large { plan.page = lab_catalog.SMALL_PAGE; continue }
+            return "Update stopped: Thorlabs search results are no longer in the expected format. The old parts are kept."
+        }
+        if old.is_none() { let _ = try lab_catalog.put_file(file, answer) }
+        for i in p.items { found.push(i.clone()) }
+        plan.accept(p)
+    }
+    // Much fewer parts than before mean that the shop changed.
+    for s in lab_catalog.SECTIONS {
+        let had: u64 = 0
+        for k in known { if k.0 == s { had += k.2 } }
+        let got = lab_catalog.Books.of([[i.clone() for i in found if i.category[0] == s]], 0).items.len()
+        if got == 0 || got * 10 < had * 7 { clear_folder(dir); return "Update stopped: $s returned ${lab_core.format_count(got)} parts, last time ${lab_core.format_count(had)}. The site may have changed; the old parts are kept." }
+    }
+    let all = lab_catalog.Books.of([move found], 0)
+    if (try lab_catalog.put_file("${f.cache}/thorlabs.index", std.bytes.of_str(lab_catalog.index_text("${now_s()}", all.items)))).ok().is_none() { return "Update stopped: the new parts could not be written. Press Update to continue." }
+    clear_folder(dir)
+    ""
+}
+
+/// Sends one question to the shop.
+pub fn ask_shop(f: lab_catalog.Folders, body: str, stop: || -> bool) -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Process } {
+    let to = "${f.cache}/catalog-update/answer.part"
+    let why = try { fetch_file(lab_catalog.SHOP, to, body, MOST_BYTES, stop)?; "" } catch { lab_import.ImportError { text } => text }
+    let b = (try std.sys.Fs.read(to)).ok() ?? []
+    let _ = try std.sys.Fs.remove(to)
+    (b, why)
+}
+
+/// The picture of a product, `THUMB` pixels wide and high on white, from its file or from the shop. Empty without one.
+pub fn product_picture(url: str, file: str, stop: || -> bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let raw = (try std.sys.Fs.read(file)).ok() ?? []
+    if raw.len() == 0 && url != "" {
+        if (try std.path.parent(file)).ok() is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+        if (try fetch_file(url, "$file.part", "", 20000000, stop)).ok().is_none() { let _ = try std.sys.Fs.remove("$file.part"); return [] }
+        let _ = try std.sys.Fs.rename("$file.part", file)
+        raw = (try std.sys.Fs.read(file)).ok() ?? []
+    }
+    let .Some(p) = (try image.decode(raw, image.Caps.default())).ok() else { return [] }
+    // It keeps its shape inside the square.
+    let long = if p.w > p.h { p.w } else { p.h }
+    let w = least(p.w.to_u64() * THUMB / long.to_u64() + 1, THUMB).to_u32()
+    let h = least(p.h.to_u64() * THUMB / long.to_u64() + 1, THUMB).to_u32()
+    let .Some(q) = (try image.resize(p, w, h)).ok() else { return [] }
+    let out: Vec<u8> = Vec.filled(THUMB * THUMB * 4, 255u8)
+    let x0 = (THUMB - w.to_u64()) / 2
+    let y0 = (THUMB - h.to_u64()) / 2
+    for y in 0..h.to_u64() { for x in 0..w.to_u64() {
+        let i = 4 * (y * w.to_u64() + x)
+        let at = 4 * ((y0 + y) * THUMB + x0 + x)
+        let a = q.pixels[i + 3].to_f32() / 255.0
+        for k in 0..3u64 { out[at + k] = (255.0 + (q.pixels[i + k].to_f32() - 255.0) * a).to_u8() }
+    } }
+    move out
+}

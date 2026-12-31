@@ -1,0 +1,210 @@
+/// The two export sheets: the 3D view or the page as a PNG picture, and the top view as an SVG drawing with its own
+/// preview, in which the drawing can still be changed.
+namespace lab_app
+
+/// The place for the preview; `main` fills it.
+pub const PREVIEW_SLOT: u32 = 8
+pub const PREVIEW_W: f32 = 740.0
+pub const PREVIEW_H: f32 = 520.0
+
+/// A PNG file that `main` writes: where, how large, and whether it shows the 2D page.
+pub struct PngOrder { path: str, wide: u64, high: u64, page: bool }
+
+fn State.open_svg_sheet(mut s: State) {
+    s.page_ready()
+    s.export = lab_draw.Editor { frames: false, draft: s.project.doc.drawing() }
+    s.export.reload(s.sheet, s.project.doc.drawing())
+    s.draw_preview()
+    s.open_layer(.ExportSvg)
+}
+
+fn State.draw_preview(mut s: State) { s.export.draw(s.sheet, s.all); s.export_rev += 1 }
+
+/// The size of the picture in the window, in pixels.
+priv fn State.screen_size(s: State) -> (u64, u64) { let p = s.picture_place(); (std.f32.round((p.2 * s.scale).max(16.0)).to_u64(), std.f32.round((p.3 * s.scale).max(16.0)).to_u64()) }
+
+fn State.open_png_sheet(mut s: State) {
+    let size = s.screen_size()
+    s.png = ["${size.0}", "${size.1}"]
+    s.png_why = ""
+    s.open_layer(.ExportPng)
+}
+
+/// The buttons of both sheets that need no file.
+fn State.export_step(mut s: State, id: str) {
+    match id {
+        "png.screen" => { let z = s.screen_size(); s.png = ["${z.0}", "${z.1}"]; s.png_why = "" }
+        "png.double" => { let z = s.screen_size(); s.png = ["${2 * z.0}", "${2 * z.1}"]; s.png_why = "" }
+        "png.4k" => { s.png = ["3840", "2160"]; s.png_why = "" }
+        _ => if id.starts_with("svg.") { let what = id[4..].clone(); if s.export.action(s.sheet, s.all, what) { s.draw_preview() } }
+    }
+}
+
+/// The typed size, or none when it cannot be used.
+pub fn png_size(typed: [str; 2]) -> Option<(u64, u64)> {
+    let n: Vec<u64> = []
+    for t in typed { if (try std.num.parse_f64(t.trim())).ok() is .Some(x) && x >= 16.0 && x <= 8192.0 { n.push(x.to_u64()) } }
+    if n.len() == 2 { .Some((n[0], n[1])) } else { .None }
+}
+
+/// The pointer on the preview.
+fn State.preview_step(mut s: State, step: PaperStep, x: f64, y: f64) {
+    let w = PREVIEW_W.to_f64()
+    let h = PREVIEW_H.to_f64()
+    match step {
+        .Down(button) => if button == .Left { s.pulling = true; if s.export.down(s.sheet, s.all, x, y, w, h) { s.draw_preview() } }
+        .Move => if s.pulling && s.export.move_to(x, y, w, h) { s.draw_preview() }
+        .Up => if s.pulling { s.pulling = false; if s.export.up(s.sheet, s.all, x, y, w, h) { s.draw_preview() } }
+        .Wheel(n) => if n != 0.0 { s.export_step(if n > 0.0 { "svg.zoom:in" } else { "svg.zoom:out" }) }
+        .Cancel => { s.pulling = false; s.export.let_go() }
+        .Over(_) => {}
+    }
+}
+
+/// Keeps what was changed in the sheet with the project, as one undo step.
+fn State.keep_export(mut s: State) {
+    let now = s.export.settings()
+    if now == s.project.doc.drawing() { return }
+    s.page_ready()
+    try {
+        let _ = s.history.execute_labeled(mut s.project.doc, lab_core.set_drawing(now), "Edit SVG export")?
+        s.page_reload()
+        s.repage()
+    } catch { lab_core.CommandError { text } => s.trouble(text) }
+}
+
+/// What is selected in the preview, and how it differs from the 3D layout.
+pub fn export_words(s: State) -> str {
+    let id = s.export.part()
+    if id == 0 { return "No part selected. Click one in the preview or the list." }
+    let name = s.sheet.name_of(id)
+    if s.sheet.is_none(id) { return "$name: not shown (2D symbol: None)" }
+    let .Some(p) = s.export.draft.part(id) else { return "$name: unchanged" }
+    if !p.is_edited() { return "$name: unchanged" }
+    let out: Vec<str> = []
+    if p.dx != 0.0 || p.dy != 0.0 { out.push("moved ${std.text.fmt_f64_fixed(p.dx, 1)}, ${std.text.fmt_f64_fixed(p.dy, 1)} mm") }
+    if p.rotation != 0.0 { out.push("turned ${std.text.fmt_f64_fixed(p.rotation, 0)}°") }
+    if p.scale != 1.0 { out.push("scale ${std.text.fmt_f64_fixed(p.scale, 2)}") }
+    if p.label_dx != 0.0 || p.label_dy != 0.0 { out.push("label moved") }
+    if p.hidden { out.push("hidden") }
+    "$name: ${std.text.join(out, ", ")}"
+}
+
+/// A drawing for the screen or a picture: dashes in pieces, and the texts as outlines.
+fn State.drawable(mut s: State, page: str) -> str { let svg = lab_draw.with_dashes(page); if s.letters.ready() { s.letters.draw_into(svg) } else { move svg } }
+
+/// The picture of the 3D view or of the page, without frames, handles and marks. The 3D view is clear behind the room.
+pub fn State.png_picture(mut s: State, wide: u64, high: u64, page: bool) -> Option<image.Image> needs { std.tasks.Tasks } {
+    if page {
+        s.page_ready()
+        let drawn = s.sheet.render(s.all, s.ed.settings(), lab_draw.PageOptions { aspect: wide.to_f64() / high.to_f64(), dim_old: true }).svg.clone()
+        let .Some(pixels) = svg_pixels(s.drawable(drawn), wide, high) else { return .None }
+        // The paper has no holes; the renderer rounds some of it to 254.
+        for i in 0..wide * high { pixels[4 * i + 3] = 255 }
+        return .Some(image.Image { w: wide.to_u32(), h: high.to_u32(), pixels: move pixels })
+    }
+    let none = math.Vec3.ZERO
+    s.scene.clear_tools()
+    let p = lab_render.Painter {}
+    p.draw(s.scene.view, s.camera, lab_render.Shot { wide, high, beams: s.beams, shadows: with_shadows(s.settings), sky: [none, none, none], clear: true }, 1, [], [])
+    .Some(image.Image { w: wide.to_u32(), h: high.to_u32(), pixels: std.mem.replace(mut p.pixels, []) })
+}
+
+/// Writes the PNG file that was asked for.
+pub fn State.write_png(mut s: State) needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(o) = std.mem.replace(mut s.png_to, .None) else { return }
+    let ok = false
+    if s.png_picture(o.wide, o.high, o.page) is .Some(pic) && (try image.png_encode(pic)).ok() is .Some(bytes) { ok = (try lab_file.write_whole(o.path, bytes)).is_ok() }
+    // The gizmo comes back with the next picture.
+    s.rev += 1
+    if ok { s.say("Exported ${std.path.file_name(lab_system.plain(o.path)) ?? o.path}") } else { s.trouble("The image could not be written.") }
+}
+
+// ---- drawing ----
+
+priv fn old_beams(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, svg: bool) {
+    let note = s.beams_note()
+    if note != "" { lab_widgets.wrapped(mut v, "beams", "⚠ $note. The export shows the last calculation${if svg { "." } else { ", with the old beams faint." }} Cancel and recalculate for current beams.", w, t.warning) }
+}
+
+priv fn sheet_end(mut v: ui.View<Msg>, t: lab_widgets.Look, go: str) {
+    v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Dismiss)
+        lab_widgets.pill(mut v, "export", "Export…", t, true, 1, .Run(go.clone()))
+    }
+    v.key(.Enter, ui.Mods {}, .Run(go.clone()))
+}
+
+pub fn png_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    sheet(mut v, t, 380.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Export image", 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "what", if s.shown == .Diagram { "The page as a PNG, in pixels." } else { "The current view as a PNG, in pixels." }, 11.0, lab_widgets.REGULAR, t.soft)
+        v.row("size", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..2u64 {
+                if i == 1 { lab_widgets.ink_text(mut v, "times", "×", 13.0, lab_widgets.REGULAR, t.soft) }
+                let st = v.style(ui.Style { bg: .Some(t.field), radius: 6.0, border_w: t.line, border: .Some(t.field_border), pressed_border: .Some(t.accent), color: .Some(t.text), caret_ink: .Some(t.text), font: lab_widgets.body(), pad: ui.Insets.xy(8.0, 0.0) })
+                v.field("n$i", if i == 0 { "Width" } else { "Height" }, s.png[i], ui.FieldSpec { w: .Fill, h: .Fixed(28.0), font: .Some(lab_widgets.body()), style: st }) { move x => .PngSize(i, move x) }
+                v.describe_label(if i == 0 { "Width" } else { "Height" })
+                v.on_key(.Enter, ui.Mods {}, .Run("set.png.go"))
+            }
+        }
+        let all: [(str, str); 3] = [("screen", "Screen"), ("double", "2×"), ("4k", "4K (3840×2160)")]
+        let wide = lab_widgets.shared_widths(mut v, [b.1.clone() for b in all], 338.0, 8.0)
+        v.row("presets", ui.Box { h: .Hug, gap: 8.0 }) { mut v => for i in 0..3u64 { lab_widgets.pill_w(mut v, all[i].0, all[i].1, t, true, 0, .Fixed(wide[i]), "", .Run("set.png.${all[i].0}")) } }
+        old_beams(s, mut v, t, 338.0, false)
+        if s.png_why != "" { lab_widgets.wrapped(mut v, "why", "⚠ ${s.png_why}", 338.0, t.danger) }
+        sheet_end(mut v, t, "set.png.go")
+    }
+}
+
+/// A row of buttons of the sheet: label, action and whether it is on.
+priv fn keys_line(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, all: [(str, str, bool)]) {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+        for b in all { if b.1 == "" { lab_widgets.ink_text(mut v, b.0, b.0, 12.0, lab_widgets.REGULAR, t.text) } else { lab_widgets.pill(mut v, b.1, b.0, t, true, if b.2 { 1 } else { 0 }, .Run("set.svg.${b.1}")) } }
+    }
+}
+
+pub fn svg_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let e = s.export.draft.clone()
+    sheet(mut v, t, 1100.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Export SVG (Top View)", 15.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "what", lab_widgets.cut(mut v, "Vector top-view drawing. Click a part in the preview to select it, drag to move it. Scroll to zoom, drag empty paper to pan when zoomed. Changes affect the exported drawing only, not the 3D scene.", lab_widgets.caption(), 1058.0), 11.0, lab_widgets.REGULAR, t.soft)
+        v.row("middle", ui.Box { h: .Fixed(PREVIEW_H), gap: 16.0 }) { mut v =>
+            v.stack("preview", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), radius: 6.0, clip_children: true }), w: .Fixed(PREVIEW_W), h: .Fixed(PREVIEW_H) }) { mut v => lab_widgets.slot_image(mut v, "pixels", PREVIEW_W, PREVIEW_H, PREVIEW_SLOT) }
+            v.describe_label("Preview of the drawing")
+            v.on_input { move e =>
+                let step: PaperStep = match e.kind { .Down { button, clicks: _ } => .Down(button), .Move => if s.pulling { .Move } else { return .Pass }, .Up { .. } => .Up, .Wheel { dx: _, dy, precise: _ } => .Wheel(-dy.to_f64()), .Cancel => .Cancel, _ => return .Pass }
+                .Send(.Preview { step, x: e.x.to_f64(), y: e.y.to_f64() })
+            }
+            v.col("side", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0 }) { mut v =>
+                lab_widgets.ink_text(mut v, "drawing", "Drawing", 11.0, lab_widgets.REGULAR, t.soft)
+                keys_line(mut v, "kind", t, [("Real outline", "mode:outline", !e.symbols), ("Symbols", "mode:symbols", e.symbols)])
+                keys_line(mut v, "holes", t, [(if e.holes { "Holes: On" } else { "Holes: Off" }, "holes", false), (if e.labels { "Labels: On" } else { "Labels: Off" }, "labels", false)])
+                keys_line(mut v, "margin", t, [("Margin −", "margin:-1", false), ("${std.text.fmt_f64_fixed(e.margin, 0)}%", "", false), ("+", "margin:1", false)])
+                keys_line(mut v, "theme", t, [("Theme: ${match e.theme { .Light => "Light", .Dark => "Dark", .BlackWhite => "B/W" }}", "theme", false), (if e.crop { "Crop: Optics" } else { "Crop: Platform" }, "crop", false)])
+                keys_line(mut v, "arrows", t, [(if e.arrows { "Arrows: On" } else { "Arrows: Off" }, "arrows", false)])
+                keys_line(mut v, "zoom", t, [("Zoom", "", false), ("−", "zoom:out", false), ("${std.f64.round(s.export.zoom * 100.0).to_u64()}%", "", false), ("+", "zoom:in", false), ("Fit", "zoom:fit", false)])
+                lab_widgets.ink_text(mut v, "parts", "Parts", 11.0, lab_widgets.REGULAR, t.soft)
+                v.scroll("list", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), radius: 6.0, clip_children: true }), w: .Fixed(300.0), h: .Fixed(140.0) }) { mut v =>
+                    for p in s.sheet.parts {
+                        if !p.optical { continue }
+                        let on = s.export.part() == p.node
+                        let edit = s.export.draft.part(p.node)
+                        let hidden = p.none || (if edit is .Some(x) { x.hidden } else { false })
+                        let words = "${if hidden { "hidden" } else if edit is .Some(x) && x.is_edited() { "edited" } else { "" }}${if p.symbol.is_some() { " ◇" } else { "" }}"
+                        v.row("p${p.node}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent.with_alpha(0.35) } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) } }), w: .Fixed(300.0), h: .Fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, p.name, ui.Font.sized(12.0, lab_widgets.REGULAR), 210.0), 12.0, lab_widgets.REGULAR, if hidden { t.faint } else { t.text })
+                            v.spacer("free", .Fill, .Fixed(1.0))
+                            lab_widgets.ink_text(mut v, "state", words, 11.0, lab_widgets.REGULAR, t.faint)
+                        }
+                        v.describe_label("${p.name} $words")
+                        v.on_click(.Run("set.svg.select-id:${p.node}"))
+                    }
+                }
+                lab_widgets.wrapped(mut v, "chosen", export_words(s), 300.0, t.soft)
+            }
+        }
+        old_beams(s, mut v, t, 1058.0, true)
+        sheet_end(mut v, t, "set.svg.go")
+    }
+}

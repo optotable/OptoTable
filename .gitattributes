@@ -1,0 +1,6 @@
+testdata/** -text
+*.blood text eol=lf
+*.sh text eol=lf
+packaging/** text eol=lf
+*.png binary
+*.ico binary

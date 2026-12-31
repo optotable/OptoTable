@@ -1,0 +1,350 @@
+namespace lab_cli
+
+pub fn usage() -> str {
+    "usage:
+  optotable-cli --help | --version
+  optotable-cli info     <project> [--json]
+  optotable-cli list     <project> [--json]
+  optotable-cli bom      <project> [-o out.csv]
+  optotable-cli validate <project> [--physics] [--shapes] [--json]
+  optotable-cli export-svg <project> -o out.svg [--holes] [--no-labels] [--symbols] [--theme light|dark|bw] [--no-crop] [--arrows]
+                        (top view with symbols, beams and scale bar)
+  optotable-cli export-modes <project> -o modes.json
+                        (optical modes, elements in beam order and unitary matrix as JSON)
+  optotable-cli diff     <old> <new> [--json]
+                        (parts added, removed, moved and changed, matched by node id)
+  optotable-cli convert  <in.step> <out.glb> [--up y|z] [--gap <mm>] [--turn <rad>]
+                        (CAD part to triangles, with a short report; y is up when --up is left out)
+  optotable-cli import   <in.step> <library folder> [--up y|z] [--gap <mm>] [--turn <rad>]
+                        (the same, as a part of a library with three levels of detail)
+  optotable-cli catalog  [--search <text>]
+  optotable-cli status   [--planned]
+                         (which LabSetup functions work in this project)
+  optotable-cli live     <command> [--pid N] [--doc TOKEN] [--json ARGS] [--arg value ...]
+                         (drives the running window; see 'optotable-cli live --help')
+  optotable-cli mcp      MCP server on stdin/stdout for AI agents (the live commands as tools)
+  optotable-cli agents   install | uninstall | status
+                         (registers 'optotable-cli mcp' with the coding-agent CLIs on this PC)
+"
+}
+
+/// A command with its arguments.
+pub enum Cmd {
+    Help
+    Version
+    Info { path: str, json: bool = false }
+    List { path: str, json: bool = false }
+    Bom { path: str, out: str }
+    Validate { path: str, physics: bool, shapes: bool = false, json: bool = false }
+    ExportSvg { path: str, out: str, flags: SvgFlags }
+    ExportModes { path: str, out: str }
+    Diff { older: str, newer: str, json: bool = false }
+    Convert { path: str, out: str, wish: lab_step.Wish }
+    Import { path: str, out: str, wish: lab_step.Wish }
+    Catalog(str)
+    Status { planned: bool }
+    LiveHelp
+    Live { pid: Option<u64>, line: str }
+    Mcp
+    /// "install", "uninstall" or "status".
+    Agents(str)
+}
+
+pub struct UsageError { text: str }
+
+fn wrong(text: str) -> UsageError { UsageError { text: text.clone() } }
+
+/// What the words of `export-svg` change about the page that is saved with the project.
+@derive(Copy, Eq)
+pub struct SvgFlags { holes: bool = false, labels: bool = true, symbols: bool = false, theme: Option<lab_core.PageTheme> = .None, crop: bool = true, arrows: bool = false }
+
+/// The saved page with these changes: they only switch things on, or the names and the crop off.
+pub fn SvgFlags.over(f: SvgFlags, move set: lab_core.PageSettings) -> lab_core.PageSettings {
+    set.holes = set.holes || f.holes
+    set.symbols = set.symbols || f.symbols
+    set.labels = set.labels && f.labels
+    set.crop = set.crop && f.crop
+    set.arrows = set.arrows || f.arrows
+    if f.theme is .Some(t) { set.theme = t }
+    move set
+}
+
+/// Reads the words after the program name.
+pub fn parse(args: Vec<str>) -> Cmd fails { UsageError } {
+    if args.len() == 0 { fail wrong("no command given") }
+    let cmd = args[0].clone()
+    let alone = args.len() == 1
+    if cmd == "live" { return parse_live(args)? }
+    if cmd == "mcp" && alone { return .Mcp }
+    if cmd == "agents" { return if args.len() == 2 && (args[1] == "install" || args[1] == "uninstall" || args[1] == "status") { .Agents(args[1].clone()) } else { fail wrong("'agents' needs install, uninstall or status") } }
+    let path = ""
+    let out = ""
+    let search = ""
+    let planned = false
+    let options = SvgFlags {}
+    let svg = cmd == "export-svg"
+    let physics = false
+    let shapes = false
+    let json = false
+    let wish = lab_step.Wish {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--json" && (cmd == "info" || cmd == "list" || cmd == "diff" || cmd == "validate") { json = true }
+        else if svg && a == "--holes" { options.holes = true }
+        else if cmd == "validate" && a == "--physics" { physics = true }
+        else if cmd == "validate" && a == "--shapes" { physics = true; shapes = true }
+        else if svg && a == "--symbols" { options.symbols = true }
+        else if svg && a == "--no-labels" { options.labels = false }
+        else if svg && a == "--no-crop" { options.crop = false }
+        else if svg && a == "--arrows" { options.arrows = true }
+        else if svg && a == "--theme" {
+            let name = if i < args.len() { args[i].clone() } else { "" }
+            i += 1
+            options.theme = match name { "light" => .Some(.Light), "dark" => .Some(.Dark), "bw" | "black-white" => .Some(.BlackWhite), _ => fail wrong("--theme needs light, dark or bw") }
+        }
+        else if (svg || cmd == "bom" || cmd == "export-modes") && (a == "-o" || a == "--output") {
+            if i >= args.len() { fail wrong("-o needs a file name") }
+            out = args[i].clone()
+            i += 1
+        }
+        else if cmd == "catalog" && a == "--search" {
+            if i >= args.len() { fail wrong("--search needs text") }
+            search = args[i].clone()
+            i += 1
+        }
+        else if cmd == "status" && a == "--planned" { planned = true }
+        else if (cmd == "convert" || cmd == "import") && (a == "--up" || a == "--gap" || a == "--turn") {
+            let x = if i < args.len() { args[i].clone() } else { "" }
+            i += 1
+            if a == "--up" { wish.y_up = match x { "y" => true, "z" => false, _ => fail wrong("--up needs y or z") } } else {
+                let n = (try std.num.parse_f64(x)).ok() ?? 0.0
+                let least = if a == "--gap" { lab_step.LEAST_GAP } else { lab_step.LEAST_TURN }
+                if !(n >= least && n <= 10.0) { fail wrong("$a needs a number from $least to 10") }
+                if a == "--gap" { wish.fine.gap = n } else { wish.fine.turn = n }
+            }
+        }
+        else if a.starts_with("-") { fail wrong("unknown option '$a' for '$cmd'") }
+        else if path == "" && cmd != "catalog" { path = a.clone() }
+        else if (cmd == "convert" || cmd == "import" || cmd == "diff") && out == "" { out = a.clone() }
+        else { fail wrong("unexpected argument '$a'") }
+    }
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") && alone { return .Help }
+    if (cmd == "--version" || cmd == "-V") && alone { return .Version }
+    if cmd == "catalog" { return .Catalog(search) }
+    if cmd == "status" { return .Status { planned } }
+    if cmd == "convert" {
+        if out == "" { fail wrong("'convert' needs a STEP file and a name for the GLB file") }
+        return .Convert { path, out, wish }
+    }
+    if cmd == "import" {
+        if out == "" { fail wrong("'import' needs a STEP file and a library folder") }
+        return .Import { path, out, wish }
+    }
+    if cmd == "diff" {
+        if path == "" { fail wrong("'diff' needs two project files") }
+        if out == "" { fail wrong("'diff' needs a second project file") }
+        return .Diff { older: path, newer: out, json }
+    }
+    if cmd != "info" && cmd != "list" && cmd != "bom" && cmd != "validate" && cmd != "export-modes" && !svg { fail wrong("unknown command '$cmd'") }
+    if path == "" { fail wrong("'$cmd' needs a project file") }
+    if svg && out == "" { fail wrong("'export-svg' needs -o <file.svg>") }
+    if cmd == "export-modes" && out == "" { fail wrong("'export-modes' needs -o <file.json>") }
+    match cmd {
+        "info" => .Info { path, json }
+        "list" => .List { path, json }
+        "export-modes" => .ExportModes { path, out }
+        "bom" => .Bom { path, out }
+        "validate" => .Validate { path, physics, shapes, json }
+        _ => .ExportSvg { path, out, flags: options }
+    }
+}
+
+/// What a command prints, and its exit code: 0 done, 1 problems found, 2 wrong use or a file error.
+pub struct Reply { code: u8 = 0, out: str = "", err: str = "" }
+
+pub fn info_text(p: lab_file.Project) -> str {
+    let out = "title:        ${p.doc.name}\nformat:       ${lab_core.SCHEMA_VERSION}\n${if p.migrated_from is .Some(v) { "migrated from format $v\n" } else { "" }}platforms:    ${p.doc.platforms.len()}\nparts:        ${p.doc.nodes.len()}\nconstraints:  ${constraint_count(p.doc)}\n"
+    for w in p.repairs { out.push("warning: $w\n") }
+    move out
+}
+
+priv fn constraint_count(d: lab_core.Document) -> u64 {
+    let n: u64 = 0
+    for x in d.nodes {
+        if x.attach is .Constrained { constraints } { n += constraints.len() }
+    }
+    n
+}
+
+priv fn two(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+priv fn parent_text(d: lab_core.Document, n: lab_core.Node) -> str {
+    match n.parent {
+        .Room => "room"
+        .Platform(p) => if d.platform(p) is .Some(x) { "platform ${x.name}" } else { "platform $p" }
+        .Node(p) => "node $p"
+    }
+}
+
+pub fn list_text(d: lab_core.Document, parts: lab_core.Parts) -> str {
+    let out = ""
+    for n in d.nodes {
+        let of = if parts.get(n.part) is .Some(def) { "${def.vendor}/${def.part_number}" } else { "/${n.part}" }
+        let parent = parent_text(d, n)
+        let r = lab_draw.turns_of(n.rotation)
+        out.push("${n.id}\t${n.name}\t$of\t$parent\t${two(n.position.x)},${two(n.position.y)},${two(n.position.z)}\t${two(r.0)},${two(r.1)},${two(r.2)}\n")
+    }
+    move out
+}
+
+priv fn texts_json(list: Vec<str>) -> str { "[${std.text.join([lab_core.json_text(x) for x in list], ",")}]" }
+priv fn on_lines(raw: str) -> str { "${std.json.format_pretty(raw) ?? raw}\n" }
+
+pub fn info_json(p: lab_file.Project) -> str {
+    on_lines("{\"constraints\":${constraint_count(p.doc)},\"format_version\":${lab_core.SCHEMA_VERSION},\"migrated_from\":${if p.migrated_from is .Some(v) { "$v" } else { "null" }},\"parts\":${p.doc.nodes.len()},\"platforms\":${p.doc.platforms.len()},\"title\":${lab_core.json_text(p.doc.name)},\"warnings\":${texts_json(p.repairs)}}")
+}
+
+priv fn three(a: f64, b: f64, c: f64) -> str { "[${lab_core.json_number(a)},${lab_core.json_number(b)},${lab_core.json_number(c)}]" }
+
+pub fn list_json(d: lab_core.Document, parts: lab_core.Parts) -> str {
+    let out: Vec<str> = []
+    for n in d.nodes {
+        let def = parts.get(n.part)
+        let vendor = if def is .Some(x) { x.vendor.clone() } else { "" }
+        let number = if def is .Some(x) { x.part_number.clone() } else { n.part.clone() }
+        let r = lab_draw.turns_of(n.rotation)
+        out.push("{\"id\":${n.id},\"name\":${lab_core.json_text(n.name)},\"parent\":${lab_core.json_text(parent_text(d, n))},\"part\":${lab_core.json_text(n.part)},\"part_number\":${lab_core.json_text(number)},\"position_mm\":${three(n.position.x, n.position.y, n.position.z)},\"rotation_zyx_deg\":${three(r.0, r.1, r.2)},\"vendor\":${lab_core.json_text(vendor)}}")
+    }
+    on_lines("[${std.text.join(out, ",")}]")
+}
+
+pub fn catalog_text(c: lab_catalog.Catalog, search: str) -> str {
+    let out = ""
+    for id in c.search(search, c.len()) { if c.get(id) is .Some(d) { out.push("${d.vendor}\t${d.part_number}\t${d.name}\n") } }
+    move out
+}
+
+/// The register with its counts.
+pub fn status_text(only_planned: bool) -> str {
+    let all = lab_live.features()
+    let out = ""
+    let areas: Vec<(str, u64, u64)> = []
+    for f in all {
+        let works = f.state == .Working
+        if !(only_planned && works) { out.push("${if works { "working" } else { "planned" }}\t${f.id}\t${f.title}\t${f.function}${if f.limits == "" { "" } else { "\t(${f.limits})" }}\n") }
+        let i = areas.find_index { a => a.0 == f.area } ?? areas.len()
+        if i == areas.len() { areas.push((f.area.clone(), 0, 0)) }
+        if works { areas[i].1 += 1 } else { areas[i].2 += 1 }
+    }
+    out.push("\n")
+    for a in areas { out.push("${a.0}: ${a.1} working, ${a.2} planned\n") }
+    let n = lab_live.count_features(all)
+    out.push("All: ${all.len()} LabSetup functions, ${n.0} working, ${n.1} planned\n")
+    move out
+}
+
+priv fn trouble(text: str) -> Reply { Reply { code: 2, err: "optotable-cli: $text\n" } }
+
+/// `cmd` with the parts that come with the program only.
+pub fn run(cmd: Cmd) -> Reply needs { std.sys.Env, std.sys.Fs } { run_with(cmd, lab_catalog.Folders {}) }
+
+/// The parts of the window and of optotable-cli: those of the program and the user's own. What could not be read is told in `heard`.
+priv fn library(own: lab_catalog.Folders, mut heard: str) -> lab_catalog.Catalog needs { std.sys.Env, std.sys.Fs } {
+    let l = lab_catalog.load_all(own)
+    for w in l.warnings { heard.push("library: ${w.path}: ${w.message}\n") }
+    l.catalog.clone()
+}
+
+/// `cmd` with the libraries in the user's folders too.
+pub fn run_with(cmd: Cmd, own: lab_catalog.Folders) -> Reply needs { std.sys.Env, std.sys.Fs } {
+    let heard = ""
+    let r = answer(cmd, own, mut heard)
+    r.err = "$heard${r.err}"
+    move r
+}
+
+priv fn answer(cmd: Cmd, own: lab_catalog.Folders, mut heard: str) -> Reply needs { std.sys.Env, std.sys.Fs } {
+    match cmd {
+        .Help => Reply { out: usage() }
+        .Version => Reply { out: "optotable-cli ${lab_system.VERSION}\n" }
+        // `main` does these two: they need the streams and the pipe.
+        .Live { .. } | .Mcp | .Agents(_) => trouble("this command needs the program itself")
+        .LiveHelp => Reply { out: "${lab_agent.help_text()}\n" }
+        .Status { planned } => Reply { out: status_text(planned) }
+        .Catalog(search) => Reply { out: catalog_text(library(own, mut heard), search) }
+        .Info { path, json } => try { let p = lab_file.open(path)?; Reply { out: if json { info_json(p) } else { info_text(p) } } } catch { lab_file.FileError { text } => trouble(text) }
+        .List { path, json } => try {
+            let d = lab_file.open(path)?.doc
+            let parts = library(own, mut heard).parts
+            Reply { out: if json { list_json(d, parts) } else { list_text(d, parts) } }
+        } catch { lab_file.FileError { text } => trouble(text) }
+        .Bom { path, out } => {
+            try {
+                let csv = lab_draw.bom_csv(lab_draw.bom_rows(lab_file.open(path)?.doc, library(own, mut heard).parts))
+                if out == "" { return Reply { out: move csv } }
+                lab_file.write_whole(out, std.bytes.of_str(csv))?
+                Reply {}
+            } catch { lab_file.FileError { text } => trouble(text) }
+        }
+        .ExportModes { path, out } => {
+            try {
+                let p = lab_file.open(path)?
+                let parts = library(own, mut heard).parts
+                add_own_parts(mut parts, p)
+                lab_file.write_whole(out, std.bytes.of_str(lab_draw.export_modes(p.doc, parts)))?
+                Reply { out: "wrote $out\n" }
+            } catch { lab_file.FileError { text } => trouble(text) }
+        }
+        .Diff { older, newer, json } => {
+            try {
+                let a = lab_file.open(older)?
+                let b = lab_file.open(newer)?
+                let parts = library(own, mut heard).parts
+                add_own_parts(mut parts, a)
+                add_own_parts(mut parts, b)
+                let d = lab_draw.compare(a.doc, b.doc, parts)
+                Reply { out: if json { "${d.to_json()}\n" } else { d.to_text() } }
+            } catch { lab_file.FileError { text } => trouble(text) }
+        }
+        .Validate { path, physics, shapes, json } => {
+            try {
+                let p = lab_file.open(path)?
+                let parts = library(own, mut heard).parts
+                if shapes { add_own_parts(mut parts, p) }
+                let problems: Vec<str> = p.repairs.clone()
+                let notes: Vec<str> = []
+                for m in lab_draw.missing_parts(p.doc, parts) { problems.push(m.clone()) }
+                if physics {
+                    let near = lab_view.Nearby {}
+                    if shapes { near.update(p.doc, parts, shapes_of(p)) }
+                    let beams = if shapes { lab_view.trace_blocked(p.doc, parts, near) } else { lab_optics.trace_document(p.doc, parts) }
+                    for i in lab_draw.preflight(p.doc, parts, beams, near.pairs) {
+                        let line = "${i.kind.label()}: ${i.message}"
+                        if i.kind == .Unattached { notes.push(move line) } else { problems.push(move line) }
+                    }
+                }
+                let code: u8 = if problems.len() == 0 { 0 } else { 1 }
+                if json { return Reply { code, out: on_lines("{\"notes\":${texts_json(notes)},\"ok\":${code == 0},\"path\":${lab_core.json_text(path)},\"problems\":${texts_json(problems)}}") } }
+                let out = std.text.join(["$path: $x\n" for x in notes], "")
+                if physics && !shapes { out.push("note: mesh collisions and mesh-blocked beams are only checked in the 3D viewport\n") }
+                if code == 0 { out.push("$path: ok\n") }
+                Reply { code, out: move out, err: std.text.join(["$path: $x\n" for x in problems], "") }
+            } catch { lab_file.FileError { text } => Reply { code: 1, err: "$text\n" } }
+        }
+        .Convert { path, out, wish } => convert(path, out, wish)
+        .Import { path, out, wish } => take_in(path, out, wish)
+        .ExportSvg { path, out, flags } => {
+            try {
+                let p = lab_file.open(path)?
+                let d = p.doc.clone()
+                let parts = library(own, mut heard).parts
+                add_own_parts(mut parts, p)
+                for m in shapes_of(p).models { parts.learn(m.0, m.1.points()) }
+                lab_file.write_whole(out, std.bytes.of_str(lab_draw.top_view_svg(d, parts, lab_optics.trace_document(d, parts), flags.over(d.drawing()))))?
+                Reply { out: "wrote $out\n" }
+            } catch { lab_file.FileError { text } => trouble(text) }
+        }
+    }
+}

@@ -1,0 +1,152 @@
+/// CAD parts of the open project. Their definitions and triangles come with the project file; the triangles
+/// are read by a worker beside the window, so the window never waits for them.
+namespace lab_app
+
+/// A mesh file to read: its name in the library, its bytes when the project has them, and the files it can be in.
+pub struct Errand { asset: str, bytes: Vec<u8>, paths: Vec<str> }
+
+/// What the worker brings back: the model, or why there is none.
+pub struct Fetched { asset: str, model: Option<lab_render.Model>, trouble: str }
+
+/// The 64 signs behind `blake3:`, when the name is a proper one.
+pub fn hex_of(asset: str) -> Option<str> {
+    if asset.len() != 71 || !asset.starts_with("blake3:") { return .None }
+    let hex = asset[7..]
+    if std.bytes.of_str(hex).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }) { .Some(hex.clone()) } else { .None }
+}
+
+/// The parts that come with a project, added to those of the library. A part of the library stays as it is.
+pub fn State.unpack(mut s: State) {
+    let defs: Vec<(lab_core.PartDef, lab_catalog.Origin)> = s.base.clone()
+    let own = s.own_parts()
+    for why in own.1 { s.trouble(why) }
+    for d in own.0 { defs.push((d.clone(), lab_catalog.Origin.Project)) }
+    s.catalog = lab_catalog.Catalog.build(move defs)
+    s.parts = s.catalog.parts.clone()
+    s.parts_rev += 1
+    for m in s.shelf.models { s.parts.learn(m.0, m.1.points()) }
+    s.near.clear()
+}
+
+/// The definitions that the project brings, and what is wrong with the others.
+pub fn State.own_parts(s: State) -> (Vec<lab_core.PartDef>, Vec<str>) { lab_catalog.project_parts([(e.name.clone(), e.data.clone()) for e in s.project.extras if e.name.ends_with(".toml")]) }
+
+/// Asks for the meshes that the project needs and that were not asked for yet.
+pub fn State.ask_for_meshes(mut s: State) {
+    for n in s.project.doc.nodes {
+        let .Some(def) = s.parts.get(n.part) else { continue }
+        let .Mesh { asset: name } = def.geometry else { continue }
+        let asset = name.clone()
+        s.want_mesh(asset)
+    }
+}
+
+/// Asks for one mesh, unless it was asked for before.
+pub fn State.want_mesh(mut s: State, asset: str) {
+    if s.asked.contains(asset) { return }
+    s.asked.push(asset.clone())
+    s.errands.push(s.errand(asset))
+}
+
+/// Where a mesh can be read: from the project, or from the first library that has it.
+pub fn State.errand(s: State, asset: str) -> Errand {
+    let .Some(hex) = hex_of(asset) else { return Errand { asset: asset.clone(), bytes: [], paths: [] } }
+    let bytes: Vec<u8> = []
+    for e in s.project.extras { if std.text.lower(e.name) == "parts/meshes/${std.text.lower(hex)}.glb" { bytes = e.data.clone() } }
+    Errand { asset: asset.clone(), bytes: move bytes, paths: ["$f/meshes/$hex.glb" for f in [s.library.clone(), s.folders.library.clone(), s.folders.theirs.clone()] if f != ""] }
+}
+
+/// Puts a part that was made or changed in the library that is shown.
+pub fn State.add_part(mut s: State, def: lab_core.PartDef, origin: lab_catalog.Origin) {
+    s.base.retain({ b => b.0.id != def.id })
+    s.base.push((def.clone(), origin))
+    s.forget_picture(def.id)
+    // A mesh that could not be read before may be there now.
+    if def.geometry is .Mesh { asset } { let a = asset.clone(); if !s.shelf.has(a) { s.asked.retain({ x => x != a }) } }
+    let was = s.message.clone()
+    s.unpack()
+    s.beams_old()
+    s.renew()
+    s.message = was
+}
+
+/// Gives back what the workers brought.
+pub fn State.take_news(mut s: State, move n: News) needs { std.sys.Fs, std.sys.Clock } {
+    match move n {
+        .File(f) => s.take_file_news(move f)
+        .Released { asked, found, trouble } => { s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }; s.take_release(asked, found, trouble) }
+        .Fetching { ticket, words, part } => if ticket == s.upgrade.ticket { s.upgrade.words = words; s.upgrade.far = part }
+        .Installer { ticket, path, trouble } => { s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }; s.take_installer(ticket, path, trouble) }
+        .Mesh(f) => { s.receive(move f); s.busy = if s.busy > 0 { s.busy - 1 } else { 0 } }
+        .Thumb { key, pixels } => {
+            s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }
+            if !key.starts_with("shot:") { s.pics_waiting = if s.pics_waiting > 0 { s.pics_waiting - 1 } else { 0 } }
+            if pixels.len() > 0 { s.pics_new.push((key, pixels)) }
+        }
+        .Progress { ticket, words, part } => {
+            if ticket == s.importing.ticket && s.importing.stage == .Working { s.importing.far = part; if s.importing.batch.is_none() { s.importing.words = words } }
+        }
+        .Downloaded { ticket, path, trouble } => {
+            s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }
+            if ticket != s.importing.ticket || ticket <= s.dead[1] { return }
+            if trouble != "" { s.import_failed(trouble); return }
+            s.importing.from_link = false
+            s.importing.vendor = if s.importing.link.contains("thorlabs") { 0 } else { s.importing.vendor }
+            s.importing.y_up = s.importing.vendor == 0
+            s.take_files([path])
+        }
+        .Imported(a) => { s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }; s.arrived(move a) }
+        .Books { books, warnings } => {
+            s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }
+            s.books = move books
+            s.shelves.ready = true
+            s.find_items()
+            if warnings.len() > 0 { s.trouble("${std.path.file_name(warnings[0].path) ?? warnings[0].path}: ${warnings[0].message}") }
+        }
+        .Updating { ticket, words } => { if ticket == 0 { s.busy = if s.busy > 0 { s.busy - 1 } else { 0 } } else if ticket == s.shelves.ticket { s.shelves.words = words } }
+        .Updated { ticket, trouble } => {
+            s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }
+            if ticket != s.shelves.ticket { return }
+            s.shelves.ticket = 0
+            s.shelves.words = if trouble == "Cancelled." { "Update cancelled. Press Update to continue." } else { trouble.clone() }
+            if trouble == "" { s.jobs.push(.Books(s.folders.clone())); s.say("The Thorlabs catalog is up to date.") }
+        }
+    }
+}
+
+/// Reads one mesh file. This is slow, and runs beside the window.
+pub fn fetch(e: Errand) -> Fetched needs { std.sys.Fs } {
+    let bytes = e.bytes.clone()
+    for p in e.paths { if bytes.len() == 0 { bytes = (try std.sys.Fs.read(p)).ok() ?? [] } }
+    let none = Fetched { asset: e.asset.clone(), model: .None, trouble: "" }
+    if bytes.len() == 0 { none.trouble = "its mesh is neither in the project nor in the library."; return none }
+    if lab_import.asset_name(bytes) != std.text.lower(e.asset) { none.trouble = "its mesh is damaged."; return none }
+    try {
+        let m = lab_render.Model { levels: [] }
+        for l in lab_step.read_levels(bytes)? { m.levels.push([{ let c = k.coat ?? lab_step.PLAIN; (lab_render.stuff_of(c.color, c.metal, c.rough), k.mesh.clone()) } for k in l]) }
+        if m.levels.len() == 0 || (m.levels[0].all { k => k.1.corners.len() == 0 }) { none.trouble = "its mesh is empty."; return none }
+        Fetched { asset: e.asset.clone(), model: .Some(move m), trouble: "" }
+    } catch { lab_step.StepError { text, .. } => { none.trouble = move text; none } }
+}
+
+/// Puts a mesh that was read on the shelf and shows it.
+pub fn State.receive(mut s: State, move f: Fetched) {
+    s.waiting = if s.waiting > 0 { s.waiting - 1 } else { 0 }
+    if f.model is .None {
+        let name = f.asset.clone()
+        for d in s.parts.defs { if d.geometry is .Mesh { asset } && asset == f.asset { name = d.name.clone() } }
+        s.trouble("$name cannot be shown: ${f.trouble}")
+        return
+    }
+    if std.mem.replace(mut f.model, .None) is .Some(m) { s.parts.learn(f.asset, m.points()); s.parts_rev += 1; s.shelf.models.push((f.asset.clone(), move m)) }
+    if s.placing != "" { s.ghost_look = .Some(s.ghost_shape(s.placing)); s.ghosts += 1 }
+    if s.wizard_waits != "" { let id = s.wizard_waits.clone(); s.define_connectors(id) }
+    // The shapes are all there: now the parts can be compared, and stop beams.
+    // Beams that were up to date are followed again, for the new shape may stand in one.
+    if s.carried.is_none() {
+        if s.waiting > 0 { s.build(); s.page_due = s.page_waits(); if !s.page_due { s.sheet = s.page_sheet() }; s.repage(); return }
+        let again = s.store.fresh.clone()
+        s.renew()
+        if again.len() > 0 { s.calculate(.Some(again)); s.redraw_beams() }
+    }
+}

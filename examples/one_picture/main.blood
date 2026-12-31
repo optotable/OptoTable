@@ -1,0 +1,29 @@
+/// Draws a box and a cylinder and saves the picture:  one_picture out.png
+namespace one_picture
+
+/// Two shapes with their looks. Lengths are in millimetres, and +Z is up.
+priv fn shapes() -> lab_render.Scene {
+    let s = lab_render.Scene {}
+    s.stuffs = [
+        lab_render.Stuff { color: lab_render.rgb(40.0, 110.0, 200.0) }
+        lab_render.Stuff { color: lab_render.rgb(200.0, 200.0, 205.0), metal: 0.9, rough: 0.3 }
+    ]
+    // Without a number in `node` a shape is drawn, but `pick` does not find it.
+    s.add_mesh(lab_geom.box_mesh(math.DVec3.new(60.0, 40.0, 10.0)), math.DVec3.ZERO, math.DQuat.IDENTITY, lab_render.Face { node: 1, ..lab_render.like(0) }, true)
+    s.add_mesh(lab_geom.cylinder_mesh(12.0, 40.0, 64), math.DVec3.new(0.0, 0.0, 25.0), math.DQuat.IDENTITY, lab_render.Face { node: 2, ..lab_render.like(1) }, true)
+    move s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: one_picture out.png"); return 2 }
+        let s = shapes()
+        let p = lab_render.Painter {}
+        let grey = math.Vec3.new(60.0, 62.0, 68.0)
+        p.draw(s, s.portrait(), lab_render.Shot { wide: 640, high: 400, sky: [grey, grey, grey] }, 1, [], [])
+        let .Some(png) = (try image.png_encode(image.Image { w: 640, h: 400, pixels: p.pixels.clone() })).ok() else { return 1 }
+        if (try std.sys.Fs.write_atomic(args[0], png)).ok().is_none() { std.sys.Stdio.eprintln("${args[0]} cannot be written."); return 2 }
+        0
+    }
+}

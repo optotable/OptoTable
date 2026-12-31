@@ -1,0 +1,130 @@
+/// Who draws the 3D view: the processor, or the NVIDIA card when this PC has one and the user lets it. Everything else
+/// (exports, thumbnails, the part box) is always drawn by the processor.
+namespace lab_app
+
+/// What the window knows about the painter.
+pub struct Drawing {
+    /// The name of the card while it draws, and why it does not.
+    card: str = ""
+    why: str = ""
+    /// The card was asked for; it is asked again only after the user applied the settings.
+    asked: bool = false
+    starting: bool = false
+    /// The card was given back because nothing moved for a while; the next picture asks for it.
+    resting: bool = false
+    /// While things move, one look per pixel is enough. A card that is fast enough goes on with four.
+    quick: bool = true
+}
+
+/// A card that was started beside the window, or why there is none.
+pub struct CardNews { card: Option<lab_cuda.Card> = .None, why: str = "" }
+
+/// Starts a card for each ask. The driver needs a moment for that, and more when it sees the code for the first time.
+pub fn start_cards(asks: std.sync.Channel<u64>, got: std.sync.Channel<CardNews>) needs { lab_cuda.Driver } {
+    while (try asks.recv()).ok().is_some() {
+        try { got.try_send(CardNews { card: .Some(lab_cuda.open()?) }) } catch { lab_cuda.CardError { text, .. } => got.try_send(CardNews { why: text.clone() }) }
+    }
+}
+
+/// Both painters, and the picture that was drawn last.
+pub struct Painters {
+    processor: lab_render.Painter = lab_render.Painter {}
+    card: Option<lab_cuda.Card> = .None
+    pixels: Vec<u8> = []
+    left: Vec<u8> = []
+    /// How fine the picture is while it moves, and how many pictures with four looks took too long one after the other.
+    fine: f32 = 1.0
+    late: u64 = 0
+    /// When the last picture was drawn.
+    last: u64 = 0
+}
+
+/// An open card stays awake, which costs some watts. After this time without a new picture it may sleep.
+const REST_NS: u64 = 60000000000
+
+pub fn State.wants_card(s: State) -> bool { lab_cuda.is_offered() && s.settings.painter != .Processor }
+
+/// "In use: ..." of the settings.
+pub fn State.in_use(s: State) -> str {
+    let d = s.drawing
+    if d.card != "" { "In use: ${d.card}." }
+    else if !s.wants_card() { "In use: the processor." }
+    else if d.why != "" { "In use: the processor. The NVIDIA card can't be used: ${d.why}." }
+    else { "In use: the processor, until the NVIDIA card has started." }
+}
+
+/// The user applied the settings: a card that failed before gets another try.
+pub fn State.ask_again(mut s: State) { if s.drawing.why != "" { s.drawing.why = ""; s.drawing.asked = false } }
+
+/// Takes a card that has started, asks for one, or gives it back, as the settings and the work want it. `now` is the time in nanoseconds. True when something changed.
+pub fn Painters.tend(mut p: Painters, mut s: State, asks: std.sync.Channel<u64>, got: std.sync.Channel<CardNews>, now: u64) -> bool needs { lab_cuda.Driver } {
+    let changed = false
+    while (got.try_recv()).ok() is .Some(n) {
+        changed = true
+        s.drawing.starting = false
+        if std.mem.replace(mut n.card, .None) is .Some(c) {
+            if s.wants_card() { s.drawing.card = c.name.clone(); p.card = .Some(move c); p.last = now } else { c.close(); s.drawing.asked = false }
+        } else {
+            s.drawing.why = n.why.clone()
+            if s.settings.painter == .Cuda { s.say("The processor draws the 3D view. The NVIDIA card can't be used: ${n.why}.") }
+        }
+    }
+    if s.wants_card() {
+        if p.card.is_some() && now > p.last + REST_NS { p.let_go(); s.drawing.resting = true; s.drawing.asked = false }
+        if !s.drawing.asked && !s.drawing.resting { s.drawing.asked = true; s.drawing.starting = asks.try_send(1).is_ok(); changed = true }
+    } else if !s.drawing.starting && (p.card.is_some() || s.drawing.asked || s.drawing.resting) { p.let_go(); s.drawing = Drawing {}; changed = true }
+    changed
+}
+
+/// Gives the card back.
+pub fn Painters.let_go(mut p: Painters) needs { lab_cuda.Driver } { if std.mem.replace(mut p.card, .None) is .Some(c) { c.close() } }
+
+priv fn on_card(mut c: lab_cuda.Card, s: State, wide: u64, high: u64, mut left: Vec<u8>, mut out: Vec<u8>) needs { lab_cuda.Driver } fails { lab_cuda.CardError } {
+    if !s.split {
+        c.draw(s.scene.view, s.camera, shot(s, wide, high), s.rev, s.picked.nodes(), s.marked())?
+        std.mem.swap(mut out, mut c.pixels)
+        return
+    }
+    c.draw(s.scene.view, s.camera_of(0), shot(s, wide / 2, high), s.rev, s.picked.nodes(), s.marked())?
+    std.mem.swap(mut left, mut c.pixels)
+    c.draw(s.scene.view, s.camera_of(1), shot(s, wide - wide / 2, high), s.rev, s.picked.nodes(), s.marked())?
+    join_halves(left, c.pixels, wide, high, mut out)
+}
+
+/// Draws the 3D view as it is now into `pixels`. When the card fails, the processor draws this same picture and all that follow.
+pub fn Painters.view(mut p: Painters, mut s: State, wide: u64, high: u64) needs { std.tasks.Tasks, lab_cuda.Driver } {
+    p.last = std.perf.now_ns()
+    s.drawing.resting = false
+    if !s.moving { p.late = 0; s.drawing.quick = p.card.is_none() }
+    if std.mem.replace(mut p.card, .None) is .Some(c) {
+        let done = try on_card(mut c, s, wide, high, mut p.left, mut p.pixels)
+        let .Err(e) = done else { p.card = .Some(move c); return }
+        c.close()
+        s.drawing = Drawing { why: e.text.clone(), asked: true }
+        s.trouble("The NVIDIA card stopped: ${e.text}. The processor draws the 3D view now. To try the card again, press Apply in Settings.")
+    }
+    if !s.split {
+        p.processor.draw(s.scene.view, s.camera, shot(s, wide, high), s.rev, s.picked.nodes(), s.marked())
+        std.mem.swap(mut p.pixels, mut p.processor.pixels)
+        return
+    }
+    p.processor.draw(s.scene.view, s.camera_of(0), shot(s, wide / 2, high), s.rev, s.picked.nodes(), s.marked())
+    std.mem.swap(mut p.left, mut p.processor.pixels)
+    p.processor.draw(s.scene.view, s.camera_of(1), shot(s, wide - wide / 2, high), s.rev, s.picked.nodes(), s.marked())
+    join_halves(p.left, p.processor.pixels, wide, high, mut p.pixels)
+}
+
+/// A card draws with four looks while a picture takes no longer than this.
+const FOUR_LOOKS_NS: u64 = 6000000
+
+/// A picture of something that moves took so long: the next ones get fewer looks first, and then fewer pixels.
+pub fn Painters.took(mut p: Painters, mut d: Drawing, ns: u64) {
+    if !d.quick && ns > FOUR_LOOKS_NS {
+        // One slow picture says nothing yet.
+        p.late += 1
+        if p.late >= 2 { d.quick = true }
+        return
+    }
+    p.late = 0
+    p.fine = lab_render.next_fine(p.fine, ns)
+}

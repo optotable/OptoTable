@@ -1,0 +1,221 @@
+/// The right panel in 3D: the fields of the selected part or table.
+namespace lab_app
+
+/// Space on both sides of the fields.
+pub const SIDE: f32 = 14.0
+
+fn properties_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    if s.wizard is .Some(z) { wizard_panel(s, mut v, t, z, w) }
+    else if s.project.doc.node(s.selected()) is .Some(n) { of_part(s, mut v, t, n, w) }
+    else if s.project.doc.platform(s.table()) is .Some(p) { of_table(s, mut v, t, p, w) }
+    else if s.room_on() { of_room(s, mut v, t, w) }
+    else {
+        v.col("none", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
+            lab_widgets.ink_text(mut v, "title", "Nothing selected", 13.0, lab_widgets.SEMIBOLD, t.text)
+            lab_widgets.wrapped(mut v, "hint", "Select a part or platform in the scene or the viewport to see and edit its properties here.", w - 32.0, t.soft)
+        }
+    }
+}
+
+/// A caption over a group of rows; it stands at the bottom of its line.
+pub fn title(mut v: ui.View<Msg>, text: str, t: lab_widgets.Look) {
+    v.row("title $text", ui.Box { h: .Fixed(26.0), align: .End }) { mut v => lab_widgets.spaced(mut v, "text", text, t.faint) }
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str, h: f32) { if h > 0.0 { v.spacer(key, .Fixed(1.0), .Fixed(h)) } }
+
+/// A name and its field. `off` says why the field cannot be changed.
+fn field_row(s: State, mut v: ui.View<Msg>, label: str, unit: str, e: Edit, off: str, t: lab_widgets.Look) {
+    v.row("row $label", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+        lab_widgets.ink_text(mut v, "label", label, 13.0, lab_widgets.REGULAR, if off == "" { t.soft } else { t.faint })
+        v.spacer("free", .Fill, .Fixed(1.0))
+        edit_field(s, mut v, "field", label, e, t, .Fixed(112.0), 26.0, lab_widgets.body(), unit, off)
+    }
+}
+
+/// A value that cannot be changed here.
+priv fn fact(mut v: ui.View<Msg>, name: str, value: str, t: lab_widgets.Look, room: f32) {
+    v.row("fact $name", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+        lab_widgets.ink_text(mut v, "name", name, 13.0, lab_widgets.REGULAR, t.soft)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "value", lab_widgets.cut(mut v, value, lab_widgets.body(), room - 96.0), 13.0, lab_widgets.REGULAR, t.text)
+    }
+}
+
+/// "base_diameter" becomes "Base Diameter".
+pub fn title_case(name: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split(name, "_") { if w != "" { out.push("${std.text.upper(w[0..1])}${w[1..]}") } }
+    std.text.join(out, " ")
+}
+
+/// Every pass of a beam that ends on a part, in LabSetup's words.
+pub fn beam_lines(s: State, id: u64) -> str {
+    let lasers: u64 = 0
+    for r in s.rows { if r.laser { lasers += 1 } }
+    let out: Vec<str> = []
+    for i in 0..s.trace.segments.len() {
+        let g = s.trace.segments[i].clone()
+        if !(g.hit is .Some(h) && h.node == id) { continue }
+        let who = if lasers > 1 && s.project.doc.node(g.source) is .Some(n) { "${n.name}: " } else { "" }
+        let power = "${power_words(g.power)} power"
+        out.push("${who}Pass ${out.len() + 1} · Beam Ø ${std.text.fmt_f64_fixed(2.0 * g.w_end, 2)} mm · ${s.long(s.trace.path_length(i))} from source · ${g.polarization().label()} · $power")
+    }
+    let old = if s.lasers_through(id).any({ l => s.stale.contains(l) }) { "Out of date: from the last calculation.\n" } else { "" }
+    if out.len() == 0 { return "${old}No beam" }
+    for l in lab_draw.coupling_readout(s.project.doc, s.parts, s.trace, id) { out.push(l.clone()) }
+    "$old${std.text.join(out, "\n")}"
+}
+
+priv fn attach_text(s: State, n: lab_core.Node) -> str {
+    match n.attach {
+        .Free => "Free"
+        .Hole { hole } => {
+            if s.project.doc.root_platform(n.id) is .Some(id) && s.project.doc.platform(id) is .Some(p) {
+                try { if lab_core.compute_holes(p)?.label(hole) is .Some(h) { return "Hole ${h.text()}" } } catch { _ => {} }
+            }
+            "Hole (outside the grid)"
+        }
+        .Mate { slide, .. } => {
+            let on = "?"
+            if n.parent is .Node(up) && s.project.doc.node(up) is .Some(p) { on = if s.parts.get(p.part) is .Some(d) { if d.part_number == "" { d.name.clone() } else { d.part_number.clone() } } else { p.name.clone() } }
+            "On $on · slide ${s.long(slide)}"
+        }
+        .Joint { joint } => "Joint (${joint.kind.name()})"
+        .Constrained { constraints } => "Constrained (${constraints.len()})"
+    }
+}
+
+priv fn finish_text(f: lab_core.Finish) -> str {
+    match f { .AnodizedBlack => "Black anodized", .Stainless => "Stainless steel", .Mirror => "Mirror coating", .Glass => "Glass", .Painted { .. } => "Painted", .Beam { wavelength_nm } => "Beam, ${std.text.fmt_f64_fixed(wavelength_nm, 0)} nm" }
+}
+
+priv fn of_part(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, n: lab_core.Node, w: f32) {
+    let room = w - 2.0 * SIDE
+    let def = s.parts.get(n.part)
+    let sizes = part_sizes(s, n.id)
+    let lights = light_fields(s, n.id)
+    let laser = lights.len() > 0 && lights[0].0 == "beam_wavelength_nm"
+    // A change of selection makes new fields, so that no old text stays in them.
+    v.scroll("part ${n.id}", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: SIDE + 2.0, top: 8.0, right: SIDE - 2.0, bottom: 14.0 } }) { mut v =>
+        title(mut v, "PROPERTIES", t)
+        edit_field(s, mut v, "name", "Name", .Name, t, .Fill, 28.0, ui.Font.sized(15.0, lab_widgets.SEMIBOLD), "", "")
+        v.row("kind", ui.Box { h: .Fixed(13.0), align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, if def is .Some(p) { "${n.part} · ${p.category}" } else { n.part }, lab_widgets.caption(), room - 9.0), 11.0, lab_widgets.REGULAR, t.soft) }
+        let mine: Vec<lab_draw.Issue> = [i.clone() for i in s.issues if i.kind != .Unattached && (s.owner_of(i.node) == s.owner_of(n.id) || (i.other != 0 && s.owner_of(i.other) == s.owner_of(n.id)))]
+        // The worst one of the part and what is folded into its row.
+        for i in mine {
+            let bad = i.kind.is_bad()
+            if !bad && (mine.any { m => m.kind.is_bad() }) { continue }
+            let ink = if bad { t.danger } else { t.warning }
+            v.row("issue", ui.Box { h: .Fixed(22.0), pad: ui.Insets { left: 4.0 } }) { mut v =>
+                v.row("chip", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.dock, ink, 0.16)), radius: 11.0 }), w: .Hug, h: .Fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 10.0 } }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(ink), radius: 3.5 }) })
+                    lab_widgets.ink_text(mut v, "text", i.kind.label(), 11.0, lab_widgets.SEMIBOLD, ink)
+                }
+            }
+            break
+        }
+
+        title(mut v, "PLACEMENT", t)
+        let why = why_fixed(s, n.id)
+        let stuck = why_not_turned(s, n.id)
+        gap(mut v, "g1", 0.01)
+        field_row(s, mut v, "X", s.unit.name(), .X, why, t)
+        field_row(s, mut v, "Y", s.unit.name(), .Y, why, t)
+        gap(mut v, "g2", 0.01)
+        field_row(s, mut v, "Rotation", "°", .Turn, stuck, t)
+        if slide_of(s, n.id) is .Some(q) { field_row(s, mut v, "Slide", s.unit.name(), .Slide, if stuck != "" { stuck } else if q.1.0 < q.1.1 { "" } else { "This part cannot slide." }, t) }
+        gap(mut v, "g3", (sizes.len().to_f32() * 4.0 - 4.0).max(0.01))
+
+        title(mut v, "2D DIAGRAM", t)
+        v.row("symbol", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+            lab_widgets.ink_text(mut v, "label", "Symbol", 13.0, lab_widgets.REGULAR, t.soft)
+            v.spacer("free", .Fill, .Fixed(1.0))
+            v.row("list", ui.Box { style: v.style(ui.Style { bg: .Some(t.control_up), hover_bg: .Some(t.control_hover), radius: 2.0 }), w: .Fixed(168.0), h: .Fixed(34.0), align: .Center, pad: ui.Insets { left: 11.0, right: 10.0 } }) { mut v =>
+                lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, lab_agent.choice_name(s.all, n.symbol_2d), ui.Font.sized(13.0, lab_widgets.MEDIUM), 124.0), 13.0, lab_widgets.MEDIUM, t.text)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.icon(mut v, "sign", "chevron-down", 16.0, t.soft)
+            }
+            v.describe_label("2D symbol")
+            lab_widgets.act(mut v, true, false, "The symbol of this part on the 2D page", .Run("node.symbols"))
+        }
+
+        title(mut v, "PART", t)
+        v.row("do 1", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            action_pill(s, mut v, if is_on(s, "view.hide") { "Show" } else { "Hide" }, t, "view.hide", 0, .Hug)
+            action_pill(s, mut v, if n.locked { "Unlock" } else { "Lock" }, t, "tool.ground", if n.locked { 1 } else { 0 }, .Hug)
+            action_pill(s, mut v, "Duplicate", t, "edit.duplicate", 0, .Hug)
+        }
+        v.row("do 2", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            action_pill(s, mut v, "Connectors", t, "part.connectors", 0, .Hug)
+            action_pill(s, mut v, "Delete", t, "selection.delete", 2, .Hug)
+        }
+        v.row("do 3", ui.Box { h: .Hug, justify: .End }) { mut v => action_pill(s, mut v, "Edit in 2D Diagram", t, "workspace.diagram", 0, .Hug) }
+
+        let optic = def is .Some(p) && p.optical_ports.len() > 0
+        if optic {
+            v.row("light", ui.Box { h: .Fixed(if laser { 28.0 } else { 26.0 }), align: .End }) { mut v =>
+                lab_widgets.spaced(mut v, "text", if laser { "LASER" } else { "BEAM" }, t.faint)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                if laser { let on = !n.params.flag_is("beam_on", false); action_pill(s, mut v, if on { "Laser on" } else { "Laser off" }, t, "beam.toggle", if on { 1 } else { 0 }, .Hug) }
+            }
+            for i in 0..lights.len() { field_row(s, mut v, lights[i].1, lights[i].2, .Laser(i), "", t) }
+            if laser { v.row("again", ui.Box { h: .Hug }) { mut v => action_pill(s, mut v, "Calculate this laser", t, "beam.recalc.laser", 0, .Hug) } }
+            else { lab_widgets.wrapped(mut v, "passes", beam_lines(s, n.id), room, t.faint) }
+            v.row("profile", ui.Box { h: .Hug }) { mut v => action_pill(s, mut v, "Beam profile…", t, "view.beam_profile", 0, .Hug) }
+        }
+
+        title(mut v, "DETAILS", t)
+        gap(mut v, "g4", 8.0)
+        field_row(s, mut v, "Height", s.unit.name(), .Z, why, t)
+        gap(mut v, "g5", 0.01)
+        for i in 0..sizes.len() { field_row(s, mut v, title_case(sizes[i].0), if sizes[i].0 == "units" { "" } else { s.unit.name() }, .Size(i), "", t) }
+        if def is .Some(p) { fact(mut v, "Part number", if p.part_number == "" { p.id.clone() } else { p.part_number.clone() }, t, room) }
+        fact(mut v, "Platform", if s.project.doc.root_platform(n.id) is .Some(id) && s.project.doc.platform(id) is .Some(q) { q.name.clone() } else { "—" }, t, room)
+        fact(mut v, "Attach", attach_text(s, n), t, room)
+        match n.shape {
+            .Box { size } => fact(mut v, "Size", "${s.num(size.x)} × ${s.num(size.y)} × ${s.long(size.z)}", t, room)
+            .Cylinder { radius, length } => fact(mut v, "Size", "Ø${s.num(radius * 2.0)} × ${s.long(length)}", t, room)
+            .Part => {}
+        }
+        fact(mut v, "Finish", finish_text(n.finish), t, room)
+        if def is .Some(p) && p.meta_text("description") != "" { lab_widgets.wrapped(mut v, "words", p.meta_text("description"), room, t.faint) }
+        v.row("note title", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", "Note", 13.0, lab_widgets.REGULAR, t.soft) }
+        edit_field(s, mut v, "note", "Note", .Note, t, .Fill, 28.0, lab_widgets.body(), "", "")
+        constraint_fields(s, mut v, t)
+        let tree = lab_mates.relations(s.project.doc, n.id)
+        if tree.len() > 0 {
+            title(mut v, "RELATIONSHIPS", t)
+            for r in tree { relation_row(s, mut v, t, r, room) }
+        }
+    }
+}
+
+/// One part of the tree of joints and constraints. A click selects it; the pointer over it shows it in the picture.
+priv fn relation_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, r: lab_mates.Relation, room: f32) {
+    let now = r.node == s.selected()
+    let left = 9.0 + 14.0 * r.depth.to_f32()
+    let st = v.style(ui.Style { bg: .Some(if now { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if now { .None } else { .Some(t.control_hover) }, radius: 6.0, opacity: if r.off { 0.5 } else { 1.0 } })
+    v.row("tie ${r.node}", ui.Box { style: st, w: .Fixed(room), h: .Fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets { left, right: 8.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "sign", if r.joint { "⟲" } else if r.detail != "" { "⊥" } else { "" }, 11.0, lab_widgets.REGULAR, t.soft)
+        let free = room - left - 32.0
+        lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.name, lab_widgets.body(), free * 0.55), 13.0, if now { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }, if now { t.accent_text } else { t.text })
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "detail", lab_widgets.cut(mut v, r.detail, lab_widgets.caption(), free * 0.45), 11.0, lab_widgets.REGULAR, t.faint)
+    }
+    v.describe_label(if r.detail == "" { r.name.clone() } else { "${r.name}, ${r.detail}" })
+    let id = r.node
+    v.on_click(.Pick(id))
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Down { button, .. } => if button == .Right { .Send(.Relation { node: id, x: e.x + e.rect.x, y: e.y + e.rect.y }) } else { .Pass }
+            .Move => if s.hover == id { .Pass } else { .Send(.Hover(id)) }
+            .Leave => .Send(.Hover(0))
+            _ => .Pass
+        }
+    }
+}
+
+fn divider(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look) { v.col(key, ui.Box { h: .Fixed(13.0), pad: ui.Insets { top: 6.0 } }) { mut v => lab_widgets.line_h(mut v, "line", t) } }
+
+fn section(mut v: ui.View<Msg>, text: str, t: lab_widgets.Look) { v.row("section $text", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => lab_widgets.spaced(mut v, "text", text, t.faint) } }

@@ -1,0 +1,163 @@
+namespace lab_geom
+
+/// Usable part of a wall's inner face, from its start corner, jambs included.
+/// The outer corners are where the outward offset lines of neighbouring walls meet.
+pub fn opening_limits(inner: [math.DVec2], thickness: f64, wall: u64, min_jamb: f64) -> (f64, f64) {
+    let n = inner.len()
+    if n < 3 || wall >= n { return (0.0, 0.0) }
+    let span = outer_span(inner, thickness, wall)
+    let length = inner[wall].distance(inner[(wall + 1) % n])
+    (span.0.max(0.0) + min_jamb, span.1.min(length) - min_jamb)
+}
+
+/// Outer corner that belongs to an inner corner.
+priv fn outer_corner(inner: [math.DVec2], thickness: f64, corner: u64) -> math.DVec2 {
+    let n = inner.len()
+    let na = outward_normal(inner, (corner + n - 1) % n)
+    let nb = outward_normal(inner, corner)
+    inner[corner].add(na.add(nb).scale(thickness / (1.0 + na.dot(nb))))
+}
+
+/// Start and end of a wall's outer face, measured along its inner face.
+pub fn outer_span(inner: [math.DVec2], thickness: f64, wall: u64) -> (f64, f64) {
+    let n = inner.len()
+    let a = inner[wall]
+    let d = inner[(wall + 1) % n].sub(a).normalize_or_zero()
+    let start = outer_corner(inner, thickness, wall).sub(a).dot(d)
+    (start, outer_corner(inner, thickness, (wall + 1) % n).sub(a).dot(d))
+}
+
+/// A door or window in wall `wall`, measured along the inner face from the start of the wall.
+@derive(Copy, Eq)
+pub struct WallHole { wall: u64, offset: f64, width: f64, sill: f64, height: f64 }
+
+/// One wall of a room: its corners seen from above, and its body without the face on the floor.
+pub struct WallBody { inner: (math.DVec2, math.DVec2), outer: (math.DVec2, math.DVec2), outward: math.DVec2, body: TriMesh }
+
+/// The walls of a room, mitred at the corners, with every door and window cut through and lined. Faces are
+/// split where a neighbour needs a corner, so that a body has no cracks. The outline and the openings must
+/// be sound: at least three corners in order, and openings that lie inside their walls and apart.
+pub fn wall_meshes(outline: [math.DVec2], height: f64, thickness: f64, holes: [WallHole]) -> Vec<WallBody> { walls_of(outline, height, thickness, holes, false) }
+
+/// The same; with `floor` the bodies have a face on the floor too, so that they are closed.
+priv fn walls_of(outline: [math.DVec2], height: f64, thickness: f64, holes: [WallHole], floor: bool) -> Vec<WallBody> {
+    let n = outline.len()
+    let all: Vec<WallBody> = []
+    for w in 0..n {
+        let a = outline[w]
+        let b = outline[(w + 1) % n]
+        let span = outer_span(outline, thickness, w)
+        let f = WallFrame { a, d: b.sub(a).normalize_or_zero(), n: outward_normal(outline, w), long: a.distance(b), sa: span.0, sb: span.1, thick: thickness, high: height }
+        let cuts: Vec<Cut> = []
+        for o in holes {
+            if o.wall != w { continue }
+            let bottom = o.sill <= 1e-9
+            let top = o.sill + o.height >= height - 1e-9
+            cuts.push(Cut { lo: o.offset, hi: o.offset + o.width, z0: if bottom { 0.0 } else { o.sill }, z1: if top { height } else { o.sill + o.height }, bottom, top })
+        }
+        cuts.sort_by { x, y => if x.lo < y.lo { std.Ordering.Less } else if x.lo > y.lo { std.Ordering.Greater } else { std.Ordering.Equal } }
+        all.push(WallBody { inner: (a, b), outer: (outer_corner(outline, thickness, w), outer_corner(outline, thickness, (w + 1) % n)), outward: f.n, body: f.body(cuts, floor) })
+    }
+    move all
+}
+
+/// An opening of one wall, from `lo` to `hi` along it and from `z0` to `z1`.
+@derive(Copy)
+priv struct Cut { lo: f64, hi: f64, z0: f64, z1: f64, bottom: bool, top: bool }
+
+/// A wall's own axes: along the inner face from its start, and outward. `sa` and `sb` are the ends of the
+/// outer face.
+@derive(Copy)
+priv struct WallFrame { a: math.DVec2, d: math.DVec2, n: math.DVec2, long: f64, sa: f64, sb: f64, thick: f64, high: f64 }
+
+/// A place on a wall: along, outward, up.
+fn WallFrame.at(f: WallFrame, p: (f64, f64, f64)) -> math.DVec3 { f.a.add(f.d.scale(p.0)).add(f.n.scale(p.1)).extend(p.2) }
+
+/// A triangle that looks along `look`.
+priv fn WallFrame.face(f: WallFrame, mut m: TriMesh, p: (f64, f64, f64), q: (f64, f64, f64), r: (f64, f64, f64), look: math.DVec3) {
+    let a = f.at(p)
+    let b = f.at(q)
+    let c = f.at(r)
+    if b.sub(a).cross(c.sub(a)).dot(look) < 0.0 { m.tri(a, c, b) } else { m.tri(a, b, c) }
+}
+
+priv fn WallFrame.four(f: WallFrame, mut m: TriMesh, p: (f64, f64, f64), q: (f64, f64, f64), r: (f64, f64, f64), t: (f64, f64, f64), look: math.DVec3) {
+    f.face(mut m, p, q, r, look)
+    f.face(mut m, p, r, t, look)
+}
+
+/// An upright strip of a face over the whole height; its sides have a corner at each of these heights.
+priv fn WallFrame.ladder(f: WallFrame, mut m: TriMesh, o: f64, x0: f64, left: [f64], x1: f64, right: [f64], look: math.DVec3) {
+    if x1 - x0 <= 0.0 { return }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < left.len() || j + 1 < right.len() {
+        if j + 1 >= right.len() || (i + 1 < left.len() && left[i + 1] <= right[j + 1]) {
+            f.face(mut m, (x0, o, left[i]), (x0, o, left[i + 1]), (x1, o, right[j]), look)
+            i += 1
+        } else {
+            f.face(mut m, (x0, o, left[i]), (x1, o, right[j + 1]), (x1, o, right[j]), look)
+            j += 1
+        }
+    }
+}
+
+/// The heights where the strip beside an opening needs corners.
+priv fn heights_of(c: Option<Cut>, high: f64) -> Vec<f64> {
+    let z: Vec<f64> = [0.0]
+    if c is .Some(k) { if !k.bottom { z.push(k.z0) }; if !k.top { z.push(k.z1) } }
+    z.push(high)
+    move z
+}
+
+fn WallFrame.body(f: WallFrame, cuts: [Cut], floor: bool) -> TriMesh {
+    let m = TriMesh {}
+    let out3 = f.n.extend(0.0)
+    let up = math.DVec3.new(0.0, 0.0, 1.0)
+    let t = f.thick
+    let h = f.high
+    // The inner and the outer face.
+    for side in [(0.0f64, 0.0f64, f.long, out3.scale(-1.0)), (t, f.sa, f.sb, out3)] {
+        let o = side.0
+        let look = side.3
+        let x0 = side.1
+        let left: Option<Cut> = .None
+        for c in cuts {
+            f.ladder(mut m, o, x0, heights_of(left, h), c.lo, heights_of(.Some(c), h), look)
+            if !c.bottom { f.four(mut m, (c.lo, o, 0.0), (c.hi, o, 0.0), (c.hi, o, c.z0), (c.lo, o, c.z0), look) }
+            if !c.top { f.four(mut m, (c.lo, o, c.z1), (c.hi, o, c.z1), (c.hi, o, h), (c.lo, o, h), look) }
+            x0 = c.hi
+            left = .Some(c)
+        }
+        f.ladder(mut m, o, x0, heights_of(left, h), side.2, heights_of(.None, h), look)
+    }
+    // The top, and the face on the floor.
+    for k in 0..(if floor { 2u64 } else { 1u64 }) {
+        let z = if k == 0 { h } else { 0.0 }
+        let look = if k == 0 { up } else { up.scale(-1.0) }
+        let from = (0.0f64, f.sa)
+        for c in cuts {
+            f.four(mut m, (from.0, 0.0, z), (c.lo, 0.0, z), (c.lo, t, z), (from.1, t, z), look)
+            if !(if k == 0 { c.top } else { c.bottom }) { f.four(mut m, (c.lo, 0.0, z), (c.hi, 0.0, z), (c.hi, t, z), (c.lo, t, z), look) }
+            from = (c.hi, c.hi)
+        }
+        f.four(mut m, (from.0, 0.0, z), (f.long, 0.0, z), (f.sb, t, z), (from.1, t, z), look)
+    }
+    // The mitred ends look away from the wall.
+    let mid = f.at((0.0, 0.0, 0.0)).add(f.at((f.long, 0.0, 0.0))).add(f.at((f.sb, t, 0.0))).add(f.at((f.sa, t, 0.0))).scale(0.25)
+    for e in [(0.0f64, f.sa), (f.long, f.sb)] {
+        let p = f.at((e.0, 0.0, 0.0))
+        let along = f.at((e.1, t, 0.0)).sub(p)
+        let side = math.DVec3.new(along.y, -along.x, 0.0)
+        f.four(mut m, (e.0, 0.0, 0.0), (e.1, t, 0.0), (e.1, t, h), (e.0, 0.0, h), if mid.sub(p).dot(side) > 0.0 { side.scale(-1.0) } else { side })
+    }
+    // The lining of the openings.
+    let d3 = f.d.extend(0.0)
+    for c in cuts {
+        f.four(mut m, (c.lo, 0.0, c.z0), (c.lo, t, c.z0), (c.lo, t, c.z1), (c.lo, 0.0, c.z1), d3)
+        f.four(mut m, (c.hi, 0.0, c.z0), (c.hi, t, c.z0), (c.hi, t, c.z1), (c.hi, 0.0, c.z1), d3.scale(-1.0))
+        if !c.top { f.four(mut m, (c.lo, 0.0, c.z1), (c.hi, 0.0, c.z1), (c.hi, t, c.z1), (c.lo, t, c.z1), up.scale(-1.0)) }
+        if !c.bottom { f.four(mut m, (c.lo, 0.0, c.z0), (c.hi, 0.0, c.z0), (c.hi, t, c.z0), (c.lo, t, c.z0), up) }
+    }
+    move m
+}

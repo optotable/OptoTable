@@ -1,0 +1,79 @@
+/// The small pictures of parts and bundles: which ones are needed, and those that are there. They are drawn beside
+/// the window and kept as files in the user's library.
+namespace lab_app
+
+/// So many pictures are asked for at once, so that a CAD part of the project never waits long.
+const AT_ONCE: u64 = 3
+/// The toolkit holds 1024 pictures.
+const MOST_PICTURES: u64 = 900
+
+/// The parts of a library row with their places: one, or all those of a bundle that the library has.
+pub fn State.pieces_of(s: State, key: str) -> Vec<Piece> {
+    if !key.starts_with(BUNDLE) { return if s.parts.get(key) is .Some(d) { [s.piece(d, lab_core.Params {}, math.DVec3.ZERO, math.DQuat.IDENTITY)] } else { [] } }
+    let .Some(b) = s.own.bundle(key[BUNDLE.len()..]) else { return [] }
+    if b.nodes.len() == 0 { return [] }
+    // Everything stands as seen from the first part.
+    let back = b.nodes[0].rotation.inverse()
+    let poses: Vec<(u64, math.DVec3, math.DQuat)> = []
+    let out: Vec<Piece> = []
+    for n in b.nodes {
+        let pose = (back.mul_vec3(n.position), back.mul(n.rotation))
+        if n.parent is .Node(p) { for q in poses { if q.0 == p { pose = (q.1.add(q.2.mul_vec3(n.position)), q.2.mul(n.rotation)) } } }
+        poses.push((n.id, pose.0, pose.1))
+        if n.shape is .Part && s.parts.get(n.part) is .Some(d) { out.push(s.piece(d, n.params, pose.0, pose.1)) }
+    }
+    move out
+}
+
+priv fn State.piece(s: State, d: lab_core.PartDef, params: lab_core.Params, at: math.DVec3, turn: math.DQuat) -> Piece {
+    let mesh = if d.geometry is .Mesh { asset } { Option.Some(s.errand(asset)) } else { Option<Errand>.None }
+    Piece { def: d.clone(), params: params.clone(), mesh, at, turn }
+}
+
+/// The shape that follows the pointer. CAD parts whose triangles are not there yet are left out until they come.
+pub fn State.ghost_shape(s: State, key: str) -> lab_parts.Look {
+    let out = lab_parts.Look {}
+    for p in s.pieces_of(key) {
+        if p.def.geometry is .Mesh { asset } {
+            let whole = lab_geom.TriMesh {}
+            for m in s.shelf.models { if m.0 == asset && m.1.levels.len() > 0 { for part in m.1.levels[m.1.levels.len() - 1] {
+                let c = part.1.corners
+                for i in 0..c.len() / 3 { whole.tri(place(part.1.points[c[3 * i].to_u64()], p.at, p.turn), place(part.1.points[c[3 * i + 1].to_u64()], p.at, p.turn), place(part.1.points[c[3 * i + 2].to_u64()], p.at, p.turn)) }
+            } } }
+            out.pieces.push(lab_parts.Piece { finish: .AnodizedBlack, mesh: move whole })
+        } else if (try lab_parts.build(p.def, p.params)).ok() is .Some(look) {
+            for q in look.pieces {
+                let m = lab_geom.TriMesh {}
+                for i in 0..q.mesh.triangle_count() { m.tri(place(q.mesh.points[3 * i], p.at, p.turn), place(q.mesh.points[3 * i + 1], p.at, p.turn), place(q.mesh.points[3 * i + 2], p.at, p.turn)) }
+                out.pieces.push(lab_parts.Piece { finish: q.finish, mesh: move m })
+            }
+        }
+    }
+    move out
+}
+
+priv fn place(q: math.DVec3, at: math.DVec3, turn: math.DQuat) -> math.DVec3 { at.add(turn.mul_vec3(q)) }
+
+/// The picture of a part, a bundle, or a product ("shot:<number>") when it is there.
+pub fn State.picture_of(s: State, key: str) -> Option<ui.ImageId> { for p in s.pics { if p.0 == key { return .Some(p.1) } }; .None }
+
+/// Asks for a new picture of a part that changed.
+pub fn State.forget_picture(mut s: State, key: str) {
+    s.pics_asked.retain({ k => k != key })
+    if !s.pics_old.contains(key) { s.pics_old.push(key.clone()) }
+}
+
+/// Asks for pictures that the library shows and that are not there, some at a time.
+pub fn State.want_pictures(mut s: State) {
+    if !(s.layer == .Library || s.in_front("library")) || s.pics_waiting >= AT_ONCE || s.pics_asked.len() >= MOST_PICTURES { return }
+    let list = s.library_rows()
+    for r in list.0 {
+        if r.title || s.pics_asked.contains(r.id) { continue }
+        s.pics_asked.push(r.id.clone())
+        let fresh = s.pics_old.contains(r.id)
+        if fresh { s.pics_old.retain({ k => k != r.id }) }
+        s.pics_waiting += 1
+        s.jobs.push(.Thumb { key: r.id.clone(), parts: s.pieces_of(r.id), file: thumb_file(s.folders.library, r.id), fresh })
+        if s.pics_waiting >= AT_ONCE { return }
+    }
+}

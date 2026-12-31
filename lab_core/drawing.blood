@@ -1,0 +1,249 @@
+/// The 2D diagram as it is saved with a project ("svg_export"): how it looks, what is changed on it, what was
+/// drawn by hand, and its pages. Page millimetres, x to the right and y down; angles in degrees, clockwise.
+namespace lab_core
+
+@derive(Copy, Eq)
+pub enum PageTheme { Light, Dark, BlackWhite }
+
+/// Where the name of a part stands.
+@derive(Copy, Eq)
+pub enum LabelPlace { Auto, Above, Below, Left, Right, Hidden }
+
+/// What is changed about one part on the page. The 3D layout stays as it is.
+@derive(Eq)
+pub struct PartEdit {
+    id: u64
+    dx: f64 = 0.0, dy: f64 = 0.0
+    rotation: f64 = 0.0, scale: f64 = 1.0
+    hidden: bool = false
+    label_dx: f64 = 0.0, label_dy: f64 = 0.0
+    /// Mirrored across the part's own axis.
+    flip: bool = false
+    /// In place of the usual name; empty keeps it.
+    label: str = ""
+    label_place: LabelPlace = .Auto
+    /// Parts and notes with the same number belong together; 0 is no group.
+    group: u64 = 0
+}
+
+/// Nothing is changed, so the entry need not be saved.
+pub fn PartEdit.is_neutral(p: PartEdit) -> bool { p.group == 0 && !p.is_edited() }
+/// The part is drawn in another way than the 3D layout gives. Being in a group is no such change.
+pub fn PartEdit.is_edited(p: PartEdit) -> bool { p.dx != 0.0 || p.dy != 0.0 || p.rotation != 0.0 || p.scale != 1.0 || p.hidden || p.label_dx != 0.0 || p.label_dy != 0.0 || p.flip || p.label != "" || p.label_place != .Auto }
+
+@derive(Copy, Eq)
+pub enum NoteShape {
+    None, Rect, Ellipse, Line
+    /// A symbol that stands for no 3D part.
+    Symbol
+    /// A beam drawn by hand.
+    Beam
+}
+@derive(Copy, Eq)
+pub enum NoteKind { Text, Arrow, Dimension }
+@derive(Copy, Eq)
+pub enum NoteFill { None, Light, Solid }
+
+/// Something drawn on the page: a text, arrow, dimension, shape, symbol or beam.
+@derive(Eq)
+pub struct PageNote {
+    kind: NoteKind = .Text
+    /// A drawn shape. LabSetup 0.0.26 and older skip this field and show the text of the shape only.
+    shape: NoteShape = .None
+    /// The place of a text or symbol, the start of a line, or a corner of a box.
+    x: f64 = 0.0, y: f64 = 0.0
+    /// The end of a line, the head of an arrow, or the other corner.
+    x2: f64 = 0.0, y2: f64 = 0.0
+    /// A dimension without a text shows its length.
+    text: str = ""
+    /// "#rrggbb"; empty is the ink of the page.
+    color: str = ""
+    fill: NoteFill = .None
+    /// The width of the line and the size of the text; 1 is normal. The size of a symbol is its scale.
+    width: f64 = 1.0, size: f64 = 1.0
+    dash: bool = false
+    /// Drawn behind the beams and parts.
+    behind: bool = false
+    /// For a symbol. One that nobody knows is kept and drawn as a box with its name.
+    symbol: str = "", rotation: f64 = 0.0, flip: bool = false
+    /// For a beam: nanometres, and its drawn width at the start and the end. A focus is a place on the way,
+    /// from 0 to 1, with its width there.
+    wavelength: f64 = 780.0, d1: f64 = 8.0, d2: f64 = 8.0
+    focus: Option<f64> = .None, focus_d: f64 = 1.0
+    group: u64 = 0
+}
+
+/// A rectangle or ellipse, set by two corners.
+pub fn PageNote.is_box(n: PageNote) -> bool { n.shape == .Rect || n.shape == .Ellipse }
+/// Only text, without ends or corners.
+pub fn PageNote.is_text(n: PageNote) -> bool { n.shape == .None && n.kind == .Text }
+pub fn PageNote.is_symbol(n: PageNote) -> bool { n.shape == .Symbol }
+pub fn PageNote.is_beam(n: PageNote) -> bool { n.shape == .Beam }
+pub fn PageNote.a(n: PageNote) -> math.DVec2 { math.DVec2.new(n.x, n.y) }
+pub fn PageNote.b(n: PageNote) -> math.DVec2 { math.DVec2.new(n.x2, n.y2) }
+
+/// An area of the drawing with a name and a scale for paper.
+@derive(Eq)
+pub struct SheetPage {
+    name: str = "Page 1"
+    /// Corner and size; without them the whole drawing.
+    area: Option<[f64; 4]> = .None
+    /// 1 : scale; 0 fits.
+    scale: f64 = 0.0
+}
+
+@derive(Eq)
+pub struct PageSettings {
+    symbols: bool = false, holes: bool = false, labels: bool = true
+    /// Free space around the drawing, in percent of its size.
+    margin: f64 = 4.0
+    theme: PageTheme = .Light
+    /// Fits the page to the optics, not to the whole table.
+    crop: bool = true
+    arrows: bool = false
+    /// The beams of the 3D layout as wide as they are, times `ratio`; else thin lines.
+    wide: bool = true, ratio: f64 = 10.0
+    parts: Vec<PartEdit> = []
+    notes: Vec<PageNote> = []
+    /// None means one page with the whole drawing.
+    pages: Vec<SheetPage> = []
+    page: u64 = 0
+}
+
+/// What is changed about a part, if anything.
+pub fn PageSettings.part(p: PageSettings, id: u64) -> Option<view PartEdit> {
+    for i in 0..p.parts.len() { if p.parts[i].id == id { return p.parts.get_view(i) } }
+    .None
+}
+
+/// The place of the entry of a part in the list; one that changes nothing is added when there is none.
+pub fn PageSettings.entry(mut p: PageSettings, id: u64) -> u64 {
+    if p.parts.find_index({ x => x.id == id }) is .Some(i) { return i }
+    p.parts.push(PartEdit { id })
+    p.parts.len() - 1
+}
+
+/// The page that is shown, if the diagram has pages.
+pub fn PageSettings.shown(p: PageSettings) -> Option<view SheetPage> { p.pages.get_view(p.page) }
+
+/// "#rrggbb" and nothing else: the colour comes from the project file and goes into the drawing.
+pub fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1..7 { let c = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    true
+}
+
+// ---- the file ----
+
+priv fn theme_name(t: PageTheme) -> str { match t { .Light => "light", .Dark => "dark", .BlackWhite => "black_white" } }
+priv fn place_name(p: LabelPlace) -> str { match p { .Auto => "auto", .Above => "above", .Below => "below", .Left => "left", .Right => "right", .Hidden => "hidden" } }
+priv fn shape_word(s: NoteShape) -> str { match s { .None => "none", .Rect => "rect", .Ellipse => "ellipse", .Line => "line", .Symbol => "symbol", .Beam => "beam" } }
+priv fn kind_word(k: NoteKind) -> str { match k { .Text => "text", .Arrow => "arrow", .Dimension => "dimension" } }
+priv fn fill_word(f: NoteFill) -> str { match f { .None => "none", .Light => "light", .Solid => "solid" } }
+priv fn group_field(g: u64) -> str { if g == 0 { "" } else { ",\"group\":$g" } }
+
+priv fn write_edit(p: PartEdit) -> str {
+    "{\"id\":${p.id},\"dx\":${jn(p.dx)},\"dy\":${jn(p.dy)},\"rotation\":${jn(p.rotation)},\"scale\":${jn(p.scale)},\"hidden\":${jb(p.hidden)},\"label_dx\":${jn(p.label_dx)},\"label_dy\":${jn(p.label_dy)},\"flip\":${jb(p.flip)},\"label\":${js(p.label)},\"label_pos\":\"${place_name(p.label_place)}\"${group_field(p.group)}}"
+}
+
+priv fn write_note(n: PageNote) -> str {
+    let a = "{\"kind\":\"${kind_word(n.kind)}\",\"shape\":\"${shape_word(n.shape)}\",\"x\":${jn(n.x)},\"y\":${jn(n.y)},\"x2\":${jn(n.x2)},\"y2\":${jn(n.y2)},\"text\":${js(n.text)},\"color\":${js(n.color)},\"fill\":\"${fill_word(n.fill)}\",\"width\":${jn(n.width)},\"size\":${jn(n.size)},\"dash\":${jb(n.dash)},\"behind\":${jb(n.behind)}"
+    let b = ",\"symbol\":${js(n.symbol)},\"rotation\":${jn(n.rotation)},\"flip\":${jb(n.flip)},\"wavelength\":${jn(n.wavelength)},\"d1\":${jn(n.d1)},\"d2\":${jn(n.d2)},\"focus\":${if n.focus is .Some(f) { jn(f) } else { "null" }},\"focus_d\":${jn(n.focus_d)}${group_field(n.group)}}"
+    "$a$b"
+}
+
+priv fn write_sheet(p: SheetPage) -> str {
+    let area = if p.area is .Some(a) { jlist([jn(x) for x in a]) } else { "null" }
+    "{\"name\":${js(p.name)},\"area\":$area,\"scale\":${jn(p.scale)}}"
+}
+
+/// The settings as LabSetup writes them; empty when they are the usual ones, which are not saved.
+pub fn PageSettings.to_json(p: PageSettings) -> str {
+    if p == (PageSettings {}) { return "" }
+    let a = "{\"symbols\":${jb(p.symbols)},\"holes\":${jb(p.holes)},\"labels\":${jb(p.labels)},\"margin_pct\":${jn(p.margin)},\"theme\":\"${theme_name(p.theme)}\",\"crop\":${jb(p.crop)},\"arrows\":${jb(p.arrows)},\"beam_style\":\"${if p.wide { "width" } else { "line" }}\",\"beam_ratio\":${jn(p.ratio)}"
+    "$a,\"parts\":${jlist([write_edit(x) for x in p.parts])},\"notes\":${jlist([write_note(x) for x in p.notes])},\"pages\":${jlist([write_sheet(x) for x in p.pages])},\"page\":${p.page}}"
+}
+
+priv fn num_in(v: std.json.Value, key: str, absent: f64) -> f64 fails { LoadError } { if v.get_view(key) is .Some(x) { num_of(x, key)? } else { absent } }
+priv fn word_in(v: std.json.Value, key: str, absent: str) -> str fails { LoadError } { if v.get_view(key) is .Some(x) { text_of(x, key)? } else { absent.clone() } }
+priv fn whole_in(v: std.json.Value, key: str) -> u64 fails { LoadError } { if v.get_view(key) is .Some(x) { int_of(x, key)? } else { 0 } }
+priv fn list_in(v: std.json.Value, key: str) -> u64 fails { LoadError } {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    if !x.is_array() { fail bad("`$key` is not a list") }
+    x.len()
+}
+priv fn item_in(v: std.json.Value, key: str, i: u64) -> view std.json.Value fails { LoadError } {
+    let .Some(x) = v.get_view(key) else { fail bad("missing field `$key`") }
+    let .Some(y) = x.at_view(i) else { fail bad("`$key` is too short") }
+    if !y.is_object() { fail bad("`$key` holds something else than objects") }
+    y
+}
+
+priv fn read_edit(v: std.json.Value) -> PartEdit fails { LoadError } {
+    let place = word_in(v, "label_pos", "auto")?
+    PartEdit {
+        id: whole_in(v, "id")?, dx: num_in(v, "dx", 0.0)?, dy: num_in(v, "dy", 0.0)?, rotation: num_in(v, "rotation", 0.0)?, scale: num_in(v, "scale", 1.0)?, hidden: flag(v, "hidden", false)?
+        label_dx: num_in(v, "label_dx", 0.0)?, label_dy: num_in(v, "label_dy", 0.0)?, flip: flag(v, "flip", false)?, label: word_in(v, "label", "")?
+        label_place: match place { "auto" => .Auto, "above" => .Above, "below" => .Below, "left" => .Left, "right" => .Right, "hidden" => .Hidden, _ => fail unknown_choice("label_pos", place) }
+        group: whole_in(v, "group")?
+    }
+}
+
+priv fn read_note(v: std.json.Value) -> PageNote fails { LoadError } {
+    let kind = word_in(v, "kind", "text")?
+    let shape = word_in(v, "shape", "none")?
+    let fill = word_in(v, "fill", "none")?
+    let focus: Option<f64> = .None
+    if v.get_view("focus") is .Some(f) && !f.is_null() { focus = .Some(num_of(f, "focus")?) }
+    PageNote {
+        kind: match kind { "text" => .Text, "arrow" => .Arrow, "dimension" => .Dimension, _ => fail unknown_choice("note", kind) }
+        shape: match shape { "none" => .None, "rect" => .Rect, "ellipse" => .Ellipse, "line" => .Line, "symbol" => .Symbol, "beam" => .Beam, _ => fail unknown_choice("shape", shape) }
+        x: num_in(v, "x", 0.0)?, y: num_in(v, "y", 0.0)?, x2: num_in(v, "x2", 0.0)?, y2: num_in(v, "y2", 0.0)?, text: word_in(v, "text", "")?, color: word_in(v, "color", "")?
+        fill: match fill { "none" => .None, "light" => .Light, "solid" => .Solid, _ => fail unknown_choice("fill", fill) }
+        width: num_in(v, "width", 1.0)?, size: num_in(v, "size", 1.0)?, dash: flag(v, "dash", false)?, behind: flag(v, "behind", false)?
+        symbol: word_in(v, "symbol", "")?, rotation: num_in(v, "rotation", 0.0)?, flip: flag(v, "flip", false)?
+        wavelength: num_in(v, "wavelength", 780.0)?, d1: num_in(v, "d1", 8.0)?, d2: num_in(v, "d2", 8.0)?, focus, focus_d: num_in(v, "focus_d", 1.0)?, group: whole_in(v, "group")?
+    }
+}
+
+priv fn read_sheet(v: std.json.Value) -> SheetPage fails { LoadError } {
+    let area: Option<[f64; 4]> = .None
+    if v.get_view("area") is .Some(a) && !a.is_null() { let n = numbers(a, 4, "area")?; area = .Some([n[0], n[1], n[2], n[3]]) }
+    SheetPage { name: word_in(v, "name", "Page 1")?, area, scale: num_in(v, "scale", 0.0)? }
+}
+
+/// Reads the settings from a project file. What a newer version added is left out, as in LabSetup.
+fn read_page(v: std.json.Value) -> PageSettings fails { LoadError } {
+    if !v.is_object() { fail bad("`svg_export` is not an object") }
+    let theme = word_in(v, "theme", "light")?
+    let style = word_in(v, "beam_style", "width")?
+    let out = PageSettings {
+        symbols: flag(v, "symbols", false)?, holes: flag(v, "holes", false)?, labels: flag(v, "labels", true)?, margin: num_in(v, "margin_pct", 4.0)?
+        theme: match theme { "light" => .Light, "dark" => .Dark, "black_white" => .BlackWhite, _ => fail unknown_choice("theme", theme) }
+        crop: flag(v, "crop", true)?, arrows: flag(v, "arrows", false)?
+        wide: match style { "width" => true, "line" => false, _ => fail unknown_choice("beam_style", style) }
+        ratio: num_in(v, "beam_ratio", 10.0)?, page: whole_in(v, "page")?
+    }
+    for i in 0..list_in(v, "parts")? { out.parts.push(read_edit(item_in(v, "parts", i)?)?) }
+    for i in 0..list_in(v, "notes")? { out.notes.push(read_note(item_in(v, "notes", i)?)?) }
+    for i in 0..list_in(v, "pages")? { out.pages.push(read_sheet(item_in(v, "pages", i)?)?) }
+    move out
+}
+
+/// The 2D page of a project. The text was looked at when the project was opened, so it can be read.
+pub fn Document.drawing(d: Document) -> PageSettings {
+    if d.svg_export == "" { return PageSettings {} }
+    let .Ok(v) = (try std.json.decode<std.json.Value>(d.svg_export)) else { return PageSettings {} }
+    (try read_page(v)).ok() ?? PageSettings {}
+}
+
+/// The edit that saves another 2D page with the project.
+pub fn set_drawing(p: PageSettings) -> Command { .SetSvgExport(p.to_json()) }
+
+/// An empty 2D diagram: a project without a table, whose page holds only what is drawn on it, with symbols.
+pub fn new_diagram() -> Document {
+    let d = Document.new("Untitled")
+    d.room.walls = false
+    d.svg_export = PageSettings { symbols: true }.to_json()
+    move d
+}

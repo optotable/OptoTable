@@ -1,0 +1,354 @@
+/// Puts `optotable-cli mcp` into the MCP settings of the coding agents found on this PC. The entry is called
+/// `optotable`. Only entries that start our command line are changed or removed: that one, `labsetup` of the time when the
+/// program was called LabSetup, and `labsetup-blood` from the time before 0.1.0. A file is copied once before its first
+/// change, and a file that cannot be read is left alone.
+namespace lab_agent
+
+/// Whether a program that is entered is our command line, from here, from an installed LabSetup or from a build folder.
+fn is_ours(program: str) -> bool {
+    let parts = std.text.split(program.replace("\\", "/"), "/")
+    let names: Vec<str> = ["optotable-cli.exe", "optotable-cli", "labsetup-cli.exe", "labsetup-cli", "lab_cli.exe", "lab_cli"]
+    names.contains(std.text.lower(parts[parts.len() - 1]))
+}
+
+/// How an agent writes its list of servers.
+@derive(Copy, Eq)
+pub enum ConfigKind { McpServers, Cursor, Copilot, VsCode, Opencode, CodexToml, HermesYaml }
+
+pub struct Agent {
+    name: str
+    /// Is there when the agent is installed; its settings file may not be there yet.
+    detect: str
+    config: str
+    kind: ConfigKind
+}
+
+@derive(Eq)
+pub enum Outcome { Added, Updated(str), AlreadySet, Removed, NotSet, NotFound, Failed(str) }
+
+pub fn Outcome.text(o: Outcome) -> str {
+    match o { .Added => "added", .Updated(was) => "updated (was $was)", .AlreadySet => "already set", .Removed => "removed", .NotSet => "not set", .NotFound => "not found", .Failed(e) => "failed: $e" }
+}
+
+/// Why a settings file was left as it is.
+pub struct ConfigError { text: str }
+priv fn left(text: str) -> ConfigError { ConfigError { text: text.clone() } }
+
+priv fn agent(name: str, detect: str, config: str, kind: ConfigKind) -> Agent { Agent { name: name.clone(), detect: detect.clone(), config: config.clone(), kind } }
+
+/// The agents that LabSetup 0.0.27 knows, below the user's home, the folder where programs keep settings, and the
+/// folder of Hermes.
+pub fn known_agents(home: str, roaming: str, hermes: str) -> Vec<Agent> {
+    [
+        agent("Claude Code", "$home/.claude", "$home/.claude.json", .McpServers)
+        agent("Claude desktop app", "$roaming/Claude", "$roaming/Claude/claude_desktop_config.json", .McpServers)
+        agent("Codex CLI", "$home/.codex", "$home/.codex/config.toml", .CodexToml)
+        agent("Gemini CLI", "$home/.gemini", "$home/.gemini/settings.json", .McpServers)
+        agent("Antigravity", "$home/.gemini/antigravity", "$home/.gemini/config/mcp_config.json", .McpServers)
+        agent("Cursor", "$home/.cursor", "$home/.cursor/mcp.json", .Cursor)
+        agent("GitHub Copilot CLI", "$home/.copilot", "$home/.copilot/mcp-config.json", .Copilot)
+        agent("Windsurf", "$home/.codeium/windsurf", "$home/.codeium/windsurf/mcp_config.json", .McpServers)
+        agent("Devin CLI", "$home/.config/devin", "$home/.config/devin/mcp_config.json", .McpServers)
+        agent("VS Code", "$roaming/Code/User", "$roaming/Code/User/mcp.json", .VsCode)
+        agent("Trae", "$roaming/Trae/User", "$roaming/Trae/User/mcp.json", .McpServers)
+        agent("opencode", "$home/.config/opencode", "$home/.config/opencode/opencode.json", .Opencode)
+        agent("Hermes Agent", hermes, "$hermes/config.yaml", .HermesYaml)
+    ]
+}
+
+/// The agents of the user who runs the program.
+pub fn agents_here() -> Vec<Agent> needs { std.sys.Env } {
+    let p = lab_system.here().agent_places({ n => std.sys.Env.var_non_empty(n) ?? "" })
+    known_agents(p.0, p.1, p.2)
+}
+
+/// Where the list of servers sits in a JSON file.
+priv fn way_to(k: ConfigKind) -> Vec<str> { match k { .VsCode => ["servers"], .Opencode => ["mcp", "servers"], _ => ["mcpServers"] } }
+
+priv fn entry(k: ConfigKind, exe: str) -> str {
+    let e = jt(exe)
+    match k {
+        .VsCode | .Cursor => "{\"type\":\"stdio\",\"command\":$e,\"args\":[\"mcp\"]}"
+        .Copilot => "{\"type\":\"local\",\"command\":$e,\"args\":[\"mcp\"],\"tools\":[\"*\"]}"
+        .Opencode => "{\"type\":\"local\",\"command\":[$e,\"mcp\"]}"
+        _ => "{\"command\":$e,\"args\":[\"mcp\"]}"
+    }
+}
+
+priv fn json_of(text: str) -> std.json.Value fails { ConfigError } {
+    if std.text.trim(text) == "" { return std.json.object().finish() }
+    let v = try { std.json.Value.parse(text)? } catch { e => fail left("can't read it (${e.format()}), left unchanged") }
+    if v is .Object { .. } { return v }
+    fail left("the file is not a JSON object, left unchanged")
+}
+
+priv fn toml_of(text: str) -> toml.Value fails { ConfigError } {
+    try { toml.parse(text)? } catch { _ => fail left("can't read it (the TOML text is broken), left unchanged") }
+}
+
+priv fn toml_at(v: toml.Value, key: str) -> Option<toml.Value> {
+    if v is .Table { entries } { for e in entries { if e.key == key { return .Some(e.value.clone()) } } }
+    .None
+}
+
+priv fn without_bom(text: str) -> str { if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() } }
+
+/// The program that is entered now under a name; "" for an entry that starts none, such as one with an address.
+pub fn entered(text: str, kind: ConfigKind, name: str = SERVER) -> Option<str> {
+    let clean = without_bom(text)
+    if kind == .HermesYaml { return yaml_entered(clean, name) }
+    if kind == .CodexToml {
+        let .Some(t) = (try toml_of(clean)).ok() else { return .None }
+        if toml_at(t, "mcp_servers") is .Some(all) && toml_at(all, name) is .Some(ours) { return .Some(ours.get_str("command") ?? "") }
+        return .None
+    }
+    let .Some(v) = (try json_of(clean)).ok() else { return .None }
+    let way = way_to(kind)
+    let .Some(outer) = v.get_view(way[0]) else { return .None }
+    let nothing: std.json.Value = .Null
+    let inner = if way.len() > 1 { outer.get_view(way[1]) ?? nothing } else { outer }
+    let .Some(ours) = inner.get_view(name) else { return .None }
+    let .Some(c) = ours.get_view("command") else { return .Some("") }
+    match c { .Str(s) => .Some(s.clone()), .List(items) => if items.len() > 0 && items[0] is .Str(s) { .Some(s.clone()) } else { .Some("") }, _ => .Some("") }
+}
+
+/// The value with one entry of an inner object set, or taken away. Everything else keeps its place.
+priv fn with_entry(v: std.json.Value, way: [str], name: str, put: Option<std.json.Value>) -> std.json.Value fails { ConfigError } {
+    let last = way.len == 0
+    let key: str = if last { name.clone() } else { way[0].clone() }
+    let o = std.json.object()
+    let met = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { o.push(keys[i], values[i].clone()); continue }
+            met = true
+            if last { if put is .Some(p) { o.push(key, p.clone()) } } else {
+                if values[i] is .Object { .. } {} else { fail left("its \"$key\" is not an object, left unchanged") }
+                o.push(key, with_entry(values[i], way[1..], name, put)?)
+            }
+        }
+    }
+    if !met && put is .Some(p) { if last { o.push(key, p.clone()) } else { o.push(key, with_entry(std.json.object().finish(), way[1..], name, put)?) } }
+    o.finish()
+}
+
+priv fn pretty(v: std.json.Value) -> str { "${(try std.json.format_pretty(v.encode())).ok() ?? v.encode()}\n" }
+
+priv fn indent(l: str) -> u64 { l.len() - std.text.trim_start(l).len() }
+priv fn lines_of(text: str) -> Vec<str> { std.text.lines(text) }
+
+/// The lines of `mcp_servers:` in a YAML file, up to the next key at the left edge.
+priv fn yaml_section(l: Vec<str>) -> Option<(u64, u64)> {
+    for i in 0..l.len() {
+        if !l[i].starts_with("mcp_servers:") { continue }
+        let e = i + 1
+        while e < l.len() && (std.text.trim(l[e]) == "" || indent(l[e]) > 0 || l[e].starts_with("#")) { e += 1 }
+        return .Some((i, e))
+    }
+    .None
+}
+
+priv fn yaml_indent(l: Vec<str>, at: (u64, u64)) -> Option<u64> {
+    for i in at.0 + 1..at.1 { let t = std.text.trim(l[i]); if t != "" && !t.starts_with("#") { return .Some(indent(l[i])) } }
+    .None
+}
+
+/// Our entry: its first line, the line after its last, and its indent.
+priv fn yaml_ours(l: Vec<str>, at: (u64, u64), name: str) -> Option<(u64, u64, u64)> {
+    let .Some(deep) = yaml_indent(l, at) else { return .None }
+    for i in at.0 + 1..at.1 {
+        if indent(l[i]) != deep || std.text.trim(l[i]) != "$name:" { continue }
+        let e = i + 1
+        while e < at.1 && (std.text.trim(l[e]) == "" || indent(l[e]) > deep) { e += 1 }
+        while e > i + 1 && std.text.trim(l[e - 1]) == "" { e -= 1 }
+        return .Some((i, e, deep))
+    }
+    .None
+}
+
+priv fn yaml_entered(text: str, name: str) -> Option<str> {
+    let l = lines_of(text)
+    let .Some(at) = yaml_section(l) else { return .None }
+    let .Some(o) = yaml_ours(l, at, name) else { return .None }
+    for i in o.0 + 1..o.1 {
+        let t = std.text.trim(l[i])
+        if !t.starts_with("command:") { continue }
+        let v: str = std.text.trim(t[8..])
+        if v.len() >= 2 && v.starts_with("'") && v.ends_with("'") { let inner = v[1..v.len() - 1].clone(); return .Some(inner.replace("''", "'")) }
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { let inner = v[1..v.len() - 1].clone(); return .Some(inner.replace("\\\\", "\\")) }
+        return .Some(v)
+    }
+    .Some("")
+}
+
+priv fn yaml_entry(name: str, exe: str, deep: u64) -> Vec<str> {
+    let pad = std.text.repeat(" ", deep)
+    ["$pad$name:", "$pad${pad}command: '${exe.replace("'", "''")}'", "$pad${pad}args: [mcp]"]
+}
+
+/// Changes only our lines; without a program the entry goes away.
+priv fn yaml_edit(text: str, name: str, exe: Option<str>) -> str fails { ConfigError } {
+    let l = lines_of(text)
+    let .Some(at) = yaml_section(l) else {
+        let .Some(x) = exe else { return text.clone() }
+        let gap = if text == "" || text.ends_with("\n") { "" } else { "\n" }
+        return "$text${gap}mcp_servers:\n${std.text.join(yaml_entry(name, x, 2), "\n")}\n"
+    }
+    let head = std.text.trim(l[at.0][12..])
+    if head != "" && head != "{}" && head != "~" && head != "null" && !head.starts_with("#") { fail left("its mcp_servers is written in a form OptoTable can't edit; add the entry by hand") }
+    let ours = yaml_ours(l, at, name)
+    let out: Vec<str> = []
+    for i in 0..l.len() {
+        if ours is .Some(o) {
+            if i == o.0 && exe is .Some(x) { for e in yaml_entry(name, x, o.2) { out.push(e.clone()) } }
+            if i >= o.0 && i < o.1 { continue }
+            out.push(l[i].clone())
+        } else if i == at.0 && exe is .Some(x) { out.push(if head.starts_with("#") { l[i].clone() } else { "mcp_servers:" }); for e in yaml_entry(name, x, yaml_indent(l, at) ?? 2) { out.push(e.clone()) } } else { out.push(l[i].clone()) }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// Our table and its sub-tables; blank and comment lines above the next table stay with that one.
+priv fn toml_block(l: Vec<str>, name: str) -> Option<(u64, u64)> {
+    let sub = "[mcp_servers.$name."
+    for i in 0..l.len() {
+        if std.text.trim(l[i]) != "[mcp_servers.$name]" { continue }
+        let e = i + 1
+        while e < l.len() && (!std.text.trim_start(l[e]).starts_with("[") || std.text.trim_start(l[e]).starts_with(sub)) { e += 1 }
+        while e > i + 1 && (std.text.trim(l[e - 1]) == "" || std.text.trim_start(l[e - 1]).starts_with("#")) { e -= 1 }
+        return .Some((i, e))
+    }
+    .None
+}
+
+/// A change of the text, so the user's remarks and layout stay. The result is read again as a check.
+priv fn toml_edit(text: str, name: str, exe: Option<str>) -> str fails { ConfigError } {
+    let block = if exe is .Some(x) { "[mcp_servers.$name]\ncommand = ${if x.contains("'") { jt(x) } else { "'$x'" }}\nargs = [\"mcp\"]" } else { "" }
+    let l = lines_of(text)
+    let out = if toml_block(l, name) is .Some(b) {
+        let v: Vec<str> = []
+        for i in 0..l.len() { if i == b.0 && exe.is_some() { v.push(block.clone()) }; if i < b.0 || i >= b.1 { v.push(l[i].clone()) } }
+        "${std.text.join(v, "\n")}\n"
+    } else if exe.is_some() { "$text${if text == "" { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }}$block\n" } else { text.clone() }
+    let _ = try { toml_of(out)? } catch { ConfigError { .. } => fail left("its mcp_servers table is written in a form OptoTable can't edit; add the entry by hand") }
+    move out
+}
+
+priv fn readable(text: str, kind: ConfigKind) fails { ConfigError } {
+    if kind == .CodexToml { let _ = toml_of(text)? } else if kind != .HermesYaml { let _ = json_of(text)? }
+}
+
+/// The text with our entry added or brought up to date. An empty text means a new file.
+pub fn merge_entry(raw: str, kind: ConfigKind, exe: str) -> (str, Outcome) fails { ConfigError } {
+    let text = without_bom(raw)
+    readable(text, kind)?
+    let was = entered(text, kind)
+    if was is .Some(w) && w == exe { return (raw.clone(), .AlreadySet) }
+    if was is .Some(w) && !is_ours(w) { fail left("its entry \"${SERVER}\" does not start OptoTable, left unchanged") }
+    let next = match kind {
+        .CodexToml => toml_edit(text, SERVER, .Some(exe.clone()))?
+        .HermesYaml => yaml_edit(text, SERVER, .Some(exe.clone()))?
+        _ => pretty(with_entry(json_of(text)?, way_to(kind), SERVER, .Some((try std.json.Value.parse(entry(kind, exe))).ok() ?? std.json.Value.Null))?)
+    }
+    if entered(next, kind) != .Some(exe.clone()) { fail left(BY_HAND) }
+    (as_before(raw, next), if was is .Some(w) { .Updated(w.clone()) } else { .Added })
+}
+
+priv const BY_HAND: str = "its entry is written in a form OptoTable can't edit, left unchanged; change it by hand"
+
+/// The new text with the line ends and the first mark that the file had.
+priv fn as_before(raw: str, next: str) -> str {
+    let out = if raw.contains("\r\n") { let plain = next.replace("\r\n", "\n"); plain.replace("\n", "\r\n") } else { next.clone() }
+    if raw.starts_with("\u{feff}") { "\u{feff}$out" } else { move out }
+}
+
+/// The text without our entry of this name.
+pub fn remove_entry(raw: str, kind: ConfigKind, name: str = SERVER) -> (str, Outcome) fails { ConfigError } {
+    let text = without_bom(raw)
+    readable(text, kind)?
+    if !is_ours(entered(text, kind, name) ?? "") { return (raw.clone(), .NotSet) }
+    let next = match kind { .CodexToml => toml_edit(text, name, .None)?, .HermesYaml => yaml_edit(text, name, .None)?, _ => pretty(with_entry(json_of(text)?, way_to(kind), name, .None)?) }
+    // An entry in a form that is not found by its lines would stay: then nothing was removed.
+    if entered(next, kind, name).is_some() { fail left(BY_HAND) }
+    (as_before(raw, next), .Removed)
+}
+
+/// The text with our entry for `exe`, or without it; our entries of older names go away in both cases.
+pub fn changed_text(raw: str, kind: ConfigKind, exe: Option<str>) -> (str, Outcome) fails { ConfigError } {
+    let out = if exe is .Some(x) { merge_entry(raw, kind, x)? } else { remove_entry(raw, kind)? }
+    for name in OLD_SERVERS {
+        let was = entered(out.0, kind, name) ?? ""
+        let next = remove_entry(out.0, kind, name)?
+        if next.1 != .Removed { continue }
+        out = (next.0.clone(), if exe.is_none() { .Removed } else if out.1 is .Updated(_) { out.1.clone() } else { .Updated(was) })
+    }
+    move out
+}
+
+/// The text of an agent's settings: nothing when the agent is not on this PC, "" when the file is not written yet.
+priv fn config_text(a: Agent) -> Option<str> needs { std.sys.Fs } fails { ConfigError } {
+    if (try std.sys.Fs.stat(a.config)).ok().is_none() { return if (try std.sys.Fs.stat(a.detect)).ok().is_some() { .Some("") } else { .None } }
+    let bytes = try { std.sys.Fs.read(a.config)? } catch { _ => fail left("${a.config}: the file could not be read") }
+    let .Some(t) = (try std.text.from_utf8_slice(bytes.view_of())).ok() else { fail left("${a.config}: the file is not valid UTF-8 text") }
+    .Some(t.clone())
+}
+
+priv fn change_config(a: Agent, exe: Option<str>) -> Outcome needs { std.sys.Fs } {
+    try {
+        let .Some(old) = config_text(a)? else { return .NotFound }
+        let next = changed_text(old, a.kind, exe)?
+        if next.1 == .AlreadySet || next.1 == .NotSet { return next.1.clone() }
+        let copy = "${a.config}.optotable-bak"
+        let there = (try std.sys.Fs.stat(a.config)).ok().is_some()
+        if there && (try std.sys.Fs.stat(copy)).ok().is_none() { if (try std.sys.Fs.copy_file(a.config, copy)).ok().is_none() { return .Failed("$copy: the copy could not be written") } }
+        let _ = try std.sys.Fs.make_dir_all(std.path.parent(a.config) ?? "")
+        lab_file.write_whole(a.config, std.bytes.of_str(next.0))?
+        next.1.clone()
+    } catch { ConfigError { text } => .Failed(text), lab_file.FileError { text } => .Failed(text) }
+}
+
+/// Enters the program with every agent found, or takes it out again when `exe` is missing.
+pub fn change_agents(agents: Vec<Agent>, exe: Option<str>) -> Vec<(str, Outcome)> needs { std.sys.Fs } { [(a.name.clone(), change_config(a, exe)) for a in agents] }
+
+/// How our entry is in a text.
+priv fn state_of(text: str, kind: ConfigKind, exe: str) -> str {
+    let old = ""
+    for name in OLD_SERVERS { if old == "" && entered(text, kind, name) is .Some(c) && is_ours(c) { old = c.clone() } }
+    let now = entered(text, kind)
+    if now is .Some(c) && c != exe && !is_ours(c) { return "not set: its entry \"${SERVER}\" does not start OptoTable" }
+    if now is .Some(c) && c != exe { return "stale: $c" }
+    if old != "" { "stale: $old" } else if now.is_some() { "set" } else { "not set" }
+}
+
+/// For each agent: not found, not set, set, stale: PATH, or failed: WHY.
+pub fn agent_states(agents: Vec<Agent>, exe: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for a in agents {
+        let s = try { if config_text(a)? is .Some(t) { state_of(t, a.kind, exe) } else { "not found" } } catch { ConfigError { text } => "failed: $text" }
+        out.push((a.name.clone(), move s))
+    }
+    move out
+}
+
+/// What Settings shows after "Connect AI Agents".
+pub fn agents_summary(r: Vec<(str, Outcome)>, allowed: bool) -> str {
+    let l: Vec<str> = ["${x.0}: ${x.1.text()}" for x in r if x.1 != .NotFound]
+    if l.len() == 0 { l.push("No coding-agent CLI found on this PC. Run 'optotable-cli agents install' to see a config snippet for others.") }
+    if !allowed { l.push("Agents can connect once 'Allow AI agents' is On.") }
+    std.text.join(l, "\n")
+}
+
+/// The line in Settings: who has the entry and who does not yet.
+pub fn agents_line(rows: Vec<(str, str)>) -> str {
+    let set = std.text.join([r.0.clone() for r in rows if r.1 == "set"], ", ")
+    let open = std.text.join([r.0.clone() for r in rows if r.1 != "set" && r.1 != "not found"], ", ")
+    if set == "" && open == "" { "No coding-agent CLI found on this PC." } else if open == "" { "Registered with: $set." } else if set == "" { "Not registered yet with: $open." } else { "Registered with: $set. Not yet: $open." }
+}
+
+/// The entry for an agent that is not in the list.
+pub fn snippet(exe: str) -> str { "${(try std.json.format_pretty("{\"mcpServers\":{\"${SERVER}\":${entry(.McpServers, exe)}}}")).ok() ?? ""}\n" }
+
+/// "Copy setup for AI agent": all that an agent needs.
+pub fn setup_text(exe: str) -> str {
+    "OptoTable can be driven by an AI agent while it runs with 'Allow AI agents' On in Settings.\n\noptotable-cli: $exe\n\nMCP server (stdio), for your agent's MCP config:\n{\"mcpServers\":{\"${SERVER}\":${entry(.McpServers, exe)}}}\nOr use the CLI: \"$exe\" live status   (all commands: \"$exe\" live --help)\nTo register OptoTable with every coding agent found on this PC: \"$exe\" agents install\n\nRules:\n${RULES}\n"
+}

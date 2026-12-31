@@ -1,0 +1,744 @@
+namespace lab_app
+
+fn demo() -> State needs { std.sys.Env, std.sys.Fs } {
+    let parts = lab_catalog.load_builtin().catalog.parts
+    State.new(lab_core.demo_document(), move parts)
+}
+
+fn named(s: State, name: str) -> u64 {
+    for n in s.project.doc.nodes { if n.name == name { return n.id } }
+    0
+}
+
+fn press(mut s: State, move m: Msg) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { let c = ui.Cmds.new<Msg>(); on(mut s, move m, mut c) }
+
+test "every working action does its work" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        for id in ["edit.undo", "edit.redo", "selection.delete", "tool.ground", "edit.rotate_90"] { assert !can_run(s, id) }
+
+        let mirror = named(s, "M1")
+        select(mut s, mirror)
+        assert s.selected() == mirror && can_run(s, "tool.ground")
+        let beams = s.trace.segments.len()
+        assert beams == 7
+        // A turned mirror sends the beam away from the other optics; undo brings it back.
+        for id in ["tool.rotate_left", "tool.rotate_right", "edit.rotate_90"] {
+            run_action(mut s, id)
+            assert s.is_changed() && s.trace.segments.len() == beams && s.stale.len() == 1
+            run_action(mut s, "view.beams_recalc")
+            assert s.trace.segments.len() < beams && s.stale.len() == 0
+            run_action(mut s, "edit.undo")
+            run_action(mut s, "view.beams_recalc")
+            assert !s.is_changed() && s.trace.segments.len() == beams
+        }
+        run_action(mut s, "edit.redo")
+        assert s.is_changed()
+        run_action(mut s, "edit.undo")
+        run_action(mut s, "tool.ground")
+        assert (s.project.doc.node(mirror) ?? s.project.doc.nodes[0]).locked
+        run_action(mut s, "edit.rotate_90")
+        assert s.message == "\"M1\" is locked."
+        run_action(mut s, "tool.ground")
+        run_action(mut s, "selection.delete")
+        assert s.selected() == 0 && named(s, "M1") == 0 && s.project.doc.nodes.len() == 33
+        run_action(mut s, "edit.undo")
+        assert named(s, "M1") == mirror
+
+        run_action(mut s, "workspace.layout")
+        assert s.shown == .Space
+        run_action(mut s, "workspace.diagram")
+        assert s.shown == .Diagram
+        run_action(mut s, "view.top")
+        assert s.shown == .Space && s.camera.flat
+        run_action(mut s, "view.3d")
+        assert !s.camera.flat
+        let far = s.camera.distance
+        s.wheel(100.0, 1.0, 1.0)
+        assert s.camera.distance < far
+        run_action(mut s, "view.frame_all")
+        assert (s.camera.distance - far).abs() > 0.1
+        run_action(mut s, "view.beams")
+        assert !s.beams && !shot(s, 80, 60).beams
+        run_action(mut s, "view.beams")
+        run_action(mut s, "view.beams_recalc")
+        assert s.message.starts_with("Beams recalculated (")
+        for m in [("view.theme.light", lab_widgets.Mode.Light), ("view.theme.contrast", .Contrast), ("view.theme.dark", .Dark)] {
+            run_action(mut s, m.0)
+            // The 2D page is white paper in every theme.
+            assert s.mode == m.1 && s.ed.page.svg.contains("#f3f3f3")
+        }
+        run_action(mut s, "help.shortcuts")
+        assert s.layer == .Shortcuts
+        run_action(mut s, "help.about")
+        assert s.layer == .About
+        run_action(mut s, "palette.open")
+        assert s.layer == .Palette && s.found.len() == 86
+        run_action(mut s, "tool.select")
+        assert s.message != ""
+        // The laser goes off and on, and the bottom panel closes and opens.
+        s.layer = .None
+        select(mut s, named(s, "Laser (ECDL, 780 nm)"))
+        run_action(mut s, "beam.toggle")
+        assert s.trace.segments.len() == 0
+        run_action(mut s, "beam.toggle")
+        assert s.trace.segments.len() == beams
+        run_action(mut s, "view.bottom_dock")
+        assert !s.dock_open && s.areas().dock == 0.0
+        run_action(mut s, "view.bottom_dock")
+        press(mut s, .Turn { place: .Bottom, tab: 3 })
+        assert s.in_front("compare")
+        run_action(mut s, "view.bottom_dock")
+        toggle_bottom_dock(mut s)
+        assert s.dock_open
+        // Each switch of the 2D page gives another drawing.
+        show(mut s, .Diagram)
+        for id in ["2d:mode:symbols", "2d:mode:outline", "2d:bw", "2d:bw", "2d:beam-style:line", "2d:beam-style:width", "diagram.toggle.holes", "diagram.toggle.arrows", "diagram.toggle.labels", "diagram.toggle.crop"] {
+            let was = s.ed.page.svg.clone()
+            run_action(mut s, id)
+            assert s.ed.page.svg != was
+        }
+        run_action(mut s, "2d:zoom:in")
+        assert s.ed.zoom == 2.0
+        run_action(mut s, "view.frame_all")
+        assert s.ed.zoom == 1.0
+        run_action(mut s, "view.home")
+        assert s.shown == .Space && !s.camera.flat
+    }
+}
+
+/// A press and a release of the pointer at a place of the 2D page, and a drag.
+fn pull_page(mut s: State, from: math.DVec2, to: math.DVec2, mods: ui.Mods) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = s.picture_place()
+    let a = s.ed.on_canvas(from, r.2.to_f64(), r.3.to_f64())
+    let b = s.ed.on_canvas(to, r.2.to_f64(), r.3.to_f64())
+    press(mut s, .Paper { step: .Down(.Left), x: a.x, y: a.y, mods, left: 0.0, top: 0.0 })
+    if a != b { for k in [0.5f64, 1.0] { press(mut s, .Paper { step: .Move, x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, mods, left: 0.0, top: 0.0 }) } }
+    press(mut s, .Paper { step: .Up, x: b.x, y: b.y, mods, left: 0.0, top: 0.0 })
+}
+fn tap(mut s: State, at: math.DVec2) needs { lab_dialogs.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { pull_page(mut s, at, at, ui.Mods {}) }
+
+test "a click selects a part in both views, and empty space selects nothing" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let laser = named(s, "Laser (ECDL, 780 nm)")
+        show(mut s, .Diagram)
+        let on_page = math.DVec2.ZERO
+        for h in s.ed.page.hits { if h.node == laser { for q in h.ring { on_page = on_page.add(q.scale(1.0 / h.ring.len().to_f64())) } } }
+        tap(mut s, on_page)
+        assert s.selected() == laser
+        tap(mut s, s.ed.page.lo.add(math.DVec2.new(1.0, 1.0)))
+        assert s.selected() == 0
+        run_action(mut s, "view.top")
+        let at = (s.project.doc.world_pose(laser) ?? (math.DVec3.new(0.0, 0.0, 0.0), math.DQuat.IDENTITY)).0
+        let p = s.picture_place()
+        let q = s.camera.place(at.add(math.DVec3.new(0.0, 0.0, 60.0)), lab_render.PageSize { width: p.2.to_f64(), height: p.3.to_f64() }) ?? math.DVec2.ZERO
+        s.click(q.x, q.y)
+        assert s.selected() == laser
+        // A click on the bare table selects the table.
+        s.click(p.2.to_f64() / 2.0, p.3.to_f64() / 2.0 + 10.0)
+        assert s.selected() == 0 && s.table() != 0
+        // Zooming keeps the point under the pointer.
+        run_action(mut s, "workspace.diagram")
+        let place = s.picture_place()
+        let a = s.ed.to_page(300.0, 220.0, place.2.to_f64(), place.3.to_f64())
+        for _ in 0..2 { press(mut s, .Paper { step: .Wheel(1.0), x: 300.0, y: 220.0, mods: ui.Mods {}, left: 0.0, top: 0.0 }) }
+        let b = s.ed.to_page(300.0, 220.0, place.2.to_f64(), place.3.to_f64())
+        assert s.ed.zoom > 1.5 && a.distance(b) < 0.01
+    }
+}
+
+test "files are opened and saved through the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        let theirs = std.sys.Fs.read("testdata/mixed.labsetup")?
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            std.sys.Fs.write("in.labsetup", theirs)?
+            let c = ui.Cmds.new<Msg>()
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("out"))
+            on(mut s, .Run("file.save"), mut c)
+            assert s.message == "Saved" && s.project.path == "out.labsetup" && !s.is_changed()
+
+            select(mut s, named(s, "M1"))
+            on(mut s, .Run("edit.rotate_90"), mut c)
+            assert s.is_changed()
+            on(mut s, .Run("file.save"), mut c)
+            assert !s.is_changed() && lab_file.open("out.labsetup")?.doc.content_eq(s.project.doc)
+
+            lab_dialogs.MemoryDesktopCtrl.push_open_reply(.Some(["in.labsetup"]))
+            on(mut s, .Run("file.open"), mut c)
+            assert s.message == "Opened." && s.project.doc.nodes.len() == 12 && s.trace.segments.len() == 14 && !s.is_changed()
+
+            open_path(mut s, "missing.labsetup")
+            assert s.project.doc.nodes.len() == 12 && s.message != "Opened."
+            assert s.layer is .Note(n) && n.title == "Couldn't open “missing.labsetup”"
+            press(mut s, .Dismiss)
+
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("parts.csv"))
+            on(mut s, .Run("file.export_bom"), mut c)
+            assert std.sys.Fs.read_text("parts.csv")?.contains("Vendor,Part number")
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("page"))
+            on(mut s, .Run("file.export_svg"), mut c)
+            assert s.layer == .ExportSvg
+            on(mut s, .Run("set.svg.go"), mut c)
+            assert s.layer == .None
+            assert std.sys.Fs.read_text("page.svg")?.starts_with("<svg")
+            // A closed dialog changes nothing.
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None)
+            on(mut s, .Run("file.save_as"), mut c)
+            assert s.project.path == "in.labsetup"
+            on(mut s, .Run("file.open_demo"), mut c)
+            assert s.project.doc.nodes.len() == 34 && s.project.path == ""
+            on(mut s, .Run("file.new"), mut c)
+            assert s.project.doc.nodes.len() == 0 && s.project.doc.platforms.len() == 1
+        }
+    }
+}
+
+test "the window draws the demo in 2D and 3D" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        let w = ui.Scene.open<Msg>(4096, 1440.0, 860.0)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.a11y_count() > 80 && sh.runs > 50
+        show(mut s, .Diagram)
+        w.invalidate()
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.a11y_count() > 60
+        // A new window size draws everything again.
+        assert w.reads_viewport()
+    }
+}
+
+test "dragging to the side turns the 3D view and leaves its height" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, lab_dialogs.Host.Memory } {
+        let s = State.new(lab_core.demo_document(), lab_core.Parts {})
+        show(mut s, .Space)
+        let was = s.camera
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Down { x: 100.0, y: 200.0, button: .Left, mods: ui.Mods {} }, mut c)
+        for i in 1..21 { on(mut s, .Move { x: 100.0 + 5.0 * i.to_f64(), y: 200.0, mods: ui.Mods {} }, mut c) }
+        on(mut s, .Up { x: 200.0, y: 200.0, left: 0.0, top: 0.0 }, mut c)
+        assert s.camera.tilt == was.tilt && (s.camera.turn - was.turn).abs() > 0.4
+        // Without the button nothing moves.
+        on(mut s, .Move { x: 400.0, y: 400.0, mods: ui.Mods {} }, mut c)
+        assert s.camera.tilt == was.tilt
+    }
+}
+
+test "the menus hold every action once, and no two share a key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = actions()
+        let known = lab_live.search("")
+        assert all.len() == 86 && known.len() == 86
+        let seen: Vec<str> = []
+        for m in 0..MENUS.len() { for id in menu_rows(all, m) { if id != "-" { assert !seen.contains(id); seen.push(id.clone()) } } }
+        for f in known {
+            assert seen.contains(f.id)
+            if has_button(f.id) { assert f.state == .Working } else if f.state == .Working { assert f.limits.contains("window") }
+        }
+        let keys: Vec<str> = []
+        for a in all { if a.keys != "" { assert !keys.contains(a.keys) && key_of(a.keys).is_some(); keys.push(a.keys.clone()) } }
+        let k = key_of("Ctrl+Shift+S") ?? (ui.KeyIn.Tab, ui.Mods {})
+        assert k.0 == .Char { ch: 's' } && k.1 == ui.Mods { cmd: true, shift: true }
+        assert (key_of("Del") ?? k).0 == .Delete && (key_of("F11") ?? k).0 == .F { n: 11 } && key_of("").is_none()
+        let s = demo()
+        for r in shortcut_rows(s) { assert keys.contains(r.1) }
+    }
+}
+
+test "a menu is used with the keyboard" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Menu(2))
+        assert s.layer == .Menu(2)
+        // The first step lands on a working row; planned rows and lines are passed over.
+        press(mut s, .Go(.Next))
+        press(mut s, .Letter("t"))
+        press(mut s, .Go(.Take))
+        assert s.layer == .None && s.shown == .Space && s.camera.flat
+        press(mut s, .Menu(0))
+        press(mut s, .Go(.Left))
+        assert s.layer == .Menu(5) && s.menu.highlighted is .Some(_)
+        press(mut s, .Go(.Right))
+        assert s.layer == .Menu(0)
+        press(mut s, .Go(.Last))
+        press(mut s, .Go(.Back))
+        assert layer_rows(s)[(s.menu.highlighted ?? 0).to_u64()] == "file.export_bom"
+        press(mut s, .Menu(0))
+        assert s.layer == .None
+    }
+}
+
+test "the palette finds an action and runs it" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Run("palette.open"))
+        press(mut s, .Query("light"))
+        assert s.found[0].id == "view.theme.light" && s.row == 0
+        s.look_up("theme")
+        assert can_run(s, s.found[0].id)
+        s.look_up("")
+        let first_grey = s.found.len()
+        for i in 0..s.found.len() { if !can_run(s, s.found[i].id) { first_grey = least(first_grey, i) } else { assert first_grey > i } }
+        s.look_up("light theme")
+        press(mut s, .Go(.Next))
+        press(mut s, .Go(.Back))
+        press(mut s, .Go(.Take))
+        assert s.mode == .Light && s.layer == .None
+        // An action that cannot run now does nothing, and the palette stays open.
+        press(mut s, .Run("palette.open"))
+        press(mut s, .Query("ungroup"))
+        press(mut s, .Go(.Take))
+        assert s.layer == .Palette
+        press(mut s, .Dismiss)
+        assert s.layer == .None
+    }
+}
+
+test "unsaved changes are asked about before they are lost, also when the window closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        provide { std.sys.MemFs, lab_dialogs.Host.Memory } {
+            let c = ui.Cmds.new<Msg>()
+            on(mut s, .Close, mut c)
+            // Nothing to save: it closes at once.
+            assert s.layer == .None && c.len() == 1
+            select(mut s, named(s, "M1"))
+            for id in ["file.new", "file.open", "file.open_demo"] {
+                if !s.is_changed() { press(mut s, .Run("edit.rotate_90")) }
+                press(mut s, .Run(id.clone()))
+                assert s.layer == .Ask(id.clone()) && s.is_changed()
+                press(mut s, .Dismiss)
+                assert s.layer == .None && s.is_changed()
+            }
+            let d = ui.Cmds.new<Msg>()
+            on(mut s, .Close, mut d)
+            assert s.layer == .Ask("window.close") && d.is_empty()
+            // Save, but the file dialog is closed: nothing is lost and the window stays.
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.None)
+            on(mut s, .Answer(true), mut d)
+            assert d.is_empty() && s.is_changed()
+            on(mut s, .Close, mut d)
+            lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some("kept"))
+            on(mut s, .Answer(true), mut d)
+            assert !s.is_changed() && d.len() > 0 && std.sys.Fs.read("kept.labsetup")?.len() > 100
+            // Don't Save goes on without a file.
+            press(mut s, .Run("edit.rotate_90"))
+            press(mut s, .Run("file.new"))
+            press(mut s, .Answer(false))
+            assert s.project.doc.nodes.len() == 0 && !s.is_changed()
+        }
+    }
+}
+
+test "the filter finds parts by name" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Filter("hwp"))
+        assert [l.name.clone() for l in scene_lines(s)] == ["Table A", "HWP · base", "HWP · post holder", "HWP · post", "HWP · mount", "HWP"]
+        press(mut s, .Filter("M1 · po"))
+        assert [l.name.clone() for l in scene_lines(s)] == ["Table A", "M1 · post holder", "M1 · post"]
+        press(mut s, .Filter("nothing like this"))
+        assert scene_lines(s).len() == 0
+        press(mut s, .Filter(""))
+        press(mut s, .Walk(true))
+        let first = s.selected()
+        press(mut s, .Walk(true))
+        press(mut s, .Walk(false))
+        assert first != 0 && s.selected() == first
+    }
+}
+
+test "properties change through commands, and undo brings them back" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let laser = named(s, "Laser (ECDL, 780 nm)")
+        press(mut s, .Pick(laser))
+        press(mut s, .Type(.Name, "Red laser"))
+        assert field_text(s, .Name) == "Red laser" && !s.is_changed()
+        press(mut s, .Commit)
+        assert named(s, "Red laser") == laser && s.is_changed()
+        press(mut s, .Run("edit.undo"))
+        assert named(s, "Laser (ECDL, 780 nm)") == laser && !s.is_changed()
+        // Another click keeps what was typed; Escape drops it.
+        press(mut s, .Type(.Note, "aligned"))
+        press(mut s, .Pick(0))
+        assert (s.project.doc.node(laser) ?? s.project.doc.nodes[0]).note == "aligned"
+        press(mut s, .Pick(laser))
+        press(mut s, .Type(.Name, "x"))
+        press(mut s, .Drop)
+        press(mut s, .Commit)
+        assert named(s, "x") == 0
+        press(mut s, .Type(.Name, "  "))
+        press(mut s, .Commit)
+        assert s.message == "A part needs a name."
+        press(mut s, .Type(.Turn, "30"))
+        press(mut s, .Commit)
+        assert saved_text(s, .Turn) == "30"
+        press(mut s, .Type(.Turn, "much"))
+        press(mut s, .Commit)
+        assert saved_text(s, .Turn) == "30"
+        // A part in a hole or on a mount says why it cannot be moved; a free one can.
+        let mirror = named(s, "M1")
+        for i in 0..s.project.doc.nodes.len() { if s.project.doc.nodes[i].id == mirror { s.project.doc.nodes[i].parent = .Node(laser); s.project.doc.nodes[i].attach = .Mate { self_conn: "a", parent_conn: "b", slide: 0.0, twist: 0.0 } } }
+        assert why_fixed(s, mirror) .starts_with("Held by Laser (ECDL, 780 nm).")
+        assert why_fixed(s, laser) == ""
+        press(mut s, .Type(.X, "2 in"))
+        press(mut s, .Commit)
+        assert saved_text(s, .X) == "50.8"
+        press(mut s, .Type(.Y, "far"))
+        press(mut s, .Commit)
+        assert s.message == "“far” is not a number"
+        press(mut s, .Run("tool.ground"))
+        assert why_fixed(s, laser).starts_with("Locked")
+    }
+}
+
+test "the side panels are resized within limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, lab_dialogs.Host.Memory } {
+        let s = State.new(lab_core.default_document(), lab_core.Parts {})
+        s.resized(1440.0, 860.0)
+        press(mut s, .Size { place: .Left, x: 330.0, y: 0.0 })
+        press(mut s, .Size { place: .Right, x: 1040.0, y: 0.0 })
+        press(mut s, .Size { place: .Bottom, x: 0.0, y: 500.0 })
+        assert s.docks[0].size == [330.0, 400.0, 400.0] || s.docks[0].size == [330.0, 336.0, 400.0]
+        press(mut s, .Size { place: .Left, x: 5.0, y: 0.0 })
+        press(mut s, .Size { place: .Right, x: 100.0, y: 0.0 })
+        press(mut s, .Size { place: .Bottom, x: 0.0, y: 5.0 })
+        assert s.docks[0].size[0] == 180.0 && s.docks[0].size[2] == 540.0 && s.areas().view_h == 120.0
+        // The picture keeps its room in a small window.
+        s.resized(900.0, 700.0)
+        let a = s.areas()
+        assert a.wide >= 360.0 && a.view_h >= 119.0
+        press(mut s, .Unsize(.Left))
+        assert s.docks[0].size[0] == LEFT_W && s.docks[0].size[2] == 540.0
+        press(mut s, .Run("view.panels_reset"))
+        assert s.docks[0].size == [LEFT_W, DOCK_H, RIGHT_W]
+    }
+}
+
+test "the areas are where LabSetup has them" {
+    let s = State.new(lab_core.default_document(), lab_core.Parts {})
+    s.resized(1440.0, 860.0)
+    assert s.picture_place() == (260.0, 152.0, 880.0, 424.0)
+    show(mut s, .Diagram)
+    assert s.picture_place() == (296.0, 169.0, 828.0, 651.0)
+    show(mut s, .Space)
+    s.resized(1920.0, 1032.0)
+    assert s.picture_place() == (260.0, 152.0, 1360.0, 596.0)
+}
+
+/// Everything that the window tells a screen reader.
+fn spoken(s: State) -> Vec<str> {
+    let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+    let sh = ui.FakeShell {}
+    w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    [w.a11y.speak(n.id) for n in w.a11y.update.nodes]
+}
+
+/// A text of the window that begins so.
+fn tells(s: State, text: str) -> bool { spoken(s).any({ x => x.starts_with(text) }) }
+
+priv fn says(all: Vec<str>, start: str, part: str) -> bool { all.any({ x => x.starts_with("$start,") && !x.contains(", text") && x.contains(part) }) }
+
+test "the ribbon shows every button of LabSetup, and what is planned is off" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        assert ribbon_tabs(.Space) == ["Home", "Room", "Beam", "Analyze", "Export"] && ribbon_tabs(.Diagram) == ["Draw", "Insert", "Page", "Output"]
+        assert [g.0.clone() for g in ribbon(.Space, 0)] == ["Edit", "Tools", "Assemble", "View"]
+        let counts: Vec<u64> = []
+        for page in [Shown.Space, .Diagram] {
+            show(mut s, page)
+            for i in 0..ribbon_tabs(page).len() {
+                press(mut s, .Tab(i))
+                let all = spoken(s)
+                let n: u64 = 0
+                for g in ribbon(page, i) {
+                    for k in g.1 {
+                        n += 1
+                        // The tree for screen readers changes the sign for degrees.
+                        if k.label.contains("°") { continue }
+                        assert lab_widgets.shape(k.icon) != "" && says(all, k.label, "")
+                        assert says(all, k.label, "dimmed") == !can_run(s, k.id)
+                    }
+                }
+                counts.push(n)
+            }
+        }
+        assert counts == [11, 13, 6, 5, 6, 12, 8, 10, 2]
+        // Save as Folder writes a folder with the project's text in it.
+        press(mut s, .Run("workspace.layout"))
+        press(mut s, .Tab(4))
+        assert says(spoken(s), "Save as folder", "") && can_run(s, "file.save_folder")
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        lab_dialogs.MemoryDesktopCtrl.push_save_reply(.Some(lab_system.shown("${dir.path()}/bench")))
+        press(mut s, .Run("file.save_folder"))
+        assert s.message == "Saved" && s.project.format == .Folder && s.project.path.ends_with("/bench")
+        assert std.sys.Fs.read_text("${s.project.path}/project.json")?.contains("schema_version")
+        assert lab_file.open("${s.project.path}/project.json")?.doc.content_eq(s.project.doc)
+    }
+}
+
+test "every tab of the panels opens, and an unbuilt one says so" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        for name in ["Scene", "Library", "Properties", "Beam profile", "Problems (22)", "Parts list", "Compare"] { assert spoken(s).any({ x => x.starts_with(name) }) }
+        press(mut s, .Turn { place: .Left, tab: 1 })
+        assert s.in_front("library") && spoken(s).any({ x => x.starts_with("Posts, ") })
+        press(mut s, .Turn { place: .Left, tab: 0 })
+        for i in 0..4 { press(mut s, .Turn { place: .Bottom, tab: i }); assert s.in_front(["profile", "problems", "parts", "compare"][i]) && spoken(s).len() > 60 }
+        show(mut s, .Diagram)
+        for i in 0..3 { press(mut s, .Turn { place: .Left, tab: i }); assert s.in_front(["symbols", "layers", "pages"][i]) && spoken(s).len() > 40 }
+        press(mut s, .Turn { place: .Right, tab: 1 })
+        assert spoken(s).any({ x => x.contains("No problems in the diagram.") })
+        // The groups of the symbols hold each symbol once.
+        let groups = symbol_groups(s.all, "")
+        let n: u64 = 0
+        for g in groups { n += g.1.len() }
+        assert n == s.all.len() && groups[0].0 == "Sources" && groups[0].1.len() == 4 && groups.len() == 7
+        assert symbol_groups(s.all, "mirror").len() == 1
+    }
+}
+
+test "the bottom panel shows real problems and parts" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        assert s.issues.len() == 22
+        press(mut s, .Run("view.preflight"))
+        let all = spoken(s)
+        assert s.in_front("problems") && all.any({ x => x.contains("Laser (ECDL, 780 nm) is not attached to anything") })
+        assert !all.any({ x => x.contains("Not checked") })
+        // A post in the beam, right inside another part: it stops the beam and collides, and a click finds both.
+        let pieces = s.trace.segments.len()
+        let i = s.project.doc.node_index(4) ?? 0
+        let c = lab_core.Command.SetPlacement { id: 4, position: math.DVec3.new(-287.5, -237.5, 45.0), rotation: s.project.doc.nodes[i].rotation }
+        assert s.edit_as(move c, "Move")
+        assert s.trace.segments.len() == pieces
+        press(mut s, .Run("view.beams_recalc"))
+        assert s.trace.segments.len() < pieces && s.issues[0].kind == .Blocked
+        let first = s.issues[0].clone()
+        assert s.scene.view.clash.len() == 0 || s.near.pairs.len() > 0
+        press(mut s, .Problem(0))
+        assert s.picked.has(first.node) && s.picked.has(first.other) && scene_rows(s.project.doc, s.parts, s.issues, true).any({ r => r.level == 1 })
+        press(mut s, .Run("view.beams"))
+        assert !(s.issues.any { x => x.kind == .Blocked }) && spoken(s).any({ x => x.contains("Beams are hidden: turn beams on") })
+        press(mut s, .Run("view.beams"))
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("view.parts_list"))
+        assert s.in_front("parts") && s.bom.len() == 16
+        let units: u64 = 0
+        for b in s.bom { units += b.quantity }
+        assert units == 35 && spoken(s).any({ x => x.contains("Laser Head (generic)") })
+    }
+}
+
+test "the view cube turns the view" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let faces = lab_widgets.cube_faces(s.camera.turn, s.camera.tilt, lab_widgets.CUBE.to_f64())
+        for want in ["Top", "Front", "Right"] {
+            press(mut s, .Run("view.home"))
+            for f in faces {
+                if f.name != want { continue }
+                let x: f64 = 0.0
+                let y: f64 = 0.0
+                for q in f.points { x += q.0 / 4.0; y += q.1 / 4.0 }
+                press(mut s, .CubeDown { x, y })
+                press(mut s, .CubeUp { x, y })
+                assert (s.camera.turn - f.turn).abs() < 1e-6 && (s.camera.tilt - f.tilt).abs() < 0.02
+            }
+        }
+        press(mut s, .Run("view.home"))
+        let home = lab_render.Camera.orbit_view()
+        assert (s.camera.turn - home.turn).abs() < 1e-9 && (s.camera.tilt - home.tilt).abs() < 1e-9
+        // Dragging it turns the view without a jump at the end.
+        press(mut s, .CubeDown { x: 48.0, y: 48.0 })
+        press(mut s, .CubeMove { x: 60.0, y: 48.0 })
+        let turned = s.camera.turn
+        press(mut s, .CubeUp { x: 60.0, y: 48.0 })
+        assert turned != home.turn && s.camera.turn == turned
+    }
+}
+
+test "the pointer lights a place of the view cube, also where no name is" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.window_w = 1440.0
+        s.window_h = 860.0
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, ui.Input.Move { x: 1044.0, y: 223.0 }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+        let at = s.cube ?? (0.0, 0.0)
+        assert at.0 > 25.0 && at.0 < 40.0 && at.1 > 50.0 && at.1 < 68.0
+        let faces = lab_widgets.cube_faces(s.camera.turn, s.camera.tilt, lab_widgets.CUBE.to_f64())
+        assert lab_widgets.cube_hit(faces, at.0, at.1).is_some()
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, ui.Input.Move { x: 700.0, y: 300.0 }, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }
+        assert s.cube.is_none()
+    }
+}
+
+test "sizes, the laser and the table change in the panel" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let laser = named(s, "Laser (ECDL, 780 nm)")
+        press(mut s, .Pick(laser))
+        let light = light_fields(s, laser)
+        assert light.len() >= 3
+        for i in 0..light.len() { assert saved_text(s, .Laser(i)) != "" }
+        press(mut s, .Type(.Laser(0), "852"))
+        press(mut s, .Commit)
+        assert saved_text(s, .Laser(0)) == "852" && s.trace.segments.len() == 7
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .PickTable(s.project.doc.platforms[0].id))
+        assert s.selected() == 0 && saved_text(s, .Table(.Wide)) == "1200" && saved_text(s, .Table(.Deep)) == "900"
+        press(mut s, .Type(.Table(.Wide), "1500"))
+        press(mut s, .Commit)
+        assert saved_text(s, .Table(.Wide)) == "1500" && s.is_changed()
+        press(mut s, .Run("edit.undo"))
+        assert saved_text(s, .Table(.Wide)) == "1200" && !s.is_changed()
+        press(mut s, .Type(.Table(.Wide), "-5"))
+        press(mut s, .Commit)
+        assert saved_text(s, .Table(.Wide)) == "1200"
+    }
+}
+
+test "results go away and errors stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks, lab_dialogs.Host.Memory } {
+        let s = State.new(lab_core.default_document(), lab_core.Parts {})
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Run("view.beams_recalc"), mut c)
+        assert s.toasts.len() == 1 && s.toasts.tick(3000) == 0 && s.toasts.tick(1500) == 1
+        assert s.toasts.is_empty()
+        let d = ui.Cmds.new<Msg>()
+        s.trouble("It did not work.")
+        on(mut s, .Tab(1), mut d)
+        assert s.toasts.len() == 1 && s.toasts.items()[0].is_sticky() && s.toasts.tick(100000) == 0 && s.tab == 1
+    }
+}
+
+test "the right-click menu offers only what works now" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        press(mut s, .Down { x: 2.0, y: 2.0, button: .Right, mods: ui.Mods {} })
+        press(mut s, .Up { x: 2.0, y: 2.0, left: 300.0, top: 150.0 })
+        assert s.layer == .Context { x: 302.0, y: 152.0, part: false }
+        for id in layer_rows(s) { assert id == "-" || can_run(s, id) }
+        assert !layer_rows(s).contains("edit.undo") && layer_rows(s)[layer_rows(s).len() - 1] != "-"
+        press(mut s, .Context { node: named(s, "M1"), x: 10.0, y: 10.0 })
+        assert layer_rows(s).contains("tool.ground") && label_of(s, "tool.ground") == "Lock"
+        press(mut s, .Run("tool.ground"))
+        assert label_of(s, "tool.ground") == "Unlock" && s.layer == .None
+    }
+}
+
+test "About tells real numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        let rows = about_rows(s)
+        assert std.sys.Fs.read_text("workspace.blood")?.contains("toolchain: \"$BLOOD\"")
+        let n = lab_live.count_features(lab_live.features())
+        assert rows[0].1 == lab_system.VERSION && rows[1].1 == "Blood $BLOOD" && rows[2].1 == "${n.0} of 335" && rows[3].1 == "${s.parts.defs.len()}"
+    }
+}
+
+test "every icon has lines inside its box" {
+    let lines: u64 = 0
+    let names: Vec<str> = ["minus", "x", "bug", "search", "eye", "lock"]
+    for page in [Shown.Space, .Diagram] { for i in 0..ribbon_tabs(page).len() { for g in ribbon(page, i) { for k in g.1 { names.push(k.icon.clone()) } } } }
+    for name in names {
+        for l in lab_widgets.path_lines(lab_widgets.shape(name)) {
+            lines += 1
+            for x in [l.0, l.1, l.2, l.3] { assert x > 1.0 && x < 23.0 }
+        }
+    }
+    assert lines > 60
+    // A half circle ends where it should, on the right side.
+    let half = lab_widgets.path_lines("M4 12 A8 8 0 0 1 20 12")
+    assert (half[half.len() - 1].2 - 20.0).abs() < 1e-9 && half[half.len() / 2].1 < 6.0
+}
+
+test "every layer is drawn in every theme and size" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        let sh = ui.FakeShell {}
+        for size in [(1100.0f32, 700.0f32), (1440.0, 860.0), (1920.0, 1032.0)] {
+            let w = ui.Scene.open<Msg>(4096, size.0, size.1)
+            for m in [lab_widgets.Mode.Dark, .Light, .Contrast] {
+                set_theme(mut s, m)
+                for l in [Msg.Dismiss, .Menu(0), .Dismiss, .Menu(2), .Run("palette.open"), .Run("help.shortcuts"), .Run("help.about"), .Context { node: 0, x: size.0 - 5.0, y: size.1 - 5.0 }] {
+                    press(mut s, l.clone())
+                    w.invalidate()
+                    w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                    assert sh.runs > 50
+                }
+            }
+        }
+    }
+}
+
+test "the scene list has the rows of LabSetup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = demo()
+        // Table A, then every part in the order of the project; a mount has a row of its own. The room is last.
+        let lines = scene_lines(s)
+        assert lines.pop()?.room
+        assert lines.len() == 1 + s.project.doc.nodes.len() && lines[0].name == "Table A" && lines[0].glyph == "▭"
+        assert [l.name.clone() for l in lines[1..7]] == ["Laser (ECDL, 780 nm)", "M1 · base", "M1 · post holder", "M1 · post", "M1 · mount", "M1"]
+        assert lines[1].glyph == "◉" && lines[1].laser && lines[2].glyph == "▫" && lines[6].glyph == "╱"
+        for l in lines[1..] { assert l.depth == 1 }
+        // A mount that carries an optic is listed only when the Window menu says so, as in LabSetup.
+        let mount = named(s, "M1 · mount")
+        for i in 0..s.project.doc.nodes.len() { if s.project.doc.nodes[i].name == "M1" { s.project.doc.nodes[i].parent = .Node(mount) } }
+        s.refresh()
+        assert scene_lines(s).len() == 35
+        run_action(mut s, "scene.show_mounts")
+        assert scene_lines(s).len() == 36
+    }
+}
+
+test "a project with CAD parts brings its parts and meshes, and tells when one is missing" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let m = lab_step.convert(std.sys.Fs.read("testdata/step/box.step")?, lab_step.Wish { y_up: false })?
+        let got = lab_import.stored(m)
+        let def = lab_core.PartDef { id: "imported:box", name: "Box", category: "imported", geometry: .Mesh { asset: got.asset.clone() } }
+        let lost = lab_core.PartDef { id: "imported:lost", name: "Lost", category: "imported", geometry: .Mesh { asset: "blake3:${"0".repeat(64)}" } }
+        let d = lab_core.demo_document()
+        d.nodes[0].part = "imported:box"
+        d.nodes[1].part = "imported:lost"
+        let one = d.nodes[0].id
+        let p = lab_file.Project { doc: move d, path: "", format: .Archive }
+        for x in [def, lost] { p.extras.push(lab_file.EmbeddedFile { name: "parts/${x.name}.toml", data: std.bytes.of_str(lab_catalog.part_text(x)) }) }
+        p.extras.push(lab_file.EmbeddedFile { name: "parts/meshes/${got.asset[7..]}.glb", data: got.glb.clone() })
+        // It survives a file.
+        let q = lab_file.decode(lab_file.encode(p.doc, p.extras)?, "")?
+        let s = State.new(lab_core.demo_document(), lab_catalog.load_builtin().catalog.parts.clone())
+        let before = s.parts.defs.len()
+        s.put(move q)
+        assert s.parts.defs.len() == before + 2 && s.errands.len() == 2 && s.scene.view.casts.len() == 0
+        for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.receive(fetch(e)) }
+        assert s.waiting == 0 && s.shelf.models.len() == 1 && s.scene.view.casts.len() == 1 && s.message.starts_with("Lost cannot be shown")
+        let b = s.scene.view.bounds_of([one])
+        assert (b.1.x - b.0.x) > 1.0
+        // The page shows its outline too.
+        assert s.parts.clouds.len() == 1 && s.sheet.parts.any({ x => x.node == one })
+        // A CAD part that is taken before its mesh is there keeps following the pointer when it arrives.
+        s.shelf.models = []
+        s.asked = []
+        press(mut s, .Take("imported:box"))
+        for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.receive(fetch(e)) }
+        assert s.placing == "imported:box" && s.shelf.models.len() == 1 && (if s.ghost_look is .Some(l) { l.pieces.len() > 0 } else { false })
+        s.end_place()
+        s.errands = []
+        // The next project does not have them.
+        s.put(lab_file.Project { doc: lab_core.demo_document(), path: "", format: .Archive })
+        assert s.parts.defs.len() == before && s.errands.len() == 0
+    }
+}

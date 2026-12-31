@@ -1,0 +1,49 @@
+namespace lab_draw
+
+priv fn inter() -> Letters needs { std.sys.Fs } {
+    let l = Letters {}
+    if (try std.sys.Fs.read("library/fonts/Inter-VariableFont.ttf")).ok() is .Some(data) { let _ = l.add(move data) }
+    move l
+}
+
+// The widths and points are those that fontTools gives for the same font and weight.
+test "letters of the font are read as outlines, also in other weights" {
+    provide { std.sys.Host } {
+        let none = Letters {}
+        assert !none.add([1u8, 2, 3]) && !none.ready() && none.path("A", math.DVec2.ZERO, 10.0, 400, false) == ""
+        let l = inter()
+        assert l.ready()
+        for t in [("Hamburg", 400u64, 4374.02f64), ("Hamburg", 600, 4479.0), ("Hamburg", 700, 4532.23), ("λ/4 ×2 é", 400, 4064.94), ("λ/4 ×2 é", 600, 4104.98)] {
+            assert (l.width(t.0, 1000.0, t.1) - t.2).abs() < 1.5
+        }
+        let a = l.path("A", math.DVec2.ZERO, 2048.0, 600, false)
+        assert a.starts_with("M49.8") && a.contains("L1440.55") && a.contains("Q844.") && a.ends_with("Z")
+        assert l.path("AB", math.DVec2.new(100.0, 0.0), 10.0, 400, true).starts_with("M9")
+    }
+}
+
+test "the texts of a page become outlines, with the rim under the names" {
+    provide { std.sys.Host } {
+        let l = inter()
+        let page = "<svg><g id=\"labels\" font-size=\"9.0\" stroke=\"#fff\">\n<text x=\"5.0\" y=\"6.0\">A&amp;B</text>\n</g><g id=\"scale\"><text x=\"1.0\" y=\"2.0\" font-size=\"3.0\" stroke=\"none\" fill=\"#111111\">5 mm</text></g></svg>"
+        let s = l.draw_into(page)
+        assert !s.contains("<text") && std.text.split(s, "<path").len() == 4 && s.contains("stroke=\"none\" fill=\"#111111\"")
+        let none = Letters {}
+        assert none.draw_into(page) == page
+    }
+}
+
+test "signs that Inter does not have are drawn with fonts of the system" {
+    provide { std.sys.Host } {
+        let l = inter()
+        let alone = l.path("น้ำ", math.DVec2.new(0.0, 0.0), 10.0, 400, false)
+        assert alone == ""
+        for list in lab_system.here().more_fonts("") { for f in list { if std.sys.Fs.exists(f)? { assert l.add(std.sys.Fs.read(f)?); break } } }
+        for word in ["น้ำ", "ก", "😀"] { assert l.path(word, math.DVec2.new(0.0, 0.0), 10.0, 400, false).len() > 100 && l.width(word, 10.0, 400) > 4.0 }
+        // The mark above a letter takes no room of its own.
+        assert (l.width("น้", 10.0, 400) - l.width("น", 10.0, 400)).abs() < 0.01
+        // Latin letters stay those of Inter.
+        let plain = inter()
+        assert l.width("Beam", 10.0, 400) == plain.width("Beam", 10.0, 400)
+    }
+}

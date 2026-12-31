@@ -1,0 +1,402 @@
+/// CAD files on their way into the library: the form, links, folders, files that are inserted or dropped, and the
+/// download list of the catalog. The converting itself runs beside the window (jobs.blood).
+namespace lab_app
+
+@derive(Copy, Eq)
+pub enum Stage { Closed, Form, Working, Failed, Done, Link }
+
+/// The fields of the form that are typed.
+@derive(Copy, Eq)
+pub enum FormField { Link, Part, Name, Category }
+
+/// The buttons of the import sheet.
+@derive(Copy, Eq)
+pub enum ImportStep { Close, Start, Fetch, Another, Define, Place }
+
+pub const VENDORS: [str; 4] = ["Thorlabs", "MOGLabs", "Toptica", "Other"]
+
+/// What the form shows, and what is going on.
+pub struct Importing {
+    stage: Stage = .Closed
+    path: str = ""
+    link: str = ""
+    vendor: u64 = 0
+    y_up: bool = true
+    part: str = ""
+    name: str = ""
+    category: str = ""
+    finish: u64 = 0
+    /// The words over the bar, and how far it is from 0 to 1.
+    words: str = ""
+    far: f64 = 0.0
+    trouble: str = ""
+    /// The download failed, so another link is asked for, not another file.
+    from_link: bool = false
+    /// The part that was made, a sentence about it, and the faces that could not be read.
+    id: str = ""
+    told: str = ""
+    lost: Vec<str> = []
+    /// Files that come after this one.
+    queue: Vec<str> = []
+    batch: Option<Batch> = .None
+    /// How the last batch went.
+    summary: str = ""
+    /// The number of the job that is waited for.
+    ticket: u64 = 0
+}
+
+/// Many files or catalog parts, one after another.
+pub struct Batch {
+    tasks: Vec<Task>
+    at: u64 = 0
+    /// From the download list of the catalog.
+    book: bool = false
+    made: u64 = 0
+    skipped: u64 = 0
+    /// The first few of them by name.
+    had: Vec<str> = []
+    failed: Vec<(str, str)> = []
+    /// Parts with faces that could not be read.
+    holed: Vec<str> = []
+    /// Vendor and part of all that is in the library now.
+    ids: Vec<(str, str)> = []
+    begun: u64 = 0
+}
+pub struct Task { path: str, name: lab_import.Named, item: Option<lab_catalog.BookItem> = .None }
+
+/// The next number for a job.
+pub fn State.next_ticket(mut s: State) -> u64 { s.ticket += 1; s.ticket }
+
+/// The part numbers and names of the form for a file.
+pub fn State.fill_form(mut s: State, path: str) {
+    let part = lab_import.part_of(lab_import.stem_of(path))
+    s.importing.path = path.clone()
+    s.importing.part = part.clone()
+    s.importing.name = part.clone()
+    if s.importing.category == "" { s.importing.category = lab_import.category_of(part) }
+}
+
+/// Opens the form for one file. Several files go one after another with what the form says now.
+pub fn State.take_files(mut s: State, paths: Vec<str>) {
+    if paths.len() == 0 { return }
+    s.importing.category = ""
+    s.fill_form(paths[0])
+    s.importing.queue = [paths[i].clone() for i in 1..paths.len()]
+    s.importing.stage = .Form
+    s.layer = .Import
+    if paths.len() > 1 { s.start_import() }
+}
+
+fn State.no_library(mut s: State) -> bool {
+    if s.folders.library != "" { return false }
+    s.import_failed("There is no folder for your library.")
+    true
+}
+
+pub fn State.import_failed(mut s: State, text: str) { s.importing.trouble = text.clone(); s.importing.stage = .Failed; s.layer = .Import }
+
+/// Sends the file of the form to the worker.
+pub fn State.start_import(mut s: State) {
+    if s.no_library() { return }
+    let f = s.importing.category.trim().clone()
+    while f.starts_with("/") { f = f[1..].clone() }
+    while f.ends_with("/") { f = f[0..f.len() - 1].clone() }
+    let spec = lab_import.Spec { vendor: VENDORS[s.importing.vendor].clone(), part: s.importing.part.trim().clone(), name: s.importing.name.trim().clone(), category: move f, finish: lab_import.FINISHES[s.importing.finish].0.clone(), y_up: s.importing.y_up }
+    if spec.part == "" { spec.part = lab_import.stem_of(s.importing.path) }
+    if spec.name == "" { spec.name = spec.part.clone() }
+    s.importing.ticket = s.next_ticket()
+    s.importing.words = "Converting…"
+    s.importing.far = 0.0
+    s.importing.stage = .Working
+    s.jobs.push(.Import(Order { ticket: s.importing.ticket, path: s.importing.path.clone(), library: s.folders.library.clone(), spec: move spec, purpose: .Form }))
+}
+
+/// Downloads what the pasted link means, and then opens the form.
+pub fn State.start_download(mut s: State) {
+    s.importing.ticket = s.next_ticket()
+    s.importing.words = "Downloading…"
+    s.importing.far = 0.0
+    s.importing.stage = .Working
+    s.jobs.push(.Download { ticket: s.importing.ticket, url: s.importing.link.clone(), folder: if s.folders.cache == "" { "" } else { "${s.folders.cache}/downloads" } })
+}
+
+/// Closes the form and stops what is going on. A batch keeps what it has made.
+pub fn State.close_import(mut s: State) needs { std.sys.Fs } {
+    s.dead[1] = s.importing.ticket
+    s.importing.queue.clear()
+    s.importing.from_link = false
+    if s.importing.batch.is_some() { s.end_batch() }
+    s.importing.stage = .Closed
+    if s.layer == .Import { s.layer = .None }
+}
+
+/// "Import Folder into Library…": all STEP files directly in a folder.
+pub fn import_folder(mut s: State, path: str) needs { std.sys.Fs } {
+    let files = lab_import.step_files(lab_system.plain(path))
+    if files.len() == 0 { s.import_failed("$path has no .step or .stp files."); return }
+    let names = lab_import.names_from_stems([lab_import.stem_of(f) for f in files])
+    s.start_batch([Task { path: files[i].clone(), name: names[i].clone() } for i in 0..files.len()], false)
+}
+
+/// "Download & import": the parts of the catalog list.
+pub fn State.import_items(mut s: State, items: Vec<lab_catalog.BookItem>) needs { std.sys.Fs } {
+    s.start_batch([Task { path: "", name: lab_import.Named { vendor: i.vendor.clone(), part: i.part.clone(), name: i.name.clone(), category: if i.library_category() == "" { lab_import.category_of(i.part) } else { i.library_category() } }, item: .Some(i.clone()) } for i in items], true)
+}
+
+fn State.start_batch(mut s: State, move tasks: Vec<Task>, book: bool) needs { std.sys.Fs } {
+    if s.no_library() || tasks.len() == 0 { return }
+    s.importing.batch = .Some(Batch { tasks: move tasks, book, begun: std.perf.now_ns() })
+    s.importing.stage = .Working
+    s.layer = .Import
+    s.next_task()
+}
+
+/// Leaves out parts that are in the user's library, and sends the next one to the worker.
+fn State.next_task(mut s: State) needs { std.sys.Fs } {
+    let .Some(b) = std.mem.replace(mut s.importing.batch, .None) else { return }
+    while b.at < b.tasks.len() && s.catalog.origin(b.tasks[b.at].name.id()) == .Some(.User) {
+        b.ids.push((b.tasks[b.at].name.vendor.clone(), b.tasks[b.at].name.id()))
+        b.skipped += 1
+        if b.had.len() < 3 { b.had.push(b.tasks[b.at].name.part.clone()) }
+        b.at += 1
+    }
+    if b.at >= b.tasks.len() { s.importing.batch = .Some(move b); s.end_batch(); return }
+    let n = b.tasks[b.at].name.clone()
+    let spec = lab_import.Spec { vendor: n.vendor.clone(), part: n.part.clone(), name: n.name.clone(), category: n.category.clone(), finish: lab_import.FINISHES[s.importing.finish].0.clone(), y_up: s.importing.y_up }
+    let url = ""
+    if b.tasks[b.at].item is .Some(i) {
+        url = i.step.clone()
+        for m in [("description", i.description.clone()), ("url", i.url.clone()), ("cad_pdf", i.cad_pdf.clone()), ("step_url", i.step.clone()), ("source", "thorlabs-book")] { if m.1 != "" { spec.more.push((m.0.clone(), m.1.clone())) } }
+    }
+    s.importing.ticket = s.next_ticket()
+    s.importing.path = if b.tasks[b.at].path == "" { n.part.clone() } else { b.tasks[b.at].path.clone() }
+    s.importing.words = "${if url == "" { "Importing" } else { "Downloading" }} ${b.at + 1} of ${b.tasks.len()}: ${n.part}"
+    s.importing.far = 0.0
+    s.jobs.push(.Import(Order { ticket: s.importing.ticket, path: b.tasks[b.at].path.clone(), url: move url, downloads: "${s.folders.cache}/downloads", library: s.folders.library.clone(), spec: move spec, purpose: .Batch }))
+    s.importing.batch = .Some(move b)
+}
+
+/// The first line of a reason, not longer than 80 letters.
+priv fn short(text: str) -> str {
+    let line = std.text.split(text, "\n")[0].trim().clone()
+    if line.len() <= 80 { return line }
+    let to: u64 = 80
+    while to > 0 && line.byte(to) / 64 == 2 { to -= 1 }
+    "${line[0..to]}…"
+}
+
+/// A name of a file, not so long that it hides what follows.
+priv fn short_name(name: str) -> str { if name.char_count() <= 40 { name.clone() } else { "${lab_draw.first_chars(name, 38)}…" } }
+
+/// Tells how a batch went, and puts its parts in a list with the name of their vendor.
+fn State.end_batch(mut s: State) needs { std.sys.Fs } {
+    let .Some(b) = std.mem.replace(mut s.importing.batch, .None) else { return }
+    let text = "${b.made} imported, ${b.skipped} skipped, ${b.failed.len()} failed (${(std.perf.now_ns() - b.begun + 500000000) / 1000000000} s)"
+    if b.failed.len() > 0 { text.push(": ${std.text.join(["${short_name(f.0)} (${short(f.1)})" for f in b.failed], ", ")}") }
+    if b.skipped > 0 { text.push(". In your library already: ${std.text.join([short_name(n) for n in b.had], ", ")}${if b.skipped > b.had.len() { " …" } else { "" }}") }
+    if b.holed.len() > 0 { text.push(". Some faces are missing in: ${std.text.join(b.holed, ", ")}") }
+    for i in b.ids { s.own.add_to(i.0, [i.1.clone()]); if b.book { s.own.picks.retain({ p => !i.1.ends_with(":$p") }) } }
+    s.save_lists()
+    s.importing.summary = text.clone()
+    s.importing.stage = .Closed
+    if s.layer == .Import { s.layer = .None }
+    if b.failed.len() > 0 || b.holed.len() > 0 { s.trouble(text) } else { s.say(text) }
+}
+
+/// Puts CAD files in the project at a place of the picture, `spread` points from one to the next. Each is
+/// converted first when the library does not have it.
+pub fn insert_steps(mut s: State, paths: Vec<str>, x: f64, y: f64, spread: f64) {
+    if s.folders.library == "" { s.trouble("There is no folder for your library."); return }
+    let known: Vec<(str, str)> = [(d.id.clone(), d.meta_text("step_hash")) for d in s.parts.defs]
+    for i in 0..paths.len() {
+        let n = lab_import.names_from_file(paths[i])
+        let spec = lab_import.Spec { vendor: n.0.clone(), part: n.1.clone(), name: n.1.clone(), category: lab_import.category_of(n.1) }
+        s.jobs.push(.Import(Order { ticket: ALWAYS + s.next_ticket(), path: paths[i].clone(), library: s.folders.library.clone(), spec: move spec, purpose: .Insert { x: x + i.to_f64() * spread, y, row: spread == 0.0 }, known: known.clone() }))
+        s.say("Converting ${n.1}…")
+    }
+    s.last_drop = 0
+}
+
+/// Files that were dropped on the window: STEP files are put where they fell, a project is opened by the caller.
+pub fn drop_files(mut s: State, paths: Vec<str>, x: f64, y: f64) {
+    let good: Vec<str> = [p.clone() for p in paths if lab_import.is_step_name(p)]
+    if good.len() < paths.len() { s.say("Only STEP files can be dropped") }
+    if good.len() > 0 { let at = s.over_picture(x, y); insert_steps(mut s, good, at.0, at.1, 0.0) }
+}
+
+/// A place of the window as a place of the 3D picture; its middle when it lies beside it.
+fn State.over_picture(s: State, x: f64, y: f64) -> (f64, f64) {
+    let p = s.picture_place()
+    let q = (x - p.0.to_f64(), y - p.1.to_f64())
+    if s.shown == .Space && q.0 >= 0.0 && q.1 >= 0.0 && q.0 < p.2.to_f64() && q.1 < p.3.to_f64() { q } else { s.middle() }
+}
+pub fn State.middle(s: State) -> (f64, f64) { let z = s.size(); (z.width / 2.0, z.height / 2.0) }
+
+/// Puts a part of the library in the project at a place of the picture. Gives its number, or 0 when nothing is there
+/// to put it on; its ghost then waits for a click.
+pub fn State.put_part(mut s: State, id: str, x: f64, y: f64) -> u64 {
+    s.begin_place(id)
+    if s.placing == "" { return 0 }
+    s.move_ghost(x, y, false)
+    if s.ghost.is_none() { return 0 }
+    let next = s.project.doc.next_id
+    s.place_here()
+    if s.project.doc.node(next).is_some() { next } else { 0 }
+}
+
+/// How far a part reaches to both sides, by the flat faces found when it was imported.
+priv fn width_of(d: lab_core.PartDef) -> (f64, f64) {
+    let lo: f64 = 1e300
+    let hi: f64 = -1e300
+    for f in d.features { if f is .Plane { origin, normal } && normal.x.abs() > 0.99 { lo = lo.min(origin.x); hi = hi.max(origin.x) } }
+    if hi < lo { (0.0, 0.0) } else { (lo, hi) }
+}
+
+/// The part that an import made, or why there is none.
+pub fn State.arrived(mut s: State, move a: Arrived) needs { std.sys.Fs } {
+    let current = a.ticket == s.importing.ticket && a.ticket > s.dead[1]
+    let id = a.again.clone()
+    let name = id.clone()
+    if a.def is .Some(d) {
+        id = d.id.clone()
+        name = d.name.clone()
+        let _ = s.folded.retain({ f => f != std.text.split(d.category, "/")[0] })
+        s.add_part(d, .User)
+    }
+    match a.purpose {
+        .Insert { x, y, row } => {
+            // It is not being converted any more.
+            s.drop_toasts({ i => i.title.starts_with("Converting ") })
+            if id == "" { s.trouble(a.trouble); return }
+            if a.lost.len() > 0 { s.trouble("$name: ${lost_text(a.lost)}") }
+            let made = s.put_part(id, x, y)
+            if made == 0 { s.message = "Click where $name goes."; return }
+            // Parts of one drop stand side by side, 20 mm apart.
+            if row && s.last_drop != 0 && s.project.doc.node(s.last_drop) is .Some(o) && s.parts.get(o.part) is .Some(od) && s.parts.get(id) is .Some(nd) && s.project.doc.node(made) is .Some(n) {
+                let to = math.DVec3.new(o.position.x + width_of(od).1 + 20.0 - width_of(nd).0, n.position.y, n.position.z)
+                let c: lab_core.Command = .SetPlacement { id: made, position: to, rotation: n.rotation }
+                let _ = s.edit_as(move c, "Space dropped parts")
+            }
+            s.last_drop = made
+            if a.lost.len() == 0 { s.say("Inserted $name") }
+        }
+        .Batch => {
+            if !current { return }
+            if s.importing.batch is .Some(_) {
+                let .Some(b) = std.mem.replace(mut s.importing.batch, .None) else { return }
+                let n = b.tasks[b.at].name.clone()
+                if id == "" { b.failed.push((n.part.clone(), a.trouble.clone())) } else { b.made += 1; b.ids.push((n.vendor.clone(), id)); if a.lost.len() > 0 { b.holed.push("${n.part} (${a.lost.len()})") } }
+                b.at += 1
+                s.importing.batch = .Some(move b)
+                s.next_task()
+            }
+        }
+        .Form => {
+            if !current { return }
+            if id == "" { s.importing.queue.clear(); s.import_failed(a.trouble); return }
+            let .Some(d) = s.parts.get(id) else { return }
+            let z = [std.text.fmt_f64_fixed_ties_even(x, 1) for x in [a.size.x, a.size.y, a.size.z]]
+            s.importing.told = "${d.name} is in the library under ${d.category}. ${z[0]} × ${z[1]} × ${z[2]} mm, ${a.triangles} triangles${if a.coloured { "" } else { ", finish applied" }}."
+            s.importing.id = id.clone()
+            s.importing.lost = a.lost.clone()
+            s.importing.stage = .Done
+            s.say("Imported $id")
+            if s.importing.queue.len() > 0 {
+                if a.lost.len() > 0 { s.trouble("$name: ${lost_text(a.lost)}") }
+                let rest = std.mem.replace(mut s.importing.queue, [])
+                s.importing.category = ""
+                s.fill_form(rest[0])
+                s.importing.queue = [rest[i].clone() for i in 1..rest.len()]
+                s.start_import()
+            }
+        }
+    }
+}
+
+/// What is missing in an imported part: "3 faces", or "3 pieces" when whole bodies are among them.
+pub fn lost_count(lost: Vec<str>) -> str { "${lost.len()} ${if (lost.all { l => l.starts_with("Face ") }) { "face" } else { "piece" }}${if lost.len() == 1 { "" } else { "s" }}" }
+
+/// Names the faces that are missing, at most three of them.
+pub fn lost_text(lost: Vec<str>) -> str {
+    let few = [lost[i].clone() for i in 0..least(lost.len(), 3)]
+    "${lost_count(lost)} could not be read well and ${if lost.len() == 1 { "is" } else { "are" }} missing or open: ${std.text.join(few, " ")}${if lost.len() > 3 { " …" } else { "" }}"
+}
+
+/// The switches of the form: "set.import.vendor.1", "set.import.up.z", "set.import.finish.2".
+pub fn State.set_import(mut s: State, id: str) {
+    let k = id[11..]
+    if k.starts_with("vendor.") { s.importing.vendor = (k.byte(7) - '0').to_u64(); s.importing.y_up = s.importing.vendor == 0 }
+    if k.starts_with("up.") { s.importing.y_up = k == "up.y" }
+    if k.starts_with("finish.") { s.importing.finish = (k.byte(7) - '0').to_u64() }
+}
+
+// ---- the sheet ----
+
+priv fn labelled(mut v: ui.View<Msg>, key: str, label: str, t: lab_widgets.Look, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(92.0), h: .Fixed(28.0), align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", label, 12.0, lab_widgets.REGULAR, t.soft) }
+        body(mut v)
+    }
+}
+
+priv fn typed(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: str, f: FormField, t: lab_widgets.Look) {
+    labelled(mut v, key, label, t) { mut v =>
+        lab_widgets.search_box(mut v, "field", hint, text, t, .Fixed(316.0), 28.0, false) { move x => .Form(f, move x) }
+        v.on_key(.Enter, ui.Mods {}, if f == .Link { .Import(.Fetch) } else { .Import(.Start) })
+    }
+}
+
+priv fn row_end(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) { v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 6.0 } }) { mut v => body(mut v) } }
+
+/// A bar that shows how far something is, from 0 to 1.
+pub fn bar(mut v: ui.View<Msg>, key: str, far: f64, w: f32, t: lab_widgets.Look) {
+    v.row(key, ui.Box { style: v.style(ui.Style { bg: .Some(t.control_high), radius: 3.0, clip_children: true }), w: .Fixed(w), h: .Fixed(6.0) }) { mut v =>
+        v.rect("done", ui.Box { w: .Fixed((w * far.clamp(0.0, 1.0).to_f32()).max(6.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(t.accent), radius: 3.0 }) })
+    }
+    v.describe_label("${(far * 100.0).to_u64()} percent")
+}
+
+pub fn import_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let i = s.importing
+    let file = std.path.file_name(lab_system.plain(i.path)) ?? i.path.clone()
+    sheet(mut v, t, 460.0) { mut v =>
+        let title = if i.stage == .Link || i.from_link { "Import from URL" } else if i.batch is .Some(b) { "Import STEP: $file (${least(b.at + 1, b.tasks.len())} of ${b.tasks.len()})" } else { "Import STEP: $file" }
+        lab_widgets.ink_text(mut v, "title", lab_widgets.cut(mut v, title, ui.Font.sized(15.0, lab_widgets.SEMIBOLD), 416.0), 15.0, lab_widgets.SEMIBOLD, t.text)
+        match i.stage {
+            .Form => {
+                labelled(mut v, "vendor", "Vendor", t) { mut v => lab_widgets.choices(mut v, "set", t, [("set.import.vendor.0", VENDORS[0]), ("set.import.vendor.1", VENDORS[1]), ("set.import.vendor.2", VENDORS[2]), ("set.import.vendor.3", VENDORS[3])], [], "set.import.vendor.${i.vendor}", 78.0, false, false, false) { x => .Run(x.clone()) } }
+                labelled(mut v, "up", "Up axis", t) { mut v => lab_widgets.choices(mut v, "set", t, [("set.import.up.y", "Y"), ("set.import.up.z", "Z")], [], if i.y_up { "set.import.up.y" } else { "set.import.up.z" }, 60.0, false, false, false) { x => .Run(x.clone()) } }
+                typed(mut v, "part", "Part number", "Part number", i.part, .Part, t)
+                typed(mut v, "name", "Name", "Name", i.name, .Name, t)
+                typed(mut v, "category", "Category", "imported", i.category, .Category, t)
+                labelled(mut v, "finish", "Finish", t) { mut v => lab_widgets.choices(mut v, "set", t, [("set.import.finish.0", lab_import.FINISHES[0].1), ("set.import.finish.1", lab_import.FINISHES[1].1), ("set.import.finish.2", lab_import.FINISHES[2].1)], [], "set.import.finish.${i.finish}", 104.0, false, false, false) { x => .Run(x.clone()) } }
+                lab_widgets.wrapped(mut v, "note", "The finish is used where the file has no colours.", 416.0, t.faint)
+                row_end(mut v) { mut v => lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Import(.Close)); lab_widgets.pill(mut v, "go", "Import", t, true, 1, .Import(.Start)) }
+                v.key(.Enter, ui.Mods {}, .Import(.Start))
+            }
+            .Working => {
+                lab_widgets.ink_text(mut v, "words", lab_widgets.cut(mut v, i.words, ui.Font.sized(13.0, lab_widgets.REGULAR), 416.0), 13.0, lab_widgets.REGULAR, t.text)
+                bar(mut v, "bar", i.far, 416.0, t)
+                row_end(mut v) { mut v => lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Import(.Close)) }
+            }
+            .Failed => {
+                lab_widgets.wrapped(mut v, "why", i.trouble, 416.0, t.text)
+                row_end(mut v) { mut v => lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Import(.Close)); lab_widgets.pill(mut v, "again", if i.from_link { "Try another link" } else { "Choose another file" }, t, true, 1, .Import(.Another)) }
+            }
+            .Done => {
+                lab_widgets.wrapped(mut v, "told", i.told, 416.0, t.text)
+                if i.lost.len() > 0 {
+                    lab_widgets.ink_text(mut v, "lost", "${lost_count(i.lost)} could not be read well. The part has a hole there:", 12.0, lab_widgets.SEMIBOLD, t.warning)
+                    v.scroll("faces", ui.Box { h: .Fixed((i.lost.len().to_f32() * 34.0).min(136.0)) }) { mut v => for k in 0..i.lost.len() { lab_widgets.wrapped(mut v, "f$k", i.lost[k], 400.0, t.soft) } }
+                }
+                row_end(mut v) { mut v => lab_widgets.pill(mut v, "close", "Close", t, true, 0, .Import(.Close)); lab_widgets.pill(mut v, "define", "Define connectors…", t, true, 0, .Import(.Define)); lab_widgets.pill(mut v, "place", "Place", t, true, 1, .Import(.Place)) }
+            }
+            .Link => {
+                typed(mut v, "link", "Link", "https://www.thorlabs.com/item/PBS122", i.link, .Link, t)
+                lab_widgets.wrapped(mut v, "note", "Thorlabs item page, or a direct link to a .step file", 416.0, t.faint)
+                row_end(mut v) { mut v => lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Import(.Close)); lab_widgets.pill(mut v, "go", "Download", t, i.link.trim() != "", 1, .Import(.Fetch)) }
+            }
+            .Closed => {}
+        }
+    }
+}

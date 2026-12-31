@@ -1,0 +1,210 @@
+/// The blue handles of the selected part, and parts that follow the pointer.
+namespace lab_view
+
+const BLUE: math.Vec3 = math.Vec3 { x: 0.003035, y: 0.230740, z: 1.0 }
+/// A flat ring to move over the table, from and to these parts of the radius.
+const FLAT_RING: (f64, f64) = (0.8, 1.2)
+/// The thick ring to turn with. It is taken hold of in a wider band.
+const TURN_RING: (f64, f64) = (1.05, 1.35)
+const TURN_BAND: (f64, f64) = (0.85, 1.6)
+/// The bar to slide with: its thickness, and where it begins and ends.
+const BAR: f64 = 0.12
+const BAR_SPAN: (f64, f64) = (0.3, 1.8)
+
+/// `flat` is square to the ring that moves the part, and `turn` is the middle and the axis of the ring that turns it.
+pub struct Gizmo { node: u64, centre: math.DVec3, radius: f64, axis: math.DVec3, flat: math.DVec3, turn: (math.DVec3, math.DVec3), handles: Vec<lab_mates.Handle> }
+
+/// Half the diagonal of a part seen from above.
+priv fn footprint(parts: lab_core.Parts, n: lab_core.Node) -> f64 {
+    match n.shape {
+        .Box { size } => size.truncate().length() / 2.0
+        .Cylinder { radius, .. } => radius
+        .Part => {
+            if parts.get(n.part) is .Some(def) && (try lab_parts.build(def, n.params)).ok() is .Some(look) { let b = look.bounds(); return b.1.sub(b.0).truncate().length() / 2.0 }
+            25.0
+        }
+    }
+}
+
+/// The handles of a part for a tool; none when it cannot be moved with it.
+pub fn gizmo(d: lab_core.Document, parts: lab_core.Parts, id: u64, tool: lab_mates.Tool) -> Option<Gizmo> {
+    let have = lab_mates.handles(d, parts, id, tool)
+    if have.len() == 0 { return .None }
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(centre) = lab_mates.anchor(d, parts, id) else { return .None }
+    .Some(Gizmo { node: id, centre, radius: footprint(parts, n).max(20.0) * 1.2, axis: lab_mates.slide_axis(d, parts, id), flat: lab_mates.plane_normal(d, id), turn: lab_mates.ring_axis(d, parts, id) ?? (centre, math.DVec3.Z), handles: move have })
+}
+
+/// The handle under a line of sight, where it was hit, and how far away.
+pub fn Gizmo.grab(g: Gizmo, r: lab_mates.Ray) -> Option<(lab_mates.Handle, math.DVec3, f64)> {
+    let found: Option<(lab_mates.Handle, math.DVec3, f64)> = .None
+    for h in g.handles {
+        let at: Option<math.DVec3> = .None
+        if h == .Slide {
+            at = g.bar_hit(r)
+        } else if h != .Joint && meets(r, g.ring(h)) is .Some(p) {
+            let far = p.distance(g.ring(h).0) / g.radius
+            let band = if h == .Ring { TURN_BAND } else { FLAT_RING }
+            if far >= band.0 && far <= band.1 { at = .Some(p) }
+        }
+        if at is .Some(p) {
+            let far = p.sub(r.from).dot(r.dir)
+            if found is .Some(f) && f.2 <= far { continue }
+            found = .Some((h, p, far))
+        }
+    }
+    found
+}
+
+/// The middle of a ring and the direction square to it.
+priv fn Gizmo.ring(g: Gizmo, h: lab_mates.Handle) -> (math.DVec3, math.DVec3) { if h == .Ring { g.turn } else { (g.centre, g.flat) } }
+
+/// Where a line of sight meets the plane of a ring.
+priv fn meets(r: lab_mates.Ray, ring: (math.DVec3, math.DVec3)) -> Option<math.DVec3> {
+    let down = r.dir.dot(ring.1)
+    if down.abs() < 1e-9 { return .None }
+    let t = ring.0.sub(r.from).dot(ring.1) / down
+    if t > 0.0 { .Some(r.from.add(r.dir.scale(t))) } else { .None }
+}
+
+/// The point of the bar that a line of sight passes, when it is close enough.
+priv fn Gizmo.bar_hit(g: Gizmo, r: lab_mates.Ray) -> Option<math.DVec3> {
+    let w = g.centre.sub(r.from)
+    let b = g.axis.dot(r.dir)
+    let e = 1.0 - b * b
+    if e < 1e-6 { return .None }
+    let t = ((b * r.dir.dot(w) - g.axis.dot(w)) / e).clamp(BAR_SPAN.0 * g.radius, BAR_SPAN.1 * g.radius)
+    let p = g.centre.add(g.axis.scale(t))
+    let q = r.from.add(r.dir.scale(p.sub(r.from).dot(r.dir)))
+    if p.distance(q) <= 1.5 * BAR * g.radius { .Some(p) } else { .None }
+}
+
+/// Handles as lines on top of everything: two circles, or the bar.
+pub fn Gizmo.lines(g: Gizmo) -> Vec<(math.DVec3, math.DVec3)> {
+    let out: Vec<(math.DVec3, math.DVec3)> = []
+    for h in g.handles {
+        if h == .Slide { out.push((g.centre.add(g.axis.scale(BAR_SPAN.0 * g.radius)), g.centre.add(g.axis.scale(BAR_SPAN.1 * g.radius)))); continue }
+        if h == .Joint { continue }
+        let band = if h == .Ring { TURN_RING } else { FLAT_RING }
+        let at = Round.of(g.ring(h))
+        for i in 0..96u64 {
+            let k = (if i < 48 { band.0 } else { band.1 }) * g.radius
+            out.push((at.spot(k, i % 48, 48, 0.0), at.spot(k, (i + 1) % 48, 48, 0.0)))
+        }
+    }
+    move out
+}
+
+/// A circle in the room: its middle, two directions across it, and the one square to it.
+@derive(Copy)
+priv struct Round { c: math.DVec3, u: math.DVec3, v: math.DVec3, n: math.DVec3 }
+
+priv fn Round.of(at: (math.DVec3, math.DVec3)) -> Round {
+    let n = at.1.normalize_or_zero()
+    let u = if n.z.abs() > 0.999999 { math.DVec3.X } else { math.DVec3.Z.cross(n).normalize_or_zero() }
+    Round { c: at.0, u, v: n.cross(u), n }
+}
+
+priv fn Round.spot(q: Round, r: f64, i: u64, n: u64, up: f64) -> math.DVec3 {
+    let t = std.f64.sin_cos(i.to_f64() * 2.0 * std.f64.PI / n.to_f64())
+    q.c.add(q.u.scale(r * t.1)).add(q.v.scale(r * t.0)).add(q.n.scale(up))
+}
+
+/// Puts the handles in the scene, behind everything else. `lit` is the one under the pointer.
+pub fn Scene3.show_gizmo(mut s: Scene3, g: Gizmo, lit: Option<lab_mates.Handle>) {
+    s.begin_tools()
+    for h in g.handles {
+        let alpha: f32 = if lit == .Some(h) { 1.0 } else if h == .Plane { 0.3 } else { 0.85 }
+        if lit == .Some(h) && h == .Plane { alpha = 0.55 }
+        let paint = s.view.stuff(lab_render.Stuff { color: BLUE, lit: false, tool: true, alpha })
+        let m = lab_geom.TriMesh {}
+        let q = Round.of(g.ring(h))
+        match h {
+            .Joint => continue
+            .Plane => for i in 0..48u64 {
+                let j = (i + 1) % 48
+                m.quad(q.spot(FLAT_RING.0 * g.radius, i, 48, 0.5), q.spot(FLAT_RING.1 * g.radius, i, 48, 0.5), q.spot(FLAT_RING.1 * g.radius, j, 48, 0.5), q.spot(FLAT_RING.0 * g.radius, j, 48, 0.5))
+            }
+            .Ring => {
+                let thick = (TURN_RING.1 - TURN_RING.0) / 2.0 * g.radius
+                let middle = (TURN_RING.1 + TURN_RING.0) / 2.0 * g.radius
+                for i in 0..48u64 {
+                    for k in 0..8u64 {
+                        let a = std.f64.sin_cos(k.to_f64() * std.f64.PI / 4.0)
+                        let b = std.f64.sin_cos((k + 1).to_f64() * std.f64.PI / 4.0)
+                        let j = (i + 1) % 48
+                        m.quad(q.spot(middle + thick * a.1, i, 48, thick * a.0), q.spot(middle + thick * a.1, j, 48, thick * a.0), q.spot(middle + thick * b.1, j, 48, thick * b.0), q.spot(middle + thick * b.1, i, 48, thick * b.0))
+                    }
+                }
+            }
+            .Slide => {
+                let long = (BAR_SPAN.1 - BAR_SPAN.0) * g.radius
+                let turn = math.DQuat.from_rotation_arc(math.DVec3.new(0.0, 0.0, 1.0), g.axis)
+                s.view.add_mesh(lab_geom.cylinder_mesh(BAR * g.radius, long, 16), g.centre.add(g.axis.scale((BAR_SPAN.0 + BAR_SPAN.1) / 2.0 * g.radius)), turn, lab_render.Face { dark: false, ..lab_render.like(paint) }, false)
+                continue
+            }
+        }
+        s.view.add_mesh(m, PLACE, math.DQuat.IDENTITY, lab_render.Face { dark: false, ..lab_render.like(paint) }, false)
+    }
+}
+
+/// Remembers where the scene ends, so that handles and ghosts can be taken away again.
+fn Scene3.begin_tools(mut s: Scene3) { if s.whole == 0 { s.whole = s.view.faces.len(); s.paints = s.view.stuffs.len() } }
+
+/// Takes the handles and ghosts away.
+pub fn Scene3.clear_tools(mut s: Scene3) {
+    if s.whole == 0 { return }
+    s.view.faces.truncate(s.whole)
+    s.view.stuffs.truncate(s.paints)
+    s.whole = 0
+}
+
+/// A part that is not placed yet, blue and half clear.
+pub fn Scene3.show_ghost(mut s: Scene3, look: lab_parts.Look, position: math.DVec3, rotation: math.DQuat) {
+    s.begin_tools()
+    let paint = s.view.stuff(lab_render.Stuff { color: BLUE, rough: 0.6, alpha: 0.45, tool: true })
+    for p in look.pieces { s.view.add_mesh(p.mesh, position, rotation, lab_render.Face { dark: false, ..lab_render.like(paint) }, false) }
+}
+
+/// Parts of the scene that move with the pointer: where they were, and their faces as they were.
+pub struct Carry { parts: Vec<(u64, math.DVec3, math.DQuat)>, faces: Vec<(u64, lab_render.Face, u64)>, casts: Vec<(u64, math.Vec3, u64)>, runs: Vec<(u64, u64)> }
+
+/// Takes hold of these parts.
+pub fn Carry.take(s: Scene3, d: lab_core.Document, ids: Vec<u64>) -> Carry {
+    let c = Carry { parts: [], faces: [], casts: [], runs: [] }
+    for id in ids { if d.world_pose(id) is .Some(p) { c.parts.push((id, p.0, p.1)) } }
+    for i in 0..s.view.faces.len() {
+        let f = s.view.faces[i]
+        if f.node == 0 { continue }
+        if c.parts.find_index({ p => p.0 == f.node.to_u64() }) is .Some(k) {
+            c.faces.push((i, f, k))
+            let n = c.runs.len()
+            if n > 0 && c.runs[n - 1].1 == i { c.runs[n - 1] = (c.runs[n - 1].0, i + 1) } else { c.runs.push((i, i + 1)) }
+        }
+    }
+    for i in 0..s.view.casts.len() { if c.parts.find_index({ p => p.0 == s.view.casts[i].node.to_u64() }) is .Some(k) { c.casts.push((i, s.view.casts[i].mid, k)) } }
+    move c
+}
+
+/// How a part has moved: the place it turned about, the place that went to, and the turn.
+@derive(Copy)
+priv struct Step { was: math.Vec3, now: math.Vec3, turn: lab_render.Turn }
+@inline
+priv fn Step.of(m: Step, p: math.Vec3) -> math.Vec3 { m.now.add(m.turn.of(p.sub(m.was))) }
+
+/// Shows the parts where `d` has them.
+pub fn Carry.put(c: Carry, mut s: Scene3, d: lab_core.Document) {
+    s.touched = [p.0 for p in c.parts]
+    let moves: Vec<Step> = []
+    for p in c.parts {
+        let to = d.world_pose(p.0) ?? (p.1, p.2)
+        moves.push(Step { was: lab_render.v3(p.1), now: lab_render.v3(to.0), turn: lab_render.turn_of(to.1.mul(p.2.inverse())) })
+    }
+    for f in c.faces {
+        let m = moves[f.2]
+        let old = f.1
+        s.view.faces[f.0] = lab_render.Face { a: m.of(old.a), b: m.of(old.b), c: m.of(old.c), na: m.turn.of(old.na), nb: m.turn.of(old.nb), nc: m.turn.of(old.nc), flat: m.turn.of(old.flat), ..old }
+    }
+    for r in c.runs { s.view.changed(r.0, r.1) }
+    for f in c.casts { s.view.casts[f.0].mid = moves[f.2].of(f.1) }
+}

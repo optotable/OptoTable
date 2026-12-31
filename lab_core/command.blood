@@ -1,0 +1,511 @@
+namespace lab_core
+
+/// What a selection or a lock points at.
+@derive(Copy, Eq)
+pub enum SelectionTarget { Node(u64), Platform(u64), Room }
+
+/// A part and the place in the list it goes back to.
+@derive(Eq)
+pub struct Placed { index: u64, node: Node }
+
+/// One edit. Applying it gives the edit that undoes it.
+pub enum Command {
+    AddNode { node: Node, index: Option<u64> }
+    /// Removes the parts and everything above them.
+    RemoveNodes { ids: Vec<u64> }
+    RestoreNodes { nodes: Vec<Placed> }
+    /// Adds parts in order as one step; a part may stand on an earlier one of the list.
+    PlaceAssembly { nodes: Vec<Node> }
+    SetPlacement { id: u64, position: math.DVec3, rotation: math.DQuat }
+    Rename { id: u64, name: str }
+    SetAttach { id: u64, parent: Parent, attach: Attach, position: math.DVec3, rotation: math.DQuat }
+    SetParams { id: u64, params: Params }
+    SetLocked { id: u64, locked: bool }
+    SetNote { id: u64, note: str }
+    /// Picks the symbol of the 2D drawing; none means automatic.
+    SetSymbol2d { id: u64, symbol: Option<str> }
+    /// Plain clicks pass through a locked target.
+    SetSelectLock { target: SelectionTarget, on: bool }
+    AddPlatform { platform: Platform, index: Option<u64> }
+    /// Removes the platform and every part on it. Refused while other platforms sit on it.
+    RemovePlatform { id: u64 }
+    RestorePlatform { platform: Platform, index: u64, nodes: Vec<Placed> }
+    UpdatePlatform { platform: Platform }
+    SetRoom { room: Room }
+    /// Replaces the settings of the 2D drawing (LabSetup's JSON).
+    SetSvgExport { json: str }
+    SetBeamPins { pins: Vec<BeamPin> }
+    AddGroup { group: Group, index: Option<u64> }
+    RemoveGroup { id: u64 }
+    RestoreGroup { group: Group, index: u64 }
+    SetGroupMembers { id: u64, members: Vec<u64> }
+    /// As above, without checking the members: used to undo.
+    RestoreGroupMembers { id: u64, members: Vec<u64> }
+    RenameGroup { id: u64, name: str }
+    /// Several edits as one step; all or nothing.
+    Batch { commands: Vec<Command> }
+}
+
+/// Why an edit was refused. The project is unchanged when this happens.
+@derive(Eq, Show)
+pub struct CommandError { text: str }
+
+/// What an edit touched, so views know what to redraw.
+@derive(Eq)
+pub struct ChangeSet {
+    nodes_added: Vec<u64> = []
+    nodes_removed: Vec<u64> = []
+    nodes_updated: Vec<u64> = []
+    platforms_added: Vec<u64> = []
+    platforms_removed: Vec<u64> = []
+    platforms_updated: Vec<u64> = []
+    room_changed: bool = false
+    groups_changed: bool = false
+    export_changed: bool = false
+    pins_changed: bool = false
+}
+
+pub fn ChangeSet.is_empty(c: ChangeSet) -> bool { c == ChangeSet {} }
+
+priv fn union(mut into: Vec<u64>, from: [u64]) {
+    for x in from { if !into.contains(x) { into.push(x) } }
+}
+
+pub fn ChangeSet.merge(mut c: ChangeSet, o: ChangeSet) {
+    union(mut c.nodes_added, o.nodes_added)
+    union(mut c.nodes_removed, o.nodes_removed)
+    union(mut c.nodes_updated, o.nodes_updated)
+    union(mut c.platforms_added, o.platforms_added)
+    union(mut c.platforms_removed, o.platforms_removed)
+    union(mut c.platforms_updated, o.platforms_updated)
+    c.room_changed = c.room_changed || o.room_changed
+    c.groups_changed = c.groups_changed || o.groups_changed
+    c.export_changed = c.export_changed || o.export_changed
+    c.pins_changed = c.pins_changed || o.pins_changed
+}
+
+/// The result of an edit: the edit that undoes it, and what it touched.
+pub struct Applied { inverse: Command, changes: ChangeSet = ChangeSet {} }
+
+priv fn no_node(id: u64) -> CommandError { CommandError { text: "no node with id NodeId($id)" } }
+priv fn no_platform(id: u64) -> CommandError { CommandError { text: "no platform with id PlatformId($id)" } }
+priv fn no_group(id: u64) -> CommandError { CommandError { text: "no group with id GroupId($id)" } }
+
+priv fn updated(id: u64, changed: bool) -> ChangeSet { if changed { ChangeSet { nodes_updated: [id] } } else { ChangeSet {} } }
+
+priv fn find_node(d: Document, id: u64) -> u64 fails { CommandError } {
+    let .Some(i) = d.node_index(id) else { fail no_node(id) }
+    i
+}
+
+priv fn find_group(d: Document, id: u64) -> u64 fails { CommandError } {
+    let .Some(i) = d.group_index(id) else { fail no_group(id) }
+    i
+}
+
+priv fn check_new_id(d: Document, id: u64) fails { CommandError } {
+    if d.contains_id(id) { fail CommandError { text: "id $id is already in use" } }
+    if id > MAX_ID { fail CommandError { text: "id $id is too large" } }
+}
+
+priv fn check_new_nodes(d: Document, nodes: [Node], platform: Option<u64>) fails { CommandError } {
+    for i in 0..nodes.len() {
+        let id = nodes[i].id
+        if d.node_index(id).is_some() { fail CommandError { text: "a node with id NodeId($id) already exists" } }
+        for k in 0..i { if nodes[k].id == id { fail CommandError { text: "id $id is already in use" } } }
+        if platform is .Some(p) && p == id { fail CommandError { text: "id $id is already in use" } }
+        check_new_id(d, id)?
+    }
+    for n in nodes { check_parent(d, nodes, platform, n.id, n.parent)? }
+}
+
+priv fn check_parent(d: Document, extra: [Node], platform: Option<u64>, id: u64, parent: Parent) fails { CommandError } {
+    match d.parent_problem(extra, platform, id, parent) {
+        .None => {}
+        .Some(.UnknownPlatform) => fail CommandError { text: "node NodeId($id) refers to a platform that does not exist" }
+        .Some(.UnknownNode) => fail CommandError { text: "node NodeId($id) is attached to a part that does not exist" }
+        .Some(.Cycle) => fail CommandError { text: "item $id would be attached to itself" }
+    }
+}
+
+priv fn check_platform(d: Document, p: Platform) fails { CommandError } {
+    try { p.validate()? } catch { PlatformError { text } => fail CommandError { text } }
+    if p.support is .OnPlatform { parent, .. } {
+        if parent != p.id && d.platform_index(parent).is_none() { fail no_platform(parent) }
+        if d.platform_cycle(p) { fail CommandError { text: "item ${p.id} would be attached to itself" } }
+    }
+}
+
+/// Members must be different, existing stack bottoms on one platform (or the room), in no other group.
+priv fn check_members(d: Document, members: [u64], own: Option<u64>) fails { CommandError } {
+    if members.len() == 0 { fail CommandError { text: "a group needs at least two members" } }
+    for i in 0..members.len() {
+        let m = members[i]
+        if d.node_index(m).is_none() { fail no_node(m) }
+        for k in 0..i { if members[k] == m { fail CommandError { text: "duplicate group member NodeId($m)" } } }
+        if d.chain_root(m) != m { fail CommandError { text: "node NodeId($m) is not a chain root" } }
+        for g in d.groups {
+            if g.members.contains(m) && !(own is .Some(o) && o == g.id) { fail CommandError { text: "node NodeId($m) is already in a group" } }
+        }
+        if d.top_parent(m) != d.top_parent(members[0]) { fail CommandError { text: "group members must share one platform or the room" } }
+    }
+}
+
+/// Takes the parts for which `gone` is true out of the list, with their places.
+priv fn take_nodes(mut d: Document, gone: Vec<u64>) -> Vec<Placed> {
+    let old = std.mem.replace(mut d.nodes, [])
+    let out: Vec<Placed> = []
+    let index: u64 = 0
+    for n in move old {
+        if gone.contains(n.id) { out.push(Placed { index, node: move n }) } else { d.nodes.push(move n) }
+        index += 1
+    }
+    move out
+}
+
+priv fn check_places(d: Document, nodes: [Placed]) fails { CommandError } {
+    for i in 0..nodes.len() {
+        if nodes[i].index > d.nodes.len() + i { fail CommandError { text: "internal: bad restore index" } }
+    }
+}
+
+/// Puts parts back where they were; `nodes` must be sorted by place.
+priv fn put_back(mut d: Document, move nodes: Vec<Placed>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for p in move nodes {
+        ids.push(p.node.id)
+        d.bump_next_id(p.node.id)
+        let _ = try d.nodes.insert(p.index, move p.node)
+    }
+    move ids
+}
+
+/// Applies `command`. On failure the project is left exactly as it was.
+pub fn apply(mut d: Document, move command: Command) -> Applied fails { CommandError } {
+    match move command {
+        .Batch(commands) => apply_batch(mut d, move commands)?
+        .AddNode { node, index } => {
+            check_new_nodes(d, [node.clone()], .None)?
+            let id = node.id
+            let at = std.num.min(index ?? d.nodes.len(), d.nodes.len())
+            let _ = try d.nodes.insert(at, move node)
+            d.bump_next_id(id)
+            Applied { inverse: .RemoveNodes([id]), changes: ChangeSet { nodes_added: [id] } }
+        }
+        .RemoveNodes(ids) => {
+            let all: Vec<u64> = []
+            for id in ids {
+                if d.node_index(id).is_none() { fail no_node(id) }
+                union(mut all, [id])
+                union(mut all, d.descendants(id))
+            }
+            let taken = take_nodes(mut d, all)
+            let removed: Vec<u64> = [p.node.id for p in taken]
+            Applied { inverse: .RestoreNodes(move taken), changes: ChangeSet { nodes_removed: move removed } }
+        }
+        .RestoreNodes(nodes) => {
+            nodes.sort_by_key { p => p.index }
+            let list: Vec<Node> = [p.node.clone() for p in nodes]
+            check_new_nodes(d, list, .None)?
+            check_places(d, nodes)?
+            let ids = put_back(mut d, move nodes)
+            Applied { inverse: .RemoveNodes(ids.clone()), changes: ChangeSet { nodes_added: move ids } }
+        }
+        .PlaceAssembly(nodes) => {
+            check_new_nodes(d, nodes, .None)?
+            let ids: Vec<u64> = [n.id for n in nodes]
+            for n in move nodes {
+                d.bump_next_id(n.id)
+                d.nodes.push(move n)
+            }
+            Applied { inverse: .RemoveNodes(ids.clone()), changes: ChangeSet { nodes_added: move ids } }
+        }
+        .SetPlacement { id, position, rotation } => {
+            let i = find_node(d, id)?
+            let old = (d.nodes[i].position, d.nodes[i].rotation)
+            d.nodes[i].position = position
+            d.nodes[i].rotation = rotation
+            Applied { inverse: .SetPlacement { id, position: old.0, rotation: old.1 }, changes: updated(id, old.0 != position || old.1 != rotation) }
+        }
+        .Rename { id, name } => {
+            let i = find_node(d, id)?
+            let changed = d.nodes[i].name != name
+            let old = std.mem.replace(mut d.nodes[i].name, move name)
+            Applied { inverse: .Rename { id, name: move old }, changes: updated(id, changed) }
+        }
+        .SetAttach { id, parent, attach, position, rotation } => {
+            let i = find_node(d, id)?
+            match parent {
+                .Room => {}
+                .Platform(p) => if d.platform_index(p).is_none() { fail CommandError { text: "node NodeId($id) refers to a platform that does not exist" } }
+                .Node(p) => {
+                    if d.node_index(p).is_none() { fail CommandError { text: "node NodeId($id) is attached to a part that does not exist" } }
+                    if p == id || d.descendants(id).contains(p) { fail CommandError { text: "item $id would be attached to itself" } }
+                }
+            }
+            let old = (d.nodes[i].parent, d.nodes[i].position, d.nodes[i].rotation)
+            let changed = old.0 != parent || old.1 != position || old.2 != rotation || d.nodes[i].attach != attach
+            let held = std.mem.replace(mut d.nodes[i].attach, move attach)
+            d.nodes[i].parent = parent
+            d.nodes[i].position = position
+            d.nodes[i].rotation = rotation
+            Applied { inverse: .SetAttach { id, parent: old.0, attach: move held, position: old.1, rotation: old.2 }, changes: updated(id, changed) }
+        }
+        .SetParams { id, params } => {
+            let i = find_node(d, id)?
+            let changed = d.nodes[i].params != params
+            let old = std.mem.replace(mut d.nodes[i].params, move params)
+            Applied { inverse: .SetParams { id, params: move old }, changes: updated(id, changed) }
+        }
+        .SetLocked { id, locked } => {
+            let i = find_node(d, id)?
+            let old = d.nodes[i].locked
+            d.nodes[i].locked = locked
+            Applied { inverse: .SetLocked { id, locked: old }, changes: updated(id, old != locked) }
+        }
+        .SetNote { id, note } => {
+            let i = find_node(d, id)?
+            let changed = d.nodes[i].note != note
+            let old = std.mem.replace(mut d.nodes[i].note, move note)
+            Applied { inverse: .SetNote { id, note: move old }, changes: updated(id, changed) }
+        }
+        .SetSymbol2d { id, symbol } => {
+            let i = find_node(d, id)?
+            let changed = d.nodes[i].symbol_2d != symbol
+            let old = std.mem.replace(mut d.nodes[i].symbol_2d, move symbol)
+            Applied { inverse: .SetSymbol2d { id, symbol: move old }, changes: updated(id, changed) }
+        }
+        .SetSelectLock { target, on } => match target {
+            .Node(id) => {
+                let i = find_node(d, id)?
+                let old = d.nodes[i].select_lock
+                d.nodes[i].select_lock = on
+                Applied { inverse: .SetSelectLock { target, on: old }, changes: updated(id, old != on) }
+            }
+            .Platform(id) => {
+                let .Some(i) = d.platform_index(id) else { fail no_platform(id) }
+                let old = d.platforms[i].select_lock
+                d.platforms[i].select_lock = on
+                Applied { inverse: .SetSelectLock { target, on: old }, changes: if old != on { ChangeSet { platforms_updated: [id] } } else { ChangeSet {} } }
+            }
+            .Room => Applied { inverse: .SetSelectLock { target, on } }
+        }
+        .AddPlatform { platform, index } => {
+            let id = platform.id
+            check_new_id(d, id)?
+            check_platform(d, platform)?
+            let at = std.num.min(index ?? d.platforms.len(), d.platforms.len())
+            let _ = try d.platforms.insert(at, move platform)
+            d.bump_next_id(id)
+            Applied { inverse: .RemovePlatform(id), changes: ChangeSet { platforms_added: [id] } }
+        }
+        .RemovePlatform(id) => {
+            let .Some(index) = d.platform_index(id) else { fail no_platform(id) }
+            for p in d.platforms {
+                if p.support is .OnPlatform { parent, .. } && parent == id { fail CommandError { text: "other platforms sit on platform PlatformId($id)" } }
+            }
+            let on: Vec<u64> = []
+            for n in d.nodes { if d.root_platform(n.id) is .Some(p) && p == id { on.push(n.id) } }
+            let platform = d.platforms[index].clone()
+            let _ = try d.platforms.remove(index)
+            let nodes = take_nodes(mut d, on)
+            Applied { inverse: .RestorePlatform { platform: move platform, index, nodes: move nodes }, changes: ChangeSet { platforms_removed: [id], nodes_removed: move on } }
+        }
+        .RestorePlatform { platform, index, nodes } => {
+            let id = platform.id
+            nodes.sort_by_key { p => p.index }
+            let list: Vec<Node> = [p.node.clone() for p in nodes]
+            check_new_id(d, id)?
+            check_new_nodes(d, list, .Some(id))?
+            if index > d.platforms.len() { fail CommandError { text: "internal: bad restore index" } }
+            check_places(d, nodes)?
+            check_platform(d, platform)?
+            let _ = try d.platforms.insert(index, move platform)
+            d.bump_next_id(id)
+            let ids = put_back(mut d, move nodes)
+            Applied { inverse: .RemovePlatform(id), changes: ChangeSet { platforms_added: [id], nodes_added: move ids } }
+        }
+        .UpdatePlatform(platform) => {
+            let id = platform.id
+            let .Some(i) = d.platform_index(id) else { fail no_platform(id) }
+            check_platform(d, platform)?
+            let changed = d.platforms[i] != platform
+            let old = std.mem.replace(mut d.platforms[i], move platform)
+            Applied { inverse: .UpdatePlatform(move old), changes: if changed { ChangeSet { platforms_updated: [id] } } else { ChangeSet {} } }
+        }
+        .SetRoom(room) => {
+            try { room.validate()? } catch { RoomError { text } => fail CommandError { text } }
+            for o in room.openings {
+                let id = o.id
+                if d.node_index(id).is_some() || d.platform_index(id).is_some() { fail CommandError { text: "id $id is already in use" } }
+                if id > MAX_ID { fail CommandError { text: "id $id is too large" } }
+            }
+            let room_changed = d.room != room
+            let old = std.mem.replace(mut d.room, move room)
+            let most: u64 = 0
+            for o in d.room.openings { most = std.num.max(most, o.id) }
+            d.bump_next_id(most)
+            Applied { inverse: .SetRoom(move old), changes: ChangeSet { room_changed } }
+        }
+        .SetSvgExport(json) => {
+            let export_changed = d.svg_export != json
+            let old = std.mem.replace(mut d.svg_export, move json)
+            Applied { inverse: .SetSvgExport(move old), changes: ChangeSet { export_changed } }
+        }
+        .SetBeamPins(pins) => {
+            let pins_changed = d.beam_pins != pins
+            let old = std.mem.replace(mut d.beam_pins, move pins)
+            Applied { inverse: .SetBeamPins(move old), changes: ChangeSet { pins_changed } }
+        }
+        .AddGroup { group, index } => {
+            let id = group.id
+            check_new_id(d, id)?
+            check_members(d, group.members, .None)?
+            let at = std.num.min(index ?? d.groups.len(), d.groups.len())
+            let _ = try d.groups.insert(at, move group)
+            d.bump_next_id(id)
+            Applied { inverse: .RemoveGroup(id), changes: ChangeSet { groups_changed: true } }
+        }
+        .RemoveGroup(id) => {
+            let index = find_group(d, id)?
+            let group = d.groups[index].clone()
+            let _ = try d.groups.remove(index)
+            Applied { inverse: .RestoreGroup { group: move group, index }, changes: ChangeSet { groups_changed: true } }
+        }
+        .RestoreGroup { group, index } => {
+            let id = group.id
+            check_new_id(d, id)?
+            if index > d.groups.len() { fail CommandError { text: "internal: bad restore index" } }
+            let _ = try d.groups.insert(index, move group)
+            d.bump_next_id(id)
+            Applied { inverse: .RemoveGroup(id), changes: ChangeSet { groups_changed: true } }
+        }
+        .SetGroupMembers { id, members } => {
+            let _ = find_group(d, id)?
+            check_members(d, members, .Some(id))?
+            swap_members(mut d, id, move members)?
+        }
+        .RestoreGroupMembers { id, members } => swap_members(mut d, id, move members)?
+        .RenameGroup { id, name } => {
+            let i = find_group(d, id)?
+            let groups_changed = d.groups[i].name != name
+            let old = std.mem.replace(mut d.groups[i].name, move name)
+            Applied { inverse: .RenameGroup { id, name: move old }, changes: ChangeSet { groups_changed } }
+        }
+    }
+}
+
+priv fn swap_members(mut d: Document, id: u64, move members: Vec<u64>) -> Applied fails { CommandError } {
+    let i = find_group(d, id)?
+    let groups_changed = d.groups[i].members != members
+    let old = std.mem.replace(mut d.groups[i].members, move members)
+    Applied { inverse: .RestoreGroupMembers { id, members: move old }, changes: ChangeSet { groups_changed } }
+}
+
+priv fn apply_batch(mut d: Document, move commands: Vec<Command>) -> Applied fails { CommandError } {
+    let back: Vec<Command> = []
+    let changes = ChangeSet {}
+    let trouble: Option<str> = .None
+    for c in move commands {
+        if trouble.is_some() { continue }
+        try {
+            let done = apply(mut d, move c)?
+            changes.merge(done.changes)
+            back.push(move done.inverse)
+        } catch { CommandError { text } => trouble = .Some(text) }
+    }
+    back.reverse()
+    if trouble is .Some(text) {
+        for c in move back { let _ = try apply(mut d, move c) }
+        fail CommandError { text: text.clone() }
+    }
+    Applied { inverse: .Batch(move back), changes: move changes }
+}
+
+priv fn node_name(d: Document, id: u64) -> str { if d.node(id) is .Some(n) { n.name.clone() } else { "Part" } }
+
+/// The name of this step in the undo list, worked out before the edit is made.
+pub fn Command.label(c: Command, d: Document) -> str {
+    match c {
+        .AddNode { node, .. } => "Add ${node.name}"
+        .RemoveNodes(ids) => if ids.len() == 1 { "Delete ${node_name(d, ids[0])}" } else { "Delete ${ids.len()} parts" }
+        .RestoreNodes(nodes) => if nodes.len() == 1 { "Restore ${nodes[0].node.name}" } else { "Restore ${nodes.len()} parts" }
+        .PlaceAssembly(nodes) => if nodes.len() == 1 { "Add ${nodes[0].name}" } else { "Add ${nodes.len()} parts" }
+        .SetPlacement { id, .. } => "Move ${node_name(d, id)}"
+        .Rename { id, .. } => "Rename ${node_name(d, id)}"
+        .SetAttach { id, attach, .. } => {
+            let was_mated = d.node(id) is .Some(n) && n.attach is .Mate { .. }
+            let name = node_name(d, id)
+            if attach is .Mate { .. } { "Mate $name" } else if attach is .Joint { .. } { "Joint $name" } else if was_mated { "Unmate $name" } else { "Move $name" }
+        }
+        .SetParams { id, .. } => "Edit ${node_name(d, id)}"
+        .SetLocked { id, locked } => "${if locked { "Lock" } else { "Unlock" }} ${node_name(d, id)}"
+        .SetNote { .. } => "Edit Note"
+        .SetSymbol2d { id, .. } => "Set 2D symbol of ${node_name(d, id)}"
+        .SetSelectLock { target, on } => {
+            let name = match target {
+                .Node(id) => node_name(d, id)
+                .Platform(id) => if d.platform(id) is .Some(p) { p.name.clone() } else { "Platform" }
+                .Room => "Room"
+            }
+            "${if on { "Lock" } else { "Unlock" }} $name"
+        }
+        .AddPlatform { platform, .. } => "Add ${platform.name}"
+        .RemovePlatform(id) => "Delete ${if d.platform(id) is .Some(p) { p.name.clone() } else { "Platform" }}"
+        .RestorePlatform { platform, .. } => "Restore ${platform.name}"
+        .UpdatePlatform(platform) => "Edit ${if d.platform(platform.id) is .Some(p) { p.name.clone() } else { platform.name.clone() }}"
+        .SetRoom(_) => "Edit Room"
+        .SetSvgExport(_) => "Edit SVG export"
+        .SetBeamPins(_) => "Edit beam pins"
+        .AddGroup { group, .. } => if group.name == "Group" || group.name.starts_with("Group ") { group.name.clone() } else { "Group ${group.name}" }
+        .RemoveGroup(id) => "Ungroup ${group_name(d, id)}"
+        .RestoreGroup { group, .. } => "Restore ${group.name}"
+        .SetGroupMembers { id, .. } => "Edit Group ${group_name(d, id)}"
+        .RestoreGroupMembers { id, .. } => "Edit Group ${group_name(d, id)}"
+        .RenameGroup { .. } => "Rename Group"
+        .Batch(commands) => {
+            for c in commands { if c is .RemoveNodes(_) | .RemovePlatform(_) { return c.label(d) } }
+            if commands.len() == 0 { "" } else { commands[0].label(d) }
+        }
+    }
+}
+
+priv fn group_name(d: Document, id: u64) -> str { if d.group_index(id) is .Some(i) { d.groups[i].name.clone() } else { "Group" } }
+
+/// The edits that put groups right after another edit: members that are gone, are no longer the
+/// bottom of a stack, or moved to another platform leave their group.
+priv fn group_fixes(d: Document, before: [(u64, Parent)]) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for g in d.groups {
+        let roots: Vec<u64> = []
+        for m in g.members { if d.node_index(m).is_some() && d.chain_root(m) == m && !roots.contains(m) { roots.push(m) } }
+        if roots.len() > 0 {
+            let first = d.top_parent(roots[0])
+            if !roots.all({ m => d.top_parent(m) == first }) {
+                let target = first
+                for b in before { if b.0 == g.id { target = b.1 } }
+                roots.retain { m => d.top_parent(m) == target }
+            }
+        }
+        if roots.len() == 0 {
+            out.push(.RemoveGroup(g.id))
+        } else if roots != g.members {
+            out.push(.RestoreGroupMembers { id: g.id, members: move roots })
+        }
+    }
+    move out
+}
+
+/// Applies an edit and then puts the groups right; both undo as one step.
+pub fn apply_with_groups(mut d: Document, move command: Command) -> Applied fails { CommandError } {
+    let before: Vec<(u64, Parent)> = []
+    for g in d.groups { if g.members.len() > 0 { before.push((g.id, d.top_parent(g.members[0]))) } }
+    let done = apply(mut d, move command)?
+    if done.changes.is_empty() || d.groups.len() == 0 { return move done }
+    let fixes = group_fixes(d, before)
+    if fixes.len() == 0 { return move done }
+    let fixed = apply_batch(mut d, move fixes)?
+    let changes = done.changes.clone()
+    changes.merge(fixed.changes)
+    Applied { inverse: .Batch([move fixed.inverse, move done.inverse]), changes: move changes }
+}

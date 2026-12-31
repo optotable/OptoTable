@@ -1,0 +1,148 @@
+/// Aim Mirror: turns a mirror, with the mounts it sits in, about the vertical so that the beam it reflects hits
+/// a target. A mirror that is locked to its mount turns with the nearest part under it that its constraints let
+/// turn, as in the lab: the mount on its post, or the post in its holder. It is one edit of that part.
+namespace lab_optics
+
+/// Where the reflected beam should go.
+@derive(Copy, Eq)
+pub enum AimTarget {
+    /// An optic, at its first optical port, or any other part, at its origin.
+    Node(u64)
+    /// A point of the room: a hole or anything else.
+    Point(math.DVec3)
+}
+
+/// A turned mirror: the edit, its name in the undo list, and what is told.
+pub struct Aim { command: lab_core.Command, label: str, message: str }
+
+pub struct AimError { text: str }
+
+/// The mirror turns about its mount, which moves the spot that the beam hits, so the turn is repeated.
+const MAX_ROUNDS: u64 = 30
+const TOLERANCE_MM: f64 = 0.01
+/// An axis whose sideways part is smaller counts as vertical.
+const PLUMB: f64 = 1e-3
+/// A miss in height above this is told: a mirror that only turns flat cannot mend it.
+const HEIGHT_NOTE_MM: f64 = 1.0
+
+priv fn refuse(text: str) -> AimError { AimError { text: text.clone() } }
+
+/// Whether a part has a surface that reflects.
+pub fn is_mirror(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> bool {
+    let .Some(n) = d.node(id) else { return false }
+    let .Some(def) = parts.get(n.part) else { return false }
+    def.optical_ports.any { p => PortKind.of(p.kind, def) is .Mirror | .Dichroic }
+}
+
+priv fn point_of(d: lab_core.Document, parts: lab_core.Parts, target: AimTarget) -> Option<math.DVec3> {
+    match target {
+        .Point(p) => .Some(p)
+        .Node(id) => {
+            for p in scene(d, parts).ports { if p.node == id { return .Some(p.origin) } }
+            let .Some(q) = d.world_pose(id) else { return .None }
+            .Some(q.0)
+        }
+    }
+}
+
+/// An angle from -90 to 90 degrees: a mirror reflects the same from both sides.
+pub fn half_turn(a: f64) -> f64 {
+    let b = a - std.f64.floor(a / std.f64.PI) * std.f64.PI
+    if b > std.f64.PI / 2.0 { b - std.f64.PI } else { b }
+}
+
+/// The part to turn, how its parent is turned in the room, and the vertical axis in the frame of the parent;
+/// none when it turns about its own origin.
+priv struct Turning { node: lab_core.Node, parent: math.DQuat, about: Option<math.DVec3> }
+
+/// The part nearest to the mirror in its stack that can turn about the vertical.
+priv fn turning_part(d: lab_core.Document, mirror: u64, name: str) -> Turning fails { AimError } {
+    let id = mirror
+    for _ in 0..d.nodes.len() + 1 {
+        let .Some(n) = d.node(d.mate_root(id)) else { break }
+        let .Some(under) = lab_mates.frame_of(d, n.parent) else { break }
+        let about: Option<math.DVec3> = .None
+        if n.attach is .Joint { .. } { fail refuse("This mirror is moved through a joint; use the joint to aim it.") }
+        if n.attach is .Constrained { constraints } {
+            let turn = lab_mates.free_motion((n.position, n.rotation), constraints).turn
+            if turn is .Some(t) { let a = under.1.mul_vec3(t.1); if a.truncate().length() < PLUMB { about = .Some(t.0) } }
+            if about.is_none() {
+                if n.parent is .Node(up) { id = up; continue }
+                fail refuse("$name cannot turn: constraints hold it and everything it stands on. Free the turn of its mount or post, then aim again.")
+            }
+        }
+        if n.locked { fail refuse("${n.name} is locked; unlock it to turn it.") }
+        return Turning { node: n.to_owned(), parent: under.1, about }
+    }
+    fail refuse("That mirror is not in the project.")
+}
+
+/// The edit that puts the part there. A constrained part keeps its constraints.
+priv fn Turning.command(t: Turning, at: (math.DVec3, math.DQuat)) -> lab_core.Command {
+    let n = t.node
+    if n.attach is .Constrained { .. } { .SetAttach { id: n.id, parent: n.parent, attach: n.attach.clone(), position: at.0, rotation: at.1 } } else { .SetPlacement { id: n.id, position: at.0, rotation: at.1 } }
+}
+
+/// The place after a turn, seen from above, as the constraints allow it.
+priv fn Turning.turned(t: Turning, at: (math.DVec3, math.DQuat), angle: f64) -> (math.DVec3, math.DQuat) {
+    let turn = math.DQuat.from_axis_angle(t.parent.inverse().mul_vec3(math.DVec3.Z).normalize_or_zero(), angle)
+    let c = t.about ?? at.0
+    let to = (c.add(turn.mul_vec3(at.0.sub(c))), turn.mul(at.1).normalize_or_identity())
+    if t.node.attach is .Constrained { constraints } { lab_mates.solve(to, constraints) } else { to }
+}
+
+/// Turns the set of a mirror, or what it stands on when constraints hold it, until the first beam that hits it
+/// passes within 0.01 mm of the target. When that does not work, the error says why and nothing is changed.
+pub fn aim_mirror(d: lab_core.Document, parts: lab_core.Parts, mirror: u64, target: AimTarget) -> Aim fails { AimError } { aim_within(d, parts, mirror, target, MAX_ROUNDS)? }
+
+pub fn aim_within(doc: lab_core.Document, parts: lab_core.Parts, mirror: u64, target: AimTarget, rounds: u64) -> Aim fails { AimError } {
+    let .Some(m) = doc.node(mirror) else { fail refuse("That mirror is not in the project.") }
+    let name = m.name.clone()
+    if target == .Node(mirror) { fail refuse("Pick a target other than the mirror itself.") }
+    if m.locked { fail refuse("$name is locked; unlock it to turn it.") }
+    let turn = turning_part(doc, mirror, name)?
+    let d = doc.clone()
+    let at = (turn.node.position, turn.node.rotation)
+    let miss: f64 = 0.0
+    let total: f64 = 0.0
+    let done = false
+    for round in 0..rounds + 1 {
+        let s = scene(d, parts)
+        let t = trace(s.sources, s.ports)
+        let .Some(i) = t.segments.find_index({ g => g.hit is .Some(h) && h.node == mirror }) else {
+            fail refuse(if round == 0 { "No beam reaches $name." } else { "Turning $name takes it out of the beam before it points at the target. Nothing was changed." })
+        }
+        let .Some(k) = s.ports.find_index({ p => p.node == mirror && (p.kind == .Mirror || p.kind == .Dichroic) }) else { fail refuse("$name is not a mirror.") }
+        let normal = s.ports[k].normal
+        let p = t.segments[i].end
+        let din = p.sub(t.segments[i].start).normalize_or_zero()
+        let .Some(goal) = point_of(d, parts, target) else { fail refuse("The target is not in the project.") }
+        let to = goal.sub(p)
+        let way = to.truncate()
+        let into = din.truncate().normalize_or_zero()
+        let out = way.normalize_or_zero()
+        if into == math.DVec2.ZERO || out == math.DVec2.ZERO { fail refuse("The beam or the target is straight above the mirror; there is no turn to make.") }
+        let want = into.sub(out).normalize_or_zero()
+        if want == math.DVec2.ZERO { fail refuse("The target is straight ahead of the mirror; the beam would not turn.") }
+        let now = normal.truncate().normalize_or_zero()
+        if now == math.DVec2.ZERO { fail refuse("$name faces up or down; it cannot be turned flat.") }
+        let by = half_turn(std.f64.atan2(want.y, want.x) - std.f64.atan2(now.y, now.x))
+        // How the beam goes on with the mirror as it is now: the miss in height, and the miss seen from above.
+        let ray = din.sub(normal.scale(2.0 * din.dot(normal)))
+        let flat = ray.truncate()
+        miss = if flat.length() > 1e-9 { ray.z / flat.length() * way.length() - to.z } else { std.f64.INFINITY }
+        let o = flat.normalize_or_zero()
+        let beside = if o != math.DVec2.ZERO && o.dot(way) > 0.0 { (o.x * way.y - o.y * way.x).abs() } else { way.length().max(TOLERANCE_MM * 2.0) }
+        if beside < TOLERANCE_MM { done = true; break }
+        if round == rounds { break }
+        total += by
+        // What the constraints leave of the turn is what the next round measures.
+        at = turn.turned(at, by)
+        try { let _ = lab_core.apply(mut d, turn.command(at))? } catch { lab_core.CommandError { text } => fail refuse("Could not turn $name: $text") }
+    }
+    if !done { fail refuse("Could not aim $name within $TOLERANCE_MM mm in $rounds turns; the target is too close to the beam's line or the mirror pivots too far off the beam. Nothing was changed.") }
+    let message = "Turned $name by ${std.text.fmt_f64_fixed(total * 180.0 / std.f64.PI, 2)}° to aim at the target."
+    if turn.node.id != doc.mate_root(mirror) { message = "$message It is locked to its mount, so ${turn.node.name} turned with it." }
+    if target is .Node(_) && miss.abs() > HEIGHT_NOTE_MM { message = "$message The beam still passes ${std.text.fmt_f64_fixed(miss.abs(), 1)} mm ${if miss > 0.0 { "above" } else { "below" }} it; the mirror only turns flat." }
+    Aim { command: turn.command(at), label: "Aim $name", message: move message }
+}

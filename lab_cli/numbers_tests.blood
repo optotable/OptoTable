@@ -1,0 +1,90 @@
+/// The same constraints and aims as in LabSetup v0.0.27, with the poses that its command line gave for them.
+namespace lab_cli
+
+priv struct Told { id: u64, position: math.DVec3, rotation: math.DQuat }
+
+priv fn rows_of(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [[w.clone() for w in std.text.split(l, "\t")] for l in std.text.lines(std.sys.Fs.read_text("testdata/$name.v0.0.27.tsv")?) if l != "" && !l.starts_with("#")]
+}
+
+priv fn num(w: [str], i: u64) -> f64 { (try std.num.parse_f64(w[i])).ok() ?? std.f64.NAN }
+priv fn vec(w: [str], i: u64) -> math.DVec3 { math.DVec3.new(num(w, i), num(w, i + 1), num(w, i + 2)) }
+
+/// A told pose: the part in column `id`, its place and turn from column `i`.
+priv fn told(w: [str], id: u64, i: u64) -> Told {
+    let by = std.f64.PI / 180.0
+    Told { id: num(w, id).to_u64(), position: vec(w, i), rotation: math.DQuat.from_euler(.Zyx, num(w, i + 3) * by, num(w, i + 4) * by, num(w, i + 5) * by) }
+}
+
+priv fn feature(w: [str], i: u64) -> lab_core.Feature {
+    if w[i] == "plane" { .Plane { origin: vec(w, i + 1), normal: vec(w, i + 4) } } else { .Axis { origin: vec(w, i + 1), dir: vec(w, i + 4), radius: num(w, i + 7), hole: w[i + 8] == "1" } }
+}
+
+/// How the pose of a part differs from what LabSetup gave, or empty.
+priv fn differs(d: lab_core.Document, t: Told, what: str) -> str {
+    let .Some(n) = d.node(t.id) else { return "$what: no part; " }
+    let far = n.position.distance(t.position)
+    let turn = lab_core.turn_between(n.rotation, t.rotation)
+    if far <= 1e-6 && turn <= 1e-6 { "" } else { "$what: $far mm, $turn rad; " }
+}
+
+test "constraints put a part where v0.0.27 puts it" {
+    provide { std.sys.Host } {
+        let demo = lab_core.demo_document()
+        let rows = rows_of("constraints")?
+        let bad = ""
+        let count: u64 = 0
+        let same: u64 = 0
+        let i: u64 = 0
+        while i < rows.len() {
+            let head = rows[i].clone()
+            i += 1
+            let cons: Vec<lab_core.Constraint> = []
+            while i < rows.len() && rows[i][0] != "at" {
+                let w = rows[i].clone()
+                let kind: lab_core.ConstraintKind = match w[0] { "mate" => .Mate, "flush" => .Flush, "concentric" => .Concentric, _ => .Angle }
+                cons.push(lab_core.Constraint { kind, child: feature(w, 1), parent: feature(w, 10), offset: num(w, 19), angle: num(w, 20) * std.f64.PI / 180.0, flip: w[21] == "1", lock_rotation: w[22] == "1" })
+                i += 1
+            }
+            let held = cons.clone()
+            let d = demo.clone()
+            let to = num(head, 2).to_u64()
+            let want = told(head, 1, 3)
+            let .Some(c) = lab_mates.constrain(d, want.id, if to == 0 { .Platform(demo.platforms[0].id) } else { .Node(to) }, move cons) else { bad = "${bad}case $count refused; "; continue }
+            let _ = lab_core.apply(mut d, move c)?
+            // Constraints that contradict each other have no place where all hold: there LabSetup's own answer
+            // is only where its rounds stopped, and it moves on when it is solved again.
+            let rest = lab_mates.solve((want.position, want.rotation), held)
+            let settled = rest.0.distance(want.position) < 1e-6 && lab_core.turn_between(rest.1, want.rotation) < 1e-6
+            if settled {
+                bad = "$bad${differs(d, want, "case $count (part ${want.id} to $to)")}"
+                same += 1
+            }
+            count += 1
+        }
+        assert bad == ""
+        assert count == 32 && same == 24
+    }
+}
+
+test "a mirror is aimed as v0.0.27 aims it" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        let demo = lab_core.demo_document()
+        let table = demo.platforms[0].clone()
+        let bad = ""
+        for w in rows_of("aim")? {
+            let far = w[1] == "point"
+            let to: lab_optics.AimTarget = if far { .Point(vec(w, 2)) } else if w[1] == "part" { .Node(num(w, 2).to_u64()) } else {
+                let h = lab_core.compute_holes(table)?
+                let at = h.hole_at(lab_core.HoleRef.parse(w[2]) ?? lab_core.HoleRef { col: 0, row: 0 }) ?? math.DVec2.ZERO
+                .Point(math.DVec3.new(table.position.x + at.x, table.position.y + at.y, 800.0))
+            }
+            let d = demo.clone()
+            let a = lab_optics.aim_mirror(d, parts, num(w, 0).to_u64(), to)?
+            let _ = lab_core.apply(mut d, a.command.clone())?
+            bad = "$bad${differs(d, told(w, if far { 6 } else { 4 }, if far { 7 } else { 5 }), "${w[0]} at ${w[1]} ${w[2]}")}"
+        }
+        assert bad == ""
+    }
+}

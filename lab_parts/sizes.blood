@@ -1,0 +1,18 @@
+/// The sizes of each kind of part that can be changed, in LabSetup's order, with their usual values.
+namespace lab_parts
+
+priv const SIZES: str = "post diameter=12.7 length=50.0|pedestal_post diameter=25.0 length=50.0 flange_diameter=38.0|post_holder bore=12.7 height=50.0 base_diameter=30.0|base length=75.0 width=25.0 thickness=10.0|clamping_fork length=50.0 width=25.0 thickness=10.0|kinematic_mount optic_diameter=25.4 width=38.1 height=38.1 thickness=12.7 axis_height=20.3|fixed_mount optic_diameter=25.4 outer_diameter=38.0 thickness=10.0 axis_height=20.3|rotation_mount optic_diameter=25.4 outer_diameter=50.0 thickness=15.0 axis_height=30.0|periscope width=50.0 height=150.0 axis_height=50.0|mirror diameter=25.4 thickness=6.0|lens diameter=25.4 thickness=4.0|cube size=25.4|waveplate diameter=25.4 thickness=2.0|iris outer_diameter=50.0 aperture=12.0 thickness=8.0 axis_height=30.0|beam_dump diameter=25.0 length=40.0 axis_height=25.0|fiber_coupler diameter=25.0 length=30.0 axis_height=25.0|modulator_box length=60.0 width=40.0 height=30.0 axis_height=20.0|photodiode length=40.0 width=20.0 height=50.0 axis_height=25.0|camera length=50.0 width=30.0 height=30.0 axis_height=15.0|spcm length=120.0 width=60.0 height=50.0 axis_height=25.0|crystal_oven length=60.0 width=40.0 height=30.0 axis_height=20.0|laser_head length=200.0 width=80.0 height=60.0 axis_height=40.0|cel_head length=108.0 width=70.0 height=86.7 axis_height=58.0|riser length=100.0 width=75.0 height=25.0|rack_19in units=42.0 depth=800.0|desk width=1500.0 depth=750.0 height=750.0|shelf width=1200.0 depth=400.0 thickness=20.0 height=500.0|laser_curtain width=2000.0 height=2000.0"
+
+/// The names and usual values for a kind of part.
+pub fn size_names(generator: str) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for row in std.text.split(SIZES, "|") {
+        let words = std.text.split(row, " ")
+        if words[0] != generator { continue }
+        for i in 1..words.len() {
+            let pair = std.text.split(words[i], "=")
+            if pair.len() == 2 { out.push((pair[0].clone(), (try std.num.parse_f64(pair[1])).ok() ?? 0.0)) }
+        }
+    }
+    move out
+}

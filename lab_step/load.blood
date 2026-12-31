@@ -1,0 +1,253 @@
+/// Entities of the table become curves and surfaces, in millimetres and radians.
+namespace lab_step
+
+/// One representation has one set of units.
+@derive(Copy)
+priv struct Units { mm: f64 = 1.0, rad: f64 = 1.0 }
+
+priv const TOO_DEEP: u64 = 40
+
+priv fn part_error(move text: str) -> StepError { StepError { text: move text } }
+priv fn whole_error(move text: str) -> StepError { StepError { text: move text, whole: true } }
+/// Stops references that lead back to themselves.
+priv fn deep(d: u64, id: u32) -> u64 fails { StepError } { if d > TOO_DEEP { fail whole_error("The entities around #$id refer to each other in a circle.") }; d + 1 }
+
+priv fn si_scale(word: str) -> f64 fails { StepError } {
+    match word {
+        "" => 1.0
+        "EXA" => 1e18, "PETA" => 1e15, "TERA" => 1e12, "GIGA" => 1e9, "MEGA" => 1e6, "KILO" => 1e3, "HECTO" => 100.0, "DECA" => 10.0
+        "DECI" => 0.1, "CENTI" => 0.01, "MILLI" => 0.001, "MICRO" => 1e-6, "NANO" => 1e-9, "PICO" => 1e-12, "FEMTO" => 1e-15, "ATTO" => 1e-18
+        _ => fail whole_error("The unit prefix .$word. is not known.")
+    }
+}
+
+/// How many metres or radians a unit is.
+fn Table.unit(s: Table, id: u32, d: u64) -> f64 fails { StepError } {
+    let e = deep(d, id)?
+    if s.is_a(id, "SI_UNIT") {
+        let a = s.part(id, "SI_UNIT")
+        return if a.len() >= 2 { si_scale(s.word(a[a.len() - 2]))? } else { 1.0 }
+    }
+    if s.is_a(id, "CONVERSION_BASED_UNIT") {
+        let a = s.part(id, "CONVERSION_BASED_UNIT")
+        let m = s.need(id, last_of(a))?
+        let b = s.args(m)
+        return s.need_num(m, nth(b, 0))? * s.unit(s.need(m, nth(b, 1))?, e)?
+    }
+    fail whole_error("Unit #$id (${s.kind(id)}) is not known.")
+}
+
+/// The units in which a representation is written.
+fn Table.units(s: Table, rep: u32) -> Units fails { StepError } {
+    let u = Units {}
+    let a = s.args(rep)
+    if a.len() < 3 { return u }
+    let c = s.need(rep, a[2])?
+    for v in s.list(nth(s.part(c, "GLOBAL_UNIT_ASSIGNED_CONTEXT"), 0)) {
+        let id = s.need(c, v)?
+        if s.is_a(id, "LENGTH_UNIT") { u.mm = 1000.0 * s.unit(id, 0)? }
+        if s.is_a(id, "PLANE_ANGLE_UNIT") { u.rad = s.unit(id, 0)? }
+    }
+    if u.mm <= 0.0 || u.rad <= 0.0 { fail whole_error("Representation #$rep has no usable unit.") }
+    u
+}
+
+fn Table.triple(s: Table, id: u32) -> math.DVec3 fails { StepError } {
+    let a = s.args(id)
+    let v = s.list(last_of(a))
+    if v.len() < 2 { fail whole_error("Entity #$id (${s.kind(id)}) lacks its numbers.") }
+    math.DVec3.new(s.need_num(id, v[0])?, s.need_num(id, v[1])?, if v.len() > 2 { s.need_num(id, v[2])? } else { 0.0 })
+}
+fn Table.point(s: Table, of: u32, v: Val, u: Units) -> math.DVec3 fails { StepError } {
+    let id = s.need(of, v)?
+    if !s.is_a(id, "CARTESIAN_POINT") { fail whole_error("Entity #$of (${s.kind(of)}) needs a point, but #$id is ${s.kind(id)}.") }
+    s.triple(id)?.scale(u.mm)
+}
+/// A direction, or the one given when it is left out.
+fn Table.way(s: Table, of: u32, v: Val, other: math.DVec3) -> math.DVec3 fails { StepError } {
+    if v is .Ref { id: _ } { return s.triple(s.need(of, v)?)?.normalize_or_zero() }
+    other
+}
+
+fn Table.frame(s: Table, of: u32, v: Val, u: Units) -> Frame fails { StepError } {
+    let id = s.need(of, v)?
+    if !s.is_a(id, "AXIS2_PLACEMENT_3D") && !s.is_a(id, "AXIS2_PLACEMENT_2D") && !s.is_a(id, "AXIS1_PLACEMENT") { fail whole_error("Entity #$of (${s.kind(of)}) needs a placement, but #$id is ${s.kind(id)}.") }
+    let a = s.args(id)
+    let at = s.point(id, nth(a, 1), u)?
+    if s.is_a(id, "AXIS2_PLACEMENT_2D") {
+        let x = s.way(id, nth(a, 2), math.DVec3.new(1.0, 0.0, 0.0))?
+        return Frame.of(at, math.DVec3.new(0.0, 0.0, 1.0), x)
+    }
+    let z = s.way(id, nth(a, 2), math.DVec3.new(0.0, 0.0, 1.0))?
+    let x = s.way(id, nth(a, 3), math.DVec3.ZERO)?
+    if x.length_sq() < 0.5 { x = if z.x.abs() < 0.999999 { math.DVec3.new(1.0, 0.0, 0.0) } else { math.DVec3.new(0.0, 1.0, 0.0) } }
+    Frame.of(at, z, x)
+}
+
+/// Repeats every knot as often as its count says.
+fn Table.knots(s: Table, id: u32, counts: Val, knots: Val) -> Vec<f64> fails { StepError } {
+    let m = s.list(counts)
+    let k = s.list(knots)
+    if m.len() != k.len() { fail part_error("the knots of #$id do not fit") }
+    let out: Vec<f64> = []
+    for i in 0..k.len() {
+        let x = s.need_num(id, k[i])?
+        let n = s.need_num(id, m[i])?
+        if n < 1.0 || n > 30.0 || (out.len() > 0 && x < out[out.len() - 1]) { fail part_error("the knots of #$id do not fit") }
+        for _j in 0..n.to_u64() { out.push(x) }
+    }
+    move out
+}
+/// Knots of a spline that names only its kind.
+priv fn made_knots(kind: str, degree: u64, count: u64) -> Vec<f64> fails { StepError } {
+    let out: Vec<f64> = []
+    match kind {
+        "BEZIER" => {
+            if degree == 0 || (count - 1) % degree != 0 { fail part_error("its control points do not fit its degree") }
+            out.push(0.0)
+            for i in 0..(count - 1) / degree + 1 { for _j in 0..degree { out.push(i.to_f64()) } }
+            out.push((count - 1).to_f64() / degree.to_f64())
+        }
+        "QUASI" => for i in 0..count + degree + 1 { out.push(if i <= degree { 0.0 } else if i >= count { (count - degree).to_f64() } else { (i - degree).to_f64() }) }
+        _ => for i in 0..count + degree + 1 { out.push(i.to_f64() - degree.to_f64()) }
+    }
+    move out
+}
+
+priv fn Table.spline(s: Table, id: u32, u: Units) -> Spline fails { StepError } {
+    let simple = s.part(id, "B_SPLINE_CURVE").len() == 0
+    // A plain entity repeats all values, a complex one spreads them over its types.
+    let a = if simple { s.args(id) } else { s.part(id, "B_SPLINE_CURVE") }
+    let o: u64 = if simple { 1 } else { 0 }
+    let degree = s.need_num(id, nth(a, o))?.max(0.0).to_u64()
+    let points: Vec<math.DVec3> = []
+    for v in s.list(nth(a, o + 1)) { points.push(s.point(id, v, u)?) }
+    if degree < 1 || degree > MOST_DEGREE || points.len() <= degree { fail part_error("spline #$id has a degree or a number of points that cannot be used") }
+    let knots: Vec<f64> = if s.is_a(id, "B_SPLINE_CURVE_WITH_KNOTS") {
+        let k = if simple { tail(a, 6) } else { s.part(id, "B_SPLINE_CURVE_WITH_KNOTS") }
+        s.knots(id, nth(k, 0), nth(k, 1))?
+    } else if s.is_a(id, "BEZIER_CURVE") { made_knots("BEZIER", degree, points.len())? } else if s.is_a(id, "QUASI_UNIFORM_CURVE") { made_knots("QUASI", degree, points.len())? } else { made_knots("", degree, points.len())? }
+    if knots.len() != points.len() + degree + 1 || knots[points.len()] <= knots[degree] { fail part_error("the knots of #$id do not fit") }
+    let weights: Vec<f64> = []
+    for v in s.list(nth(s.part(id, "RATIONAL_B_SPLINE_CURVE"), 0)) { weights.push(s.need_num(id, v)?) }
+    if weights.len() != 0 && (weights.len() != points.len() || (weights.any { w => w <= 0.0 })) { fail part_error("the weights of #$id do not fit") }
+    Spline { degree, knots: move knots, points: move points, weights: move weights }
+}
+priv fn tail(a: [Val], from: u64) -> [Val] { if from < a.len() { a[from..a.len()] } else { a[0..0] } }
+
+fn Table.curve(s: Table, of: u32, v: Val, u: Units, d: u64) -> Curve fails { StepError } {
+    let id = s.need(of, v)?
+    let e = deep(d, id)?
+    let a = s.args(id)
+    if s.is_a(id, "B_SPLINE_CURVE") || s.is_a(id, "B_SPLINE_CURVE_WITH_KNOTS") || s.is_a(id, "BEZIER_CURVE") || s.is_a(id, "QUASI_UNIFORM_CURVE") || s.is_a(id, "UNIFORM_CURVE") { return Curve.Spline { s: s.spline(id, u)? } }
+    match s.kind(id) {
+        "LINE" => {
+            let w = s.need(id, nth(a, 2))?
+            let dir = s.way(w, nth(s.args(w), 1), math.DVec3.ZERO)?
+            if dir.length_sq() < 0.5 { fail whole_error("Line #$id has no direction.") }
+            Curve.Line { at: s.point(id, nth(a, 1), u)?, dir }
+        }
+        "CIRCLE" => { let r = s.need_num(id, nth(a, 2))? * u.mm; Curve.Round { f: s.frame(id, nth(a, 1), u)?, a: r, b: r } }
+        "ELLIPSE" => Curve.Round { f: s.frame(id, nth(a, 1), u)?, a: s.need_num(id, nth(a, 2))? * u.mm, b: s.need_num(id, nth(a, 3))? * u.mm }
+        "PARABOLA" => Curve.Parabola { f: s.frame(id, nth(a, 1), u)?, focal: s.need_num(id, nth(a, 2))? * u.mm }
+        "HYPERBOLA" => Curve.Hyperbola { f: s.frame(id, nth(a, 1), u)?, a: s.need_num(id, nth(a, 2))? * u.mm, b: s.need_num(id, nth(a, 3))? * u.mm }
+        "POLYLINE" => {
+            let points: Vec<math.DVec3> = []
+            for p in s.list(nth(a, 1)) { points.push(s.point(id, p, u)?) }
+            if points.len() < 2 { fail part_error("polyline #$id has no length") }
+            let knots = made_knots("QUASI", 1, points.len())?
+            Curve.Spline { s: Spline { degree: 1, knots: move knots, points: move points } }
+        }
+        "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => s.curve(id, nth(a, 1), u, e)?
+        "TRIMMED_CURVE" => {
+            let c = s.curve(id, nth(a, 1), u, e)?
+            if s.word(nth(a, 4)) == "F" { c.reversed() } else { move c }
+        }
+        _ => fail part_error("curve #$id (${s.kind(id)}) is of a kind that is not supported")
+    }
+}
+
+priv fn Table.net(s: Table, id: u32, u: Units) -> Net fails { StepError } {
+    let simple = s.part(id, "B_SPLINE_SURFACE").len() == 0
+    let a = if simple { s.args(id) } else { s.part(id, "B_SPLINE_SURFACE") }
+    let o: u64 = if simple { 1 } else { 0 }
+    let du = s.need_num(id, nth(a, o))?.max(0.0).to_u64()
+    let dv = s.need_num(id, nth(a, o + 1))?.max(0.0).to_u64()
+    let rows = s.list(nth(a, o + 2))
+    let points: Vec<math.DVec3> = []
+    let nv: u64 = 0
+    for r in rows {
+        let row = s.list(r)
+        if nv != 0 && row.len() != nv { fail part_error("the control points of #$id do not fit") }
+        nv = row.len()
+        for v in row { points.push(s.point(id, v, u)?) }
+    }
+    let nu = rows.len()
+    if du < 1 || dv < 1 || du > MOST_DEGREE || dv > MOST_DEGREE || nu <= du || nv <= dv { fail part_error("surface #$id has a degree or a number of points that cannot be used") }
+    let ku: Vec<f64> = []
+    let kv: Vec<f64> = []
+    if s.is_a(id, "B_SPLINE_SURFACE_WITH_KNOTS") {
+        let k = if simple { tail(a, 8) } else { s.part(id, "B_SPLINE_SURFACE_WITH_KNOTS") }
+        ku = s.knots(id, nth(k, 0), nth(k, 2))?
+        kv = s.knots(id, nth(k, 1), nth(k, 3))?
+    } else {
+        let kind = if s.is_a(id, "BEZIER_SURFACE") { "BEZIER" } else if s.is_a(id, "QUASI_UNIFORM_SURFACE") { "QUASI" } else { "" }
+        ku = made_knots(kind, du, nu)?
+        kv = made_knots(kind, dv, nv)?
+    }
+    if ku.len() != nu + du + 1 || kv.len() != nv + dv + 1 || ku[nu] <= ku[du] || kv[nv] <= kv[dv] { fail part_error("the knots of #$id do not fit") }
+    let weights: Vec<f64> = []
+    for r in s.list(nth(s.part(id, "RATIONAL_B_SPLINE_SURFACE"), 0)) { for v in s.list(r) { weights.push(s.need_num(id, v)?) } }
+    if weights.len() != 0 && (weights.len() != points.len() || (weights.any { w => w <= 0.0 })) { fail part_error("the weights of #$id do not fit") }
+    let n = Net { du, dv, ku: move ku, kv: move kv, nu, nv, points: move points, weights: move weights }
+    n.prepare()
+    move n
+}
+
+fn Table.surface(s: Table, of: u32, v: Val, u: Units, d: u64) -> Surface fails { StepError } {
+    let id = s.need(of, v)?
+    let e = deep(d, id)?
+    let a = s.args(id)
+    if s.is_a(id, "B_SPLINE_SURFACE") || s.is_a(id, "B_SPLINE_SURFACE_WITH_KNOTS") || s.is_a(id, "BEZIER_SURFACE") || s.is_a(id, "QUASI_UNIFORM_SURFACE") || s.is_a(id, "UNIFORM_SURFACE") { return Surface.new(Kind.Net { n: s.net(id, u)? }) }
+    match s.kind(id) {
+        "PLANE" => Surface.new(Kind.Plane { f: s.frame(id, nth(a, 1), u)? })
+        "CYLINDRICAL_SURFACE" => Surface.new(Kind.Cylinder { f: s.frame(id, nth(a, 1), u)?, r: s.need_num(id, nth(a, 2))? * u.mm })
+        "CONICAL_SURFACE" => Surface.new(Kind.Cone { f: s.frame(id, nth(a, 1), u)?, r: s.need_num(id, nth(a, 2))? * u.mm, slope: (s.need_num(id, nth(a, 3))? * u.rad).tan() })
+        "SPHERICAL_SURFACE" => Surface.new(Kind.Sphere { f: s.frame(id, nth(a, 1), u)?, r: s.need_num(id, nth(a, 2))? * u.mm, side: 1.0 })
+        "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => Surface.new(Kind.Torus { f: s.frame(id, nth(a, 1), u)?, big: s.need_num(id, nth(a, 2))? * u.mm, small: s.need_num(id, nth(a, 3))? * u.mm, inner: s.word(nth(a, 4)) == "F" })
+        "SURFACE_OF_LINEAR_EXTRUSION" => {
+            let w = s.need(id, nth(a, 2))?
+            let dir = s.way(w, nth(s.args(w), 1), math.DVec3.ZERO)?
+            if dir.length_sq() < 0.5 { fail whole_error("Surface #$id has no direction.") }
+            Surface.new(Kind.Push { k: Track.new(s.curve(id, nth(a, 1), u, e)?, Sight.Along { dir }), dir })
+        }
+        "SURFACE_OF_REVOLUTION" => {
+            let f = s.frame(id, nth(a, 2), u)?
+            let c = s.curve(id, nth(a, 1), u, e)?
+            // A circle around a point of the axis makes a ball.
+            if c is .Round { f: g, a: r, b: q } {
+                let l = f.local(g.at)
+                if l.x.hypot(l.y) < 1e-6 && (r - q).abs() < 1e-9 && g.z.dot(f.z).abs() < 1e-9 {
+                    let p = c.at(0.25 * TAU)
+                    let n = f.z.cross(p.0.sub(f.at)).cross(p.1)
+                    if n.length() < 1e-9 { p = c.at(0.0); n = f.z.cross(p.0.sub(f.at)).cross(p.1) }
+                    return Surface.new(Kind.Sphere { f: Frame { at: g.at, x: f.x, y: f.y, z: f.z }, r, side: if n.dot(p.0.sub(g.at)) < 0.0 { -1.0 } else { 1.0 } })
+                }
+            }
+            let k = Track.new(move c, Sight.Around { f })
+            // The side on which the curve lies, taken where it is farthest from the axis.
+            let far: f64 = -1.0
+            let out = f.x
+            for i in 0..9u64 {
+                let t = if k.curve.is_line() { i.to_f64() - 4.0 } else { k.lo + (k.hi - k.lo) * i.to_f64() / 8.0 }
+                let q = f.local(k.curve.at(t).0)
+                if q.x.hypot(q.y) > far { far = q.x.hypot(q.y); out = f.x.scale(q.x).add(f.y.scale(q.y)).normalize_or_zero() }
+            }
+            k.keep_half()
+            Surface.new(Kind.Turn { k: move k, f, out })
+        }
+        "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => s.surface(id, nth(a, 1), u, e)?
+        "OFFSET_SURFACE" => { let b = s.surface(id, nth(a, 1), u, e)?; b.off += s.need_num(id, nth(a, 2))? * u.mm; move b }
+        _ => fail part_error("surface #$id (${s.kind(id)}) is of a kind that is not supported")
+    }
+}

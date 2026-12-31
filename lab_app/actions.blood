@@ -1,0 +1,150 @@
+/// The one table of app actions. Menu bar, ribbon, right-click menu, palette and the list of shortcuts all read it.
+namespace lab_app
+
+pub const MENUS: [str; 6] = ["File", "Edit", "View", "Insert", "Window", "Help"]
+
+pub struct Action {
+    /// The id in the register of LabSetup's functions.
+    id: str
+    label: str
+    /// As shown, such as "Ctrl+Shift+S"; empty for none.
+    keys: str
+    /// Place in the menu bar: which menu, and which block between two lines.
+    menu: u64
+    block: u64
+}
+
+priv fn row(menu: u64, block: u64, id: str, label: str, keys: str) -> Action {
+    Action { id: id.clone(), label: label.clone(), keys: keys.clone(), menu, block }
+}
+
+/// Every app action, in the order of LabSetup's menus.
+pub fn actions() -> Vec<Action> {
+    [
+        row(0, 0, "file.new", "New", "Ctrl+N"),
+        row(0, 0, "file.open", "Open…", "Ctrl+O"),
+        row(0, 0, "file.open_demo", "Open Demo", ""),
+        row(0, 0, "file.new_diagram", "New 2D Diagram", ""),
+        row(0, 0, "file.start_page", "Start Page", ""),
+        row(0, 0, "file.reopen_last", "Reopen Last Project on Start", ""),
+        row(0, 1, "file.save", "Save", "Ctrl+S"),
+        row(0, 1, "file.save_as", "Save As…", "Ctrl+Shift+S"),
+        row(0, 1, "file.save_folder", "Save as Folder…", ""),
+        row(0, 2, "file.export_png", "Export PNG…", ""),
+        row(0, 2, "file.export_svg", "Export SVG…", ""),
+        row(0, 2, "file.export_bom", "Export BOM (CSV)…", ""),
+        row(0, 2, "file.export_modes", "Export Quantum Modes (JSON)…", ""),
+
+        row(1, 0, "edit.undo", "Undo", "Ctrl+Z"),
+        row(1, 0, "edit.redo", "Redo", "Ctrl+Y"),
+        row(1, 1, "edit.cut", "Cut", "Ctrl+X"),
+        row(1, 1, "edit.copy", "Copy", "Ctrl+C"),
+        row(1, 1, "edit.paste", "Paste", "Ctrl+V"),
+        row(1, 1, "edit.duplicate", "Duplicate", "Ctrl+D"),
+        row(1, 1, "selection.delete", "Delete Selection", "Del"),
+        row(1, 2, "edit.group", "Group", "Ctrl+G"),
+        row(1, 2, "edit.ungroup", "Ungroup", "Ctrl+Shift+G"),
+        row(1, 2, "tool.rotate_left", "Rotate −15°", "Shift+R"),
+        row(1, 2, "tool.rotate_right", "Rotate +15°", "R"),
+        row(1, 2, "edit.rotate_90", "Rotate 90°", ""),
+        row(1, 2, "tool.ground", "Lock or Unlock", ""),
+        row(1, 2, "edit.aim_mirror", "Aim Mirror at Target", ""),
+        row(1, 3, "tool.select", "Select Tool", ""),
+        row(1, 3, "tool.move", "Move Tool", "M"),
+        row(1, 3, "tool.rotate", "Rotate Tool", ""),
+        row(1, 3, "tool.measure", "Measure Tool", "I"),
+        row(1, 3, "tool.constrain", "Constrain", ""),
+        row(1, 3, "tool.beam_camera", "Beam Camera", ""),
+
+        row(2, 0, "workspace.layout", "3D Layout", "Ctrl+1"),
+        row(2, 0, "workspace.diagram", "2D Diagram", "Ctrl+2"),
+        row(2, 1, "view.3d", "3D View", "P"),
+        row(2, 1, "view.top", "Top View", "T"),
+        row(2, 1, "view.split", "Split View", ""),
+        row(2, 2, "view.frame_all", "Frame All", "Shift+F"),
+        row(2, 2, "view.frame_selection", "Frame Selection", "F"),
+        row(2, 2, "view.isolate_selection", "Isolate Selection", ""),
+        row(2, 2, "view.isolate", "Isolate Plate", ""),
+        row(2, 2, "view.show_all", "Show All", ""),
+        row(2, 2, "view.hide", "Hide / Show Selection", "H"),
+        row(2, 2, "view.walls", "Hide Room Walls", ""),
+        row(2, 2, "scene.show_mounts", "Show Mounts and Posts", ""),
+        row(2, 3, "view.beams", "Show Beams", ""),
+        row(2, 3, "view.beams_recalc", "Recalculate All Beams", ""),
+        row(2, 3, "beam.recalc.path", "Recalculate Path", ""),
+        row(2, 3, "beam.recalc.laser", "Calculate This Laser", ""),
+        row(2, 4, "view.theme.dark", "Dark Theme", ""),
+        row(2, 4, "view.theme.light", "Light Theme", ""),
+        row(2, 4, "view.theme.contrast", "High Contrast Theme", ""),
+        row(2, 5, "view.focus", "Focus Mode", "F11"),
+
+        row(3, 0, "library.open", "Open Library", "A"),
+        row(3, 0, "library.find", "Find Part", "Ctrl+F"),
+        row(3, 0, "library.show_builtin", "Show Built-in Demo Parts", ""),
+        row(3, 0, "catalog.open", "Catalog…", ""),
+        row(3, 0, "import.step", "Import Vendor Part…", ""),
+        row(3, 0, "import.step_insert", "Insert STEP…", ""),
+        row(3, 0, "import.url", "Import from URL…", ""),
+        row(3, 0, "library.import_folder", "Import Folder into Library…", ""),
+        row(3, 1, "room.walls", "Add or Remove Room", ""),
+        row(3, 1, "room.door.add", "Add Door", ""),
+        row(3, 1, "room.window.add", "Add Window", ""),
+        row(3, 1, "platform.zone.add_rect", "Add Rectangular Zone", ""),
+        row(3, 1, "platform.zone.add_circle", "Add Circular Zone", ""),
+        row(3, 1, "platform.import_dxf", "Import Platform Outline (DXF)…", ""),
+        row(3, 1, "platform.delete", "Delete Platform", ""),
+        row(3, 2, "library.save_bundle", "Save Selection as Bundle…", ""),
+
+        row(4, 0, "view.preflight", "Setup Preflight", ""),
+        row(4, 0, "view.beam_profile", "Beam Profile", ""),
+        row(4, 0, "view.parts_list", "Parts List", ""),
+        row(4, 0, "view.part_box", "Open Part Box", ""),
+        row(4, 0, "view.bottom_dock", "Bottom Panel", ""),
+        row(4, 0, "view.panels_reset", "Reset Panel Layout", ""),
+        row(4, 0, "file.compare", "Compare with…", ""),
+        row(4, 1, "palette.open", "Command Palette", "Ctrl+K"),
+        row(4, 1, "app.settings", "Settings…", "Ctrl+,"),
+
+        row(5, 0, "help.shortcuts", "Keyboard Shortcuts", "?"),
+        row(5, 0, "help.changelog", "What's New", ""),
+        row(5, 0, "help.about", "About & Licenses", ""),
+        row(5, 1, "app.check_updates", "Check for Updates", ""),
+        row(5, 1, "app.auto_updates", "Automatic Update Checks", ""),
+        row(5, 1, "agents.connect", "Connect AI Agents", ""),
+        row(5, 1, "agent.panel", "AI Agent Activity", ""),
+    ]
+}
+
+/// The key and the held keys that a text such as "Ctrl+Shift+S" names.
+pub fn key_of(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let last = ""
+    for part in std.text.split(keys, "+") {
+        match part { "Ctrl" => mods.cmd = true, "Shift" => mods.shift = true, _ => last = part.clone() }
+    }
+    if last == "" { return .None }
+    if last == "Del" { return .Some((.Delete, mods)) }
+    if last.len() > 1 && last.starts_with("F") { return .Some((.F { n: ((try std.num.parse_u64(last[1..])).ok() ?? 0).to_u8() }, mods)) }
+    if last == "?" { mods.shift = true }
+    .Some((.Char { ch: std.text.ascii_lower(last.byte(0)).to_u32() }, mods))
+}
+
+/// Lets a key run an action, whatever the keyboard makes of it.
+fn bind(mut v: ui.View<Msg>, k: ui.KeyIn, mods: ui.Mods, id: str) { for x in lab_widgets.same_key(k) { v.key(x, mods, .Run(id.clone())) } }
+
+/// The rows of one menu: ids, with "-" for a line.
+pub fn menu_rows(all: Vec<Action>, menu: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let block: u64 = 0
+    for a in all {
+        if a.menu != menu { continue }
+        if a.block != block { out.push("-"); block = a.block }
+        out.push(a.id.clone())
+    }
+    move out
+}
+
+pub fn action(all: Vec<Action>, id: str) -> Option<view Action> {
+    for i in 0..all.len() { if all[i].id == id { return all.get_view(i) } }
+    .None
+}

@@ -1,0 +1,86 @@
+namespace lab_core
+
+/// Height of the demo's beam above the table.
+pub const BEAM_HEIGHT: f64 = 75.0
+
+/// Turns local +Z to the level direction `dir` and keeps local X upright.
+pub fn facing(dir: math.DVec3) -> math.DQuat {
+    math.DQuat.from_rotation_z(std.f64.atan2(dir.y, dir.x)).mul(math.DQuat.from_rotation_y(std.f64.PI / 2.0))
+}
+
+/// Turns local +Y, the optical axis of a part, to the level direction `dir`.
+priv fn yaw_y(dir: math.DVec3) -> math.DQuat { math.DQuat.from_rotation_z(std.f64.atan2(dir.y, dir.x) - std.f64.PI / 2.0) }
+
+struct Builder { doc: Document, platform: u64, holes: HoleSet }
+
+priv fn Builder.add(mut b: Builder, name: str, part: str, position: math.DVec3, rotation: math.DQuat, shape: Shape, finish: Finish) {
+    let id = b.doc.allocate_id()
+    b.doc.nodes.push(Node { id, name: name.clone(), part: part.clone(), parent: .Platform(b.platform), position, rotation, shape, finish })
+}
+
+priv fn Builder.hole(b: Builder, col: u64, row: u64) -> math.DVec3 { (b.holes.hole_at(HoleRef { col, row }) ?? math.DVec2.ZERO).extend(0.0) }
+
+priv fn up(p: math.DVec3, z: f64) -> math.DVec3 { math.DVec3.new(p.x, p.y, z) }
+
+/// Base, post holder and a post that ends at `top`.
+priv fn Builder.post_stack(mut b: Builder, label: str, at: math.DVec3, yaw: f64, top: f64) {
+    b.add("$label · base", "thorlabs:BA1/M", at, math.DQuat.from_rotation_z(yaw + std.f64.PI / 2.0), .Part, .AnodizedBlack)
+    b.add("$label · post holder", "thorlabs:PH40/M", up(at, 10.0), math.DQuat.IDENTITY, .Part, .AnodizedBlack)
+    let length = top - 20.0
+    b.add("$label · post", "generic:post-12.7-${std.text.fmt_f64_fixed_ties_even(length, 0)}", up(at, 20.0 + length / 2.0), math.DQuat.IDENTITY, .Cylinder { radius: 6.35, length }, .Stainless)
+}
+
+/// A 1 inch mirror in a mount; `normal` is the side that reflects.
+priv fn Builder.mirror(mut b: Builder, label: str, col: u64, row: u64, normal: math.DVec3) {
+    let at = b.hole(col, row)
+    let n = normal.normalize_or_zero()
+    let centre = up(at, BEAM_HEIGHT)
+    b.post_stack(label, at, std.f64.atan2(n.y, n.x), BEAM_HEIGHT - 19.0)
+    b.add("$label · mount", "generic:kinematic-mount-1in", centre.sub(n.scale(9.5)), facing(n), .Box { size: math.DVec3.new(38.0, 38.0, 13.0) }, .AnodizedBlack)
+    b.add(label, "generic:mirror-1in", centre, yaw_y(n), .Part, .Mirror)
+}
+
+/// A round optic in a ring mount, looking along `axis`.
+priv fn Builder.ring_optic(mut b: Builder, label: str, part: str, col: u64, row: u64, axis: math.DVec3, radius: f64, length: f64) {
+    let at = b.hole(col, row)
+    b.post_stack(label, at, std.f64.atan2(axis.y, axis.x) + std.f64.PI / 2.0, BEAM_HEIGHT - radius)
+    b.add("$label · mount", "generic:ring-mount-1in", up(at, BEAM_HEIGHT), facing(axis), .Cylinder { radius, length }, .AnodizedBlack)
+    b.add(label, part, up(at, BEAM_HEIGHT), yaw_y(axis), .Part, .Glass)
+}
+
+priv fn Builder.detector(mut b: Builder, label: str, col: u64, row: u64, dir: math.DVec3) {
+    let at = b.hole(col, row)
+    b.post_stack(label, at, std.f64.atan2(dir.y, dir.x), BEAM_HEIGHT - 25.0)
+    b.add(label, "thorlabs:PDA36A/M", up(at, BEAM_HEIGHT - 25.0), yaw_y(dir.neg()), .Part, .Painted { r: 44, g: 48, b: 56 })
+}
+
+/// LabSetup's built-in demo: a laser, two mirrors, a lens, a half-wave plate, a polarizing cube and two detectors.
+pub fn demo_document() -> Document {
+    let doc = Document.new("Demo — Rb-87 beam path")
+    let table = doc.allocate_id()
+    let platform = Platform {
+        id: table, name: "Table A", kind: .OpticalTable, outline: .Rectangle { size: math.DVec2.new(1200.0, 900.0) },
+        thickness: 210.0, top_height: 800.0, hole_grid: .Some(HoleGrid.metric()), support: .Legs { size: 120.0, inset: 120.0 },
+    }
+    let holes = compute_holes(platform) ?? HoleSet {}
+    doc.platforms.push(move platform)
+    let b = Builder { doc: move doc, platform: table, holes: move holes }
+    let x = math.DVec3.new(1.0, 0.0, 0.0)
+    let y = math.DVec3.new(0.0, 1.0, 0.0)
+    let laser = b.hole(6, 8)
+    b.add("Laser (ECDL, 780 nm)", "generic:laser-head", laser, math.DQuat.from_rotation_z(-std.f64.PI / 2.0), .Part, .Painted { r: 58, g: 64, b: 74 })
+    b.mirror("M1", 18, 8, y.sub(x))
+    b.mirror("M2", 18, 24, x.sub(y))
+    b.ring_optic("L1 (f = 100 mm)", "generic:lens-1in", 26, 24, x, 19.0, 8.0)
+    b.ring_optic("HWP", "generic:hwp-1in", 30, 24, x, 22.0, 14.0)
+    // 22.5 degrees splits the laser's level polarization evenly at the cube.
+    let last = b.doc.nodes.len() - 1
+    b.doc.nodes[last].params.set("wp_angle_deg", .Number(22.5))
+    let cube = b.hole(34, 24)
+    b.post_stack("PBS", cube, 0.0, BEAM_HEIGHT - 12.7 - 5.0)
+    b.add("PBS · platform", "generic:prism-platform", up(cube, BEAM_HEIGHT - 12.7 - 2.5), math.DQuat.IDENTITY, .Box { size: math.DVec3.new(30.0, 30.0, 5.0) }, .AnodizedBlack)
+    b.add("PBS", "generic:pbs-cube-1in", up(cube, BEAM_HEIGHT), math.DQuat.IDENTITY, .Part, .Glass)
+    b.detector("D1 (transmitted)", 42, 24, x.neg())
+    b.detector("D2 (reflected)", 34, 12, y)
+    move b.doc
+}

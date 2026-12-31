@@ -1,0 +1,600 @@
+/// Draws the 2D page as SVG text.
+namespace lab_draw
+
+fn f1(x: f64) -> str { std.text.fmt_f64_fixed(x, 1) }
+fn f2(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+fn f3(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+priv fn f4(x: f64) -> str { std.text.fmt_f64_fixed(x, 4) }
+fn escape(s: str) -> str {
+    let a = s.replace("&", "&amp;")
+    let b = a.replace("<", "&lt;")
+    let c = b.replace(">", "&gt;")
+    c.replace("\"", "&quot;")
+}
+priv fn path_of(p: Vec<math.DVec2>) -> str {
+    let out = ""
+    for i in 0..p.len() { out.push("${if i == 0 { "M" } else { "L" }}${f1(p[i].x)} ${f1(p[i].y)} ") }
+    out.push("Z")
+    move out
+}
+priv fn line_path(p: Vec<math.DVec2>) -> str {
+    let out = ""
+    for i in 0..p.len() { out.push("${if i == 0 { "M" } else { " L" }}${f2(p[i].x)} ${f2(p[i].y)}") }
+    move out
+}
+priv fn dash_of(d: Vec<f64>, unit: f64) -> str {
+    if d.len() == 0 { return "" }
+    let each: Vec<str> = [f1(x * unit) for x in d]
+    " stroke-dasharray=\"${std.text.join(each, " ")}\""
+}
+fn line_tag(a: math.DVec2, b: math.DVec2) -> str { "<line x1=\"${f1(a.x)}\" y1=\"${f1(a.y)}\" x2=\"${f1(b.x)}\" y2=\"${f1(b.y)}\"" }
+
+priv struct Named { axis: math.DVec2, text: str, ring: Vec<math.DVec2> }
+
+priv fn overlap(a: (math.DVec2, math.DVec2), b: (math.DVec2, math.DVec2), pad: f64) -> bool {
+    a.0.x < b.1.x + pad && b.0.x < a.1.x + pad && a.0.y < b.1.y + pad && b.0.y < a.1.y + pad
+}
+
+/// The middle of each name: beside its part where it is clear, else in the least crowded place.
+priv fn place_tags(items: Vec<Named>, more: Vec<(math.DVec2, math.DVec2)>, beams: Vec<(math.DVec2, math.DVec2, f64)>, u: f64) -> Vec<math.DVec2> {
+    let h: f64 = 0.7071067811865476
+    let widest: f64 = 0.0
+    for b in beams { widest = widest.max(b.2) }
+    let wide = widest / (3.0 * u)
+    let rings: Vec<f64> = [0.0, 1.2, 2.4, 3.6]
+    if wide > 0.0 { for k in [0.5f64, 1.0, 1.5] { rings.push(3.6 + k * wide) } }
+    let solids: Vec<(math.DVec2, math.DVec2)> = [box_of(i.ring) for i in items]
+    for b in more { solids.push(b) }
+    let placed: Vec<(math.DVec2, math.DVec2)> = []
+    let out: Vec<math.DVec2> = []
+    for i in 0..items.len() {
+        let c = math.DVec2.ZERO
+        for p in items[i].ring { c = c.add(p) }
+        c = c.scale(1.0 / items[i].ring.len().to_f64())
+        let size = tag_size(items[i].text, TAG_FONT * u)
+        let side = math.DVec2.new(-items[i].axis.y, items[i].axis.x)
+        let pref = if side.y < -1e-9 || (side.y.abs() <= 1e-9 && side.x > 0.0) { side } else { side.scale(-1.0) }
+        let dirs: Vec<math.DVec2> = []
+        for q in [(0.0f64, -1.0f64), (h, -h), (1.0, 0.0), (h, h), (0.0, 1.0), (-h, h), (-1.0, 0.0), (-h, -h)] { dirs.push(math.DVec2.new(q.0, q.1)) }
+        dirs.sort_by { a, b => let x = a.dot(pref); let y = b.dot(pref); if x > y { std.Ordering.Less } else if x < y { std.Ordering.Greater } else { std.Ordering.Equal } }
+        // Only what lies near can be in the way: every place for the name is inside this box.
+        let far: f64 = 0.0
+        for q in items[i].ring { far = far.max(q.distance(c)) }
+        let all_round = far + size.x + size.y + 3.0 * u * (1.0 + rings[rings.len() - 1]) + 2.0 * u
+        let zone = (c.sub(math.DVec2.new(all_round, all_round)), c.add(math.DVec2.new(all_round, all_round)))
+        let near: Vec<(math.DVec2, math.DVec2)> = []
+        for j in 0..solids.len() { if j != i && overlap(zone, solids[j], 1.5 * u) { near.push(solids[j]) } }
+        let lines: Vec<(math.DVec2, math.DVec2, f64)> = []
+        for b in beams { let gap = math.DVec2.new(1.6 * u + b.2, 1.6 * u + b.2); if clip_line(b.0, b.1, zone.0.sub(gap), zone.1.add(gap)).is_some() { lines.push(b) } }
+        let words: Vec<(math.DVec2, math.DVec2)> = [p for p in placed if overlap(zone, p, u)]
+        let best = c
+        let least: u64 = 1000000
+        for ring in rings {
+            for dir in dirs {
+                if least == 0 { break }
+                let reach: f64 = 0.0
+                for q in items[i].ring { reach = reach.max(q.sub(c).dot(dir)) }
+                let half = dir.x.abs() * size.x / 2.0 + dir.y.abs() * size.y / 2.0
+                let at = c.add(dir.scale(reach + half + 3.0 * u * (1.0 + ring)))
+                let tag = (at.sub(size.scale(0.5)), at.add(size.scale(0.5)))
+                let crowd: u64 = 0
+                for b in near { if overlap(tag, b, 1.5 * u) { crowd += 1 } }
+                // Already no better than a place found before.
+                if crowd >= least { continue }
+                for b in lines {
+                    let gap = math.DVec2.new(1.6 * u + b.2, 1.6 * u + b.2)
+                    if clip_line(b.0, b.1, tag.0.sub(gap), tag.1.add(gap)).is_some() { crowd += 1 }
+                }
+                for p in words { if overlap(tag, p, u) { crowd += 1 } }
+                if crowd < least { least = crowd; best = at }
+            }
+        }
+        placed.push((best.sub(size.scale(0.5)), best.add(size.scale(0.5))))
+        out.push(best)
+    }
+    move out
+}
+
+priv struct Shown { part: u64, ring: Vec<math.DVec2>, edit: lab_core.PartEdit }
+
+priv fn grown(lo: math.DVec2, hi: math.DVec2, p: math.DVec2) -> (math.DVec2, math.DVec2) { (lo.min(p), hi.max(p)) }
+
+/// A point of the outline of a part after its change: mirrored across the part's own axis when flipped, turned
+/// and scaled about `pivot`, and moved.
+priv fn adjusted(p: math.DVec2, pivot: math.DVec2, axis: f64, e: lab_core.PartEdit) -> math.DVec2 {
+    let d = p.sub(pivot)
+    if e.flip { let along = toward(axis); d = along.scale(2.0 * d.dot(along)).sub(d) }
+    let by = toward(lab_core.to_radians(e.rotation))
+    pivot.add(math.DVec2.new(d.x * by.x - d.y * by.y, d.x * by.y + d.y * by.x).scale(e.scale)).add(math.DVec2.new(e.dx, e.dy))
+}
+
+/// The box outside which no point counts as inside an outline without dents. A very sharp corner has none,
+/// because of the little room that `in_convex` gives.
+priv fn limits(ring: Vec<math.DVec2>) -> (math.DVec2, math.DVec2) {
+    let edges: Vec<math.DVec2> = []
+    for i in 0..ring.len() { let e = ring[(i + 1) % ring.len()].sub(ring[i]); if e.length() >= 1e-9 { edges.push(e) } }
+    let sharp = edges.len() < 3
+    for i in 0..edges.len() {
+        let a = edges[i]
+        let b = edges[(i + 1) % edges.len()]
+        if a.dot(b) < 0.0 && (a.x * b.y - a.y * b.x).abs() < 0.04 * a.length() * b.length() { sharp = true }
+    }
+    let far = math.DVec2.new(1e300, 1e300)
+    if sharp { return (far.scale(-1.0), far) }
+    let b = box_of(ring)
+    let room = math.DVec2.new(5.0, 5.0)
+    (b.0.sub(room), b.1.add(room))
+}
+
+priv fn touch(a: (math.DVec2, math.DVec2), b: (math.DVec2, math.DVec2)) -> bool { a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y }
+
+/// The usual size of a page without 3D parts: what an empty one shows, and what sets the size of its text.
+const OWN_PAGE: math.DVec2 = math.DVec2 { x: 800.0, y: 400.0 }
+
+/// What is changed about a part. A mount without a change of its own moves and hides with its optic.
+priv fn Diagram.edit_of(g: Diagram, set: lab_core.PageSettings, p: PagePart) -> lab_core.PartEdit {
+    if set.part(p.node) is .Some(e) { return e.to_owned() }
+    if p.holds != 0 && set.part(p.holds) is .Some(o) { return lab_core.PartEdit { id: p.node, dx: o.dx, dy: o.dy, hidden: o.hidden } }
+    lab_core.PartEdit { id: p.node }
+}
+
+pub fn Diagram.part(g: Diagram, node: u64) -> Option<view PagePart> {
+    // The parts mostly lie in the order of their numbers.
+    let lo: u64 = 0
+    let hi = g.parts.len()
+    while lo < hi { let m = (lo + hi) / 2; if g.parts[m].node < node { lo = m + 1 } else { hi = m } }
+    if lo < g.parts.len() && g.parts[lo].node == node { return g.parts.get_view(lo) }
+    for i in 0..g.parts.len() { if g.parts[i].node == node { return g.parts.get_view(i) } }
+    .None
+}
+
+/// The part that a click on `node` moves: the optic that a mount carries, else the part itself.
+pub fn Diagram.optic_for(g: Diagram, node: u64) -> u64 { if g.part(node) is .Some(p) && p.holds != 0 { p.holds } else { node } }
+
+/// The symbol "None" was chosen for the part.
+pub fn Diagram.is_none(g: Diagram, node: u64) -> bool { if g.part(node) is .Some(p) { p.none } else { false } }
+
+/// Some beam starts or ends on the part.
+pub fn Diagram.beam_touches(g: Diagram, node: u64) -> bool { g.rays.any({ r => r.from_part == node || r.to_part == node }) }
+
+/// The point that a part turns about, and the direction (in radians) of the axis that it is mirrored across.
+pub fn Diagram.pivot(g: Diagram, node: u64, symbols: bool) -> Option<(math.DVec2, f64)> { if g.part(node) is .Some(p) { .Some((if symbols && p.symbol.is_some() { p.origin } else { p.pivot }, p.angle)) } else { .None } }
+
+/// Draws the page. `set` is what is saved with the project, `o` how the screen shows it.
+pub fn Diagram.render(g: Diagram, all: Vec<Symbol>, set: lab_core.PageSettings, o: PageOptions) -> Page {
+    let pal = palette(set.theme)
+    let shown: Vec<Shown> = []
+    for i in 0..g.parts.len() {
+        let .Some(p) = g.parts.get_view(i) else { continue }
+        let e = g.edit_of(set, p)
+        // Like a hidden part: what an optic stands on goes with it, the beams stay.
+        if e.hidden || p.none || (!p.picked && p.holds != 0 && g.is_none(p.holds)) { continue }
+        let ring: Vec<math.DVec2> = if set.symbols && p.symbol is .Some(k) {
+            let grow = if p.length > 0.0 && all[k].length > 0.0 { p.length - all[k].length } else { 0.0 }
+            placed_box(all[k].lo, all[k].hi.add(math.DVec2.new(grow, 0.0)), p.origin.add(math.DVec2.new(e.dx, e.dy)), p.angle + lab_core.to_radians(e.rotation), e.scale, e.flip)
+        } else if e.is_edited() { [adjusted(q, p.pivot, p.angle, e) for q in p.ring] } else { p.ring.clone() }
+        shown.push(Shown { part: i, ring, edit: move e })
+    }
+    shown.sort_by { a, b => let x = g.parts[a.part].top; let y = g.parts[b.part].top; if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal } }
+    // Only the top of a stack is drawn: what lies under a higher part is its post or mount.
+    let drawn: Vec<bool> = []
+    let crop = false
+    let room: Vec<(math.DVec2, math.DVec2)> = [limits(s.ring) for s in shown]
+    for i in 0..shown.len() {
+        let .Some(p) = g.parts.get_view(shown[i].part) else { continue }
+        if p.optical { crop = set.crop }
+        if set.symbols && p.symbol.is_some() { drawn.push(true); continue }
+        // A symbol diagram shows the way of the light, without the hardware beside it.
+        let hidden = if set.symbols { !p.optical && !p.in_light } else { false }
+        let middle = centroid(shown[i].ring)
+        let own = box_of(shown[i].ring)
+        let near = (own.0.min(middle), own.1.max(middle))
+        let loose = !set.symbols && p.support && !p.optical && !p.in_light
+        for j in i + 1..shown.len() {
+            if hidden { break }
+            if !touch(near, room[j]) { continue }
+            if in_convex(middle, shown[j].ring) || inside_convex(shown[i].ring, shown[j].ring) || (loose && convex_overlap(shown[i].ring, shown[j].ring)) { hidden = true }
+        }
+        // A part around the port of a symbol is the mount of that optic.
+        if set.symbols && !hidden { for s in shown { if g.parts[s.part].symbol.is_some() && in_convex(g.parts[s.part].origin.add(math.DVec2.new(s.edit.dx, s.edit.dy)), shown[i].ring) { hidden = true; break } } }
+        drawn.push(!hidden)
+    }
+    let rays: Vec<Ray> = []
+    if o.beams {
+        for r in g.rays {
+            // Beams follow the parts they start and end on.
+            let q = r
+            if set.part(r.from_part) is .Some(e) { q.a = q.a.add(math.DVec2.new(e.dx, e.dy)) }
+            if set.part(r.to_part) is .Some(e) { q.b = q.b.add(math.DVec2.new(e.dx, e.dy)) }
+            rays.push(q)
+        }
+    }
+    // A page of its own: no optics of the 3D layout, only what was drawn here or nothing yet. The table is no part of it.
+    let own_page = set.crop && !crop && rays.len() == 0 && (set.notes.len() > 0 || (g.outlines.len() == 0 && shown.len() == 0))
+    let outlines: Vec<Vec<math.DVec2>> = if own_page { [] } else { g.outlines.clone() }
+    // The page is fitted to the optics and the beams. A beam that runs out does not make it larger.
+    let lo = math.DVec2.new(1e300, 1e300)
+    let hi = math.DVec2.new(-1e300, -1e300)
+    if !crop { for r in outlines { for p in r { let b = grown(lo, hi, p); lo = b.0; hi = b.1 } } }
+    for s in shown { if g.parts[s.part].optical || !crop { for p in s.ring { let b = grown(lo, hi, p); lo = b.0; hi = b.1 } } }
+    let some = lo.x <= hi.x
+    for r in rays { let b = grown(lo, hi, r.a); lo = b.0; hi = b.1; if !r.open || !some { let c = grown(lo, hi, r.b); lo = c.0; hi = c.1 } }
+    if lo.x > hi.x { lo = math.DVec2.new(-500.0, -500.0); hi = math.DVec2.new(500.0, 500.0) }
+    if own_page {
+        lo = math.DVec2.new(1e300, 1e300)
+        hi = math.DVec2.new(-1e300, -1e300)
+        for s in shown { for p in s.ring { let b = grown(lo, hi, p); lo = b.0; hi = b.1 } }
+        for n in set.notes {
+            // A text without its size, which depends on the size of the drawing.
+            let ring = note_area(all, n)
+            if ring.len() == 0 && !n.is_beam() { ring.push(n.a()); if !n.is_text() { ring.push(n.b()) } }
+            for p in ring { let b = grown(lo, hi, p); lo = b.0; hi = b.1 }
+        }
+        // On the screen there is always room to draw, and the page does not jump with every new object.
+        if o.aspect > 0.0 || lo.x > hi.x { lo = lo.min(OWN_PAGE.scale(-0.5)); hi = hi.max(OWN_PAGE.scale(0.5)) }
+    }
+    let extent = (hi.x - lo.x).max(hi.y - lo.y).max(if own_page { OWN_PAGE.x } else { 1.0 })
+    let margin = extent * set.margin.clamp(0.0, 40.0) / 100.0
+    let rim = math.DVec2.new(margin, margin)
+    let clip_lo = lo.sub(rim)
+    let clip_hi = hi.add(rim)
+    // 1 up to a drawing of 1.2 m, and more for a larger one: names and lines keep a size that can be read.
+    let u = (extent / 1200.0).max(1.0)
+    let tag_font = TAG_FONT * u
+    let font = extent / 70.0
+    let stroke = extent / 900.0
+    let beams: Vec<(math.DVec2, math.DVec2, u64)> = []
+    for i in 0..rays.len() {
+        let r = rays[i]
+        if !r.open { beams.push((r.a, r.b, i)) } else if clip_line(r.a, r.b, clip_lo, clip_hi) is .Some(c) { beams.push((c.0, c.1, i)) }
+    }
+    let ratio = if set.ratio.is_finite() { set.ratio.clamp(1.0, 200.0) } else { 10.0 }
+    let strips: Vec<Strip> = []
+    let widest: f64 = 0.0
+    for b in beams {
+        let r = rays[b.2]
+        let page = r.a.distance(r.b).max(1e-9)
+        let z0 = r.a.distance(b.0) / page * r.long
+        let z1 = r.a.distance(b.1) / page * r.long
+        for z in [z0, z1] { let w = 2.0 * beam_radius(r.q_re, r.q_im, r.lm2, z); if w.is_finite() { widest = widest.max(w) } }
+        if set.wide {
+            let half: Vec<(f64, f64)> = [(h.0, (h.1 * ratio).max(0.8 * u)) for h in gaussian(r.q_re, r.q_im, r.lm2, z0, z1)]
+            let from: Option<u64> = if r.from is .Some(k) { beams.find_index { q => q.2 == k } } else { .None }
+            strips.push(Strip { a: b.0, b: b.1, half, from })
+        }
+    }
+    let edges = sides(strips)
+    // Beams drawn by hand: one that starts where another ends goes on from it.
+    let hand: Vec<Strip> = []
+    let hand_of: Vec<u64> = []
+    for i in 0..set.notes.len() {
+        if !set.notes[i].is_beam() { continue }
+        let s = hand_strip(set.notes[i])
+        s.half = [(h.0, h.1.max(0.8 * u)) for h in s.half]
+        hand.push(move s)
+        hand_of.push(i)
+    }
+    for i in 0..hand.len() { for j in 0..hand.len() { if j != i && hand[i].from.is_none() && hand[j].b.distance(hand[i].a) < 1e-3 { hand[i].from = .Some(j) } } }
+    let hand_edges = sides(hand)
+    // Names: the part's own text or its usual tag, where there is room or on the side that was chosen.
+    let items: Vec<Named> = []
+    let owners: Vec<u64> = []
+    if set.labels {
+        for k in 0..shown.len() {
+            let .Some(s) = shown.get_view(k) else { continue }
+            let .Some(p) = g.parts.get_view(s.part) else { continue }
+            let text = if s.edit.label == "" { p.tag.clone() } else { s.edit.label.clone() }
+            if p.optical && s.edit.label_place != .Hidden && text != "" { items.push(Named { axis: toward(p.angle), text: move text, ring: s.ring.clone() }); owners.push(k) }
+        }
+    }
+    let ways: Vec<(math.DVec2, math.DVec2, f64)> = []
+    if !set.wide { for b in beams { ways.push((b.0, b.1, 0.0)) } }
+    for s in strips { for k in 1..s.half.len() { ways.push((s.a.lerp(s.b, s.half[k - 1].0), s.a.lerp(s.b, s.half[k].0), s.half[k - 1].1.max(s.half[k].1))) } }
+    for s in hand { for k in 1..s.half.len() { ways.push((s.a.lerp(s.b, s.half[k - 1].0), s.a.lerp(s.b, s.half[k].0), s.half[k - 1].1.max(s.half[k].1))) } }
+    let tags = place_tags(items, [box_of(symbol_corners(all, n)) for n in set.notes if n.is_symbol()], ways, u)
+    let boxes: Vec<(math.DVec2, math.DVec2)> = []
+    for i in 0..tags.len() {
+        let .Some(s) = shown.get_view(owners[i]) else { continue }
+        let half = tag_size(items[i].text, tag_font).scale(0.5)
+        let b = box_of(s.ring)
+        let mid = b.0.add(b.1).scale(0.5)
+        let gap = half.add(math.DVec2.new(2.0 * u, 2.0 * u))
+        let at = match s.edit.label_place {
+            .Above => math.DVec2.new(mid.x, b.0.y - gap.y)
+            .Below => math.DVec2.new(mid.x, b.1.y + gap.y)
+            .Left => math.DVec2.new(b.0.x - gap.x, mid.y)
+            .Right => math.DVec2.new(b.1.x + gap.x, mid.y)
+            .Auto | .Hidden => tags[i]
+        }
+        tags[i] = at.add(math.DVec2.new(s.edit.label_dx, s.edit.label_dy))
+        boxes.push((tags[i].sub(half), tags[i].add(half)))
+        lo = lo.min(boxes[i].0)
+        hi = hi.max(boxes[i].1)
+    }
+    // Wide beams reach further than their middle. What lies beside the drawing does not make the page larger.
+    let inner_lo = clip_lo.add(rim)
+    let inner_hi = clip_hi.sub(rim)
+    for i in 0..strips.len() {
+        let d = strips[i].b.sub(strips[i].a).normalize_or_zero()
+        let n = math.DVec2.new(d.y.abs(), d.x.abs())
+        for h in strips[i].half {
+            let at = strips[i].a.lerp(strips[i].b, h.0)
+            if !rays[beams[i].2].open || (at.x >= inner_lo.x && at.y >= inner_lo.y && at.x <= inner_hi.x && at.y <= inner_hi.y) { lo = lo.min(at.sub(n.scale(h.1))); hi = hi.max(at.add(n.scale(h.1))) }
+        }
+    }
+    // Notes: the box of the text of each, and the box around it all.
+    let page = Page { auto_ratio: if widest > 0.0 { nice_length(extent * 0.03 / widest).clamp(1.0, 200.0) } else { 0.0 } }
+    for n in set.notes {
+        let text = note_text(all, n)
+        let label: Option<(math.DVec2, math.DVec2)> = .None
+        if text != "" {
+            let half = tag_size(text, note_font(all, n, tag_font)).scale(0.5)
+            let at = note_label_at(all, n, tag_font)
+            label = .Some((at.sub(half), at.add(half)))
+        }
+        let end = if n.is_text() { n.a() } else { n.b() }
+        let k = if n.is_box() || n.is_text() { u * n.width } else { tag_font * 0.5 }
+        let area = note_area(all, n)
+        let b = if area.len() > 0 { box_of(area) } else { (n.a().min(end).sub(math.DVec2.new(k, k)), n.a().max(end).add(math.DVec2.new(k, k))) }
+        if label is .Some(l) { b = (b.0.min(l.0), b.1.max(l.1)) }
+        lo = lo.min(b.0)
+        hi = hi.max(b.1)
+        page.notes.push(b)
+        page.note_labels.push(label)
+    }
+    // The wavelengths, each once by whole nanometres; the last beam of one gives its number.
+    let waves: Vec<(f64, f64)> = []
+    for nm in [rays[b.2].nm for b in beams] { keep_wave(mut waves, nm) }
+    for i in hand_of { keep_wave(mut waves, set.notes[i].wavelength) }
+    waves.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    // So nobody takes the drawing for true to scale.
+    let noted = strips.len() > 0 && ratio != 1.0
+    // While drawing without 3D parts, room for a first wavelength is there from the start.
+    let rows = (waves.len() + (if noted { 1 } else { 0 })).to_f64().max(if own_page && o.aspect > 0.0 { 1.0 } else { 0.0 })
+    let header = font * (3.5 + rows * 1.6)
+    let footer = font * 4.0
+    let fit_lo = math.DVec2.new(lo.x - margin, lo.y - margin - header)
+    let fit = math.DVec2.new(hi.x - lo.x + 2.0 * margin, hi.y - lo.y + 2.0 * margin + header + footer)
+    let area: Option<[f64; 4]> = if set.shown() is .Some(p) { p.area } else { .None }
+    if area is .Some(a) { fit_lo = math.DVec2.new(a[0], a[1]); fit = math.DVec2.new(a[2], a[3]) }
+    let print = if set.shown() is .Some(p) && p.scale > 0.0 { p.scale } else { 1.0 }
+    let size = if o.aspect > 0.0 { math.DVec2.new(fit.x.max(fit.y * o.aspect), fit.y.max(fit.x / o.aspect)) } else { fit }
+    let at = math.DVec2.new(fit_lo.x - (size.x - fit.x) / 2.0, fit_lo.y - (size.y - fit.y) / 2.0)
+    if o.view is .Some(v) { at = v.0; size = v.1 }
+    page.lo = at
+    page.size = size
+    page.fit_lo = fit_lo
+    page.fit_size = fit
+    // A page that lies on one table is table all over.
+    let on_table = false
+    let whole: Vec<math.DVec2> = [fit_lo, math.DVec2.new(fit_lo.x + fit.x, fit_lo.y), fit_lo.add(fit), math.DVec2.new(fit_lo.x, fit_lo.y + fit.y)]
+    if o.aspect > 0.0 { for r in outlines { if inside_convex(whole, r) { on_table = true } } }
+    let preview = o.aspect > 0.0 || o.view.is_some()
+    let digits: u64 = if preview { 3 } else { 0 }
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${if o.aspect > 0.0 { "${f3(at.x)} ${f3(at.y)} ${f3(size.x)} ${f3(size.y)}" } else { "${f1(at.x)} ${f1(at.y)} ${f1(size.x)} ${f1(size.y)}" }}\" width=\"${std.text.fmt_f64_fixed(size.x / print, digits)}mm\" height=\"${std.text.fmt_f64_fixed(size.y / print, digits)}mm\" font-family=\"Inter, 'Helvetica Neue', Arial, sans-serif\">\n"
+    s.push("<rect x=\"${f1(at.x)}\" y=\"${f1(at.y)}\" width=\"${f1(size.x)}\" height=\"${f1(size.y)}\" fill=\"${if on_table { pal.table } else { pal.background }}\"/>\n")
+    // Each symbol that is used once, and a stretched one once for each length.
+    let used: Vec<(str, u64, f64)> = []
+    if set.symbols { for q in shown { let .Some(p) = g.parts.get_view(q.part) else { continue }; let .Some(k) = p.symbol else { continue }; let id = symbol_id(all[k], p.length); if !used.any({ w => w.0 == id }) { used.push((move id, k, p.length)) } } }
+    for n in set.notes { if n.is_symbol() && symbol_at(all, n.symbol) is .Some(k) && !used.any({ w => w.0 == n.symbol }) { used.push((n.symbol.clone(), k, 0.0)) } }
+    let marks = Marks { ids: [w.0.clone() for w in used] }
+    if used.len() > 0 {
+        s.push("<defs>\n")
+        for w in used {
+            let plain = all[w.1].stretched(w.2)
+            if !all[w.1].glass { s.push("<g id=\"back-${w.0}\" stroke=\"none\">${silhouette(plain)}</g>\n") }
+            let inner = if set.theme == .BlackWhite { black_and_white(plain) } else { move plain }
+            s.push("<g id=\"sym-${w.0}\" fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\">$inner</g>\n")
+            marks.inner.push(move inner)
+        }
+        s.push("</defs>\n")
+    }
+    s.push("<g id=\"platforms\" fill=\"${pal.table}\" stroke=\"${pal.table_line}\" stroke-width=\"${f2(stroke * 2.0)}\">\n")
+    if !on_table { for r in outlines { s.push("<path d=\"${path_of(r)}\"/>\n") } }
+    s.push("</g>\n")
+    if set.holes && !o.quick && !own_page && g.holes.len() > 0 {
+        s.push("<path id=\"holes\" d=\"")
+        let r = g.hole_radius
+        let from = if preview { at } else { clip_lo }
+        let to = if preview { at.add(size) } else { clip_hi }
+        let round = " a ${f2(r)} ${f2(r)} 0 1 0 ${f2(2.0 * r)} 0 a ${f2(r)} ${f2(r)} 0 1 0 ${f2(-2.0 * r)} 0 "
+        for p in g.holes { if p.x >= from.x && p.y >= from.y && p.x <= to.x && p.y <= to.y { s.push("M ${f1(p.x - r)} ${f1(p.y)}$round") } }
+        s.push("\" fill=\"none\" stroke=\"${pal.hole}\" stroke-width=\"${f2(stroke)}\"/>\n")
+    }
+    let looks: Vec<(str, str)> = []
+    for k in 0..waves.len() { let l = beam_look(waves[k].1, k, set.theme); looks.push((hex(l.0), dash_of(l.1, u))) }
+    // What a beam drawn by hand looks like, by the number of its note.
+    let drawn_beam: Vec<str> = []
+    for k in 0..hand.len() {
+        let nm = set.notes[hand_of[k]].wavelength
+        let l = looks[waves.find_index({ w => w.0 == std.f64.round(nm) }) ?? 0]
+        drawn_beam.push(if hand_edges[k].0.len() > 0 { wide_beam(hand_edges[k], hex(beam_look(nm, 0, set.theme).0), l.1, u, set.theme, "") } else { "" })
+    }
+    s.push(note_group("notes-behind", true, all, set, marks, outlines, drawn_beam, hand_of, tag_font, u, pal))
+    // Beams pass behind the parts, but over what lies lower than they do.
+    for low in [true, false] {
+        if !low {
+            s.push("<g id=\"beams\" fill=\"none\" stroke-width=\"${f2(1.6 * u)}\" stroke-linecap=\"round\">\n")
+            for i in 0..beams.len() {
+                let nm = rays[beams[i].2].nm
+                let l = looks[waves.find_index({ w => w.0 == std.f64.round(nm) }) ?? 0]
+                let c = hex(beam_look(nm, 0, set.theme).0)
+                let faint = if o.dim_old && g.old.contains(rays[beams[i].2].laser) { " opacity=\"0.35\"" } else { "" }
+                // A beam straight up or down has no length on the page: it stays a dot.
+                if set.wide && edges[i].0.len() > 0 { s.push(wide_beam(edges[i], c, l.1, u, set.theme, faint)) } else { s.push("${line_tag(beams[i].0, beams[i].1)} stroke=\"$c\"${l.1}$faint/>\n") }
+            }
+            for k in 0..hand.len() { if !set.notes[hand_of[k]].behind { s.push(drawn_beam[k]) } }
+            s.push("</g>\n")
+            if set.arrows {
+                s.push("<g id=\"arrows\" stroke=\"none\">\n")
+                let runs: Vec<(math.DVec2, math.DVec2, f64)> = [(b.0, b.1, rays[b.2].nm) for b in beams]
+                for k in 0..hand.len() { runs.push((hand[k].a, hand[k].b, set.notes[hand_of[k]].wavelength)) }
+                for b in runs {
+                    if b.0.distance(b.1) <= 15.0 * u { continue }
+                    let d = b.1.sub(b.0).normalize_or_zero()
+                    let middle = b.0.add(b.1).scale(0.5)
+                    let back = middle.sub(d.scale(3.0 * u))
+                    let wing = perp(d).scale(2.4 * u)
+                    s.push("<path d=\"${path_of([middle.add(d.scale(3.0 * u)), back.add(wing), back.sub(wing)])}\" fill=\"${hex(beam_look(b.2, 0, set.theme).0)}\"/>\n")
+                }
+                s.push("</g>\n")
+            }
+        }
+        s.push("<g id=\"${if low { "low-parts" } else { "parts" }}\" fill=\"${pal.body}\" stroke=\"${pal.body_line}\" stroke-width=\"${f2(stroke)}\">\n")
+        for i in 0..shown.len() {
+            let .Some(p) = g.parts.get_view(shown[i].part) else { continue }
+            if drawn[i] && p.below_beams == low && !(set.symbols && p.symbol.is_some()) { s.push("<path d=\"${path_of(shown[i].ring)}\"/>\n") }
+        }
+        s.push("</g>\n")
+    }
+    if used.len() > 0 || set.notes.any({ n => n.is_symbol() }) {
+        s.push("<g id=\"symbols\" color=\"${pal.symbol}\">\n")
+        if set.symbols {
+            for q in shown {
+                let .Some(p) = g.parts.get_view(q.part) else { continue }
+                let .Some(k) = p.symbol else { continue }
+                s.push(marks.use_symbol(outlines, pal, u, symbol_id(all[k], p.length), all[k].glass, p.origin.add(math.DVec2.new(q.edit.dx, q.edit.dy)), lab_core.to_degrees(p.angle) + q.edit.rotation, q.edit.scale, q.edit.flip))
+            }
+        }
+        for n in set.notes { if n.is_symbol() && !n.behind { s.push(marks.free_symbol(all, outlines, pal, u, n)) } }
+        s.push("</g>\n")
+    }
+    let ink = rgb_of(pal.ink)
+    if tags.len() > 0 {
+        s.push("<g id=\"labels\" font-size=\"${f1(tag_font)}\" font-weight=\"600\" fill=\"${pal.ink}\" text-anchor=\"middle\" stroke=\"${pal.halo}\" stroke-width=\"${f2(2.4 * u)}\" stroke-linejoin=\"round\" paint-order=\"stroke\">\n")
+        for i in 0..tags.len() {
+            s.push("<text x=\"${f1(tags[i].x)}\" y=\"${f1(tags[i].y + tag_font * 0.35)}\">${escape(items[i].text)}</text>\n")
+            page.word(tags[i], tag_font, items[i].text, false, true, true, ink)
+        }
+        s.push("</g>\n")
+    }
+    s.push(note_group("notes", false, all, set, marks, outlines, drawn_beam, hand_of, tag_font, u, pal))
+    for i in 0..set.notes.len() {
+        let .Some(n) = set.notes.get_view(i) else { continue }
+        let text = note_text(all, n)
+        if text != "" { page.word(note_label_at(all, n, tag_font), note_font(all, n, tag_font), text, false, true, false, rgb_of(note_ink(n, pal.ink, set.theme))) }
+    }
+    // Title and wavelengths above the drawing, the scale bar below it.
+    s.push("<g id=\"legend\" font-size=\"${f1(font)}\" fill=\"${pal.ink}\">\n")
+    let top = fit_lo.y
+    s.push("<text x=\"${f1(lo.x)}\" y=\"${f1(top + font * 2.0)}\" font-size=\"${f1(font * 1.4)}\" font-weight=\"bold\">${escape(g.name)}</text>\n")
+    page.word(math.DVec2.new(lo.x, top + font * 2.0 - font * 1.4 * 0.35), font * 1.4, g.name, true, false, false, ink)
+    for k in 0..waves.len() {
+        let y = top + font * (3.8 + 1.6 * k.to_f64())
+        let text = "${std.text.fmt_f64_fixed(waves[k].1, 0)} nm"
+        s.push("${line_tag(math.DVec2.new(lo.x, y), math.DVec2.new(lo.x + font * 3.0, y))} stroke=\"${looks[k].0}\" stroke-width=\"${f2(stroke * 5.0)}\"${looks[k].1}/>\n")
+        s.push("<text x=\"${f1(lo.x + font * 4.0)}\" y=\"${f1(y + font * 0.35)}\">$text</text>\n")
+        page.word(math.DVec2.new(lo.x + font * 4.0, y), font, text, false, false, false, ink)
+    }
+    if noted {
+        let y = top + font * (3.8 + 1.6 * waves.len().to_f64())
+        let text = "Beam width ×${lab_core.format_decimal(ratio, 2)}"
+        s.push("<text id=\"beam-width\" x=\"${f1(lo.x)}\" y=\"${f1(y + font * 0.35)}\">$text</text>\n")
+        page.word(math.DVec2.new(lo.x, y), font, text, false, false, false, ink)
+    }
+    s.push("</g>\n")
+    let bar = nice_length((hi.x - lo.x).max(extent * 0.2) * 0.25)
+    let bar_text = "${std.text.fmt_f64_fixed(bar, 0)} mm"
+    let y = hi.y + margin + footer * 0.5
+    s.push("<g id=\"scale\" stroke=\"${pal.ink}\" stroke-width=\"${f2(stroke * 3.0)}\">${line_tag(math.DVec2.new(lo.x, y), math.DVec2.new(lo.x + bar, y))}/>")
+    for x in [lo.x, lo.x + bar] { s.push("${line_tag(math.DVec2.new(x, y - font * 0.6), math.DVec2.new(x, y + font * 0.6))}/>") }
+    s.push("<text x=\"${f1(lo.x + bar + font)}\" y=\"${f1(y + font * 0.35)}\" font-size=\"${f1(font)}\" stroke=\"none\" fill=\"${pal.ink}\">$bar_text</text></g>\n")
+    page.word(math.DVec2.new(lo.x + bar + font, y), font, bar_text, false, false, false, ink)
+    // On the screen: what of a wider canvas is on the page.
+    if area.is_some() && o.aspect > 0.0 { s.push("<rect id=\"page-area\" x=\"${f1(fit_lo.x)}\" y=\"${f1(fit_lo.y)}\" width=\"${f1(fit.x)}\" height=\"${f1(fit.y)}\" fill=\"none\" stroke=\"${pal.body_line}\" stroke-width=\"${f2(stroke)}\" stroke-dasharray=\"${f1(font * 0.5)} ${f1(font * 0.4)}\"/>\n") }
+    // What is not drawn cannot be clicked, but an optic under its mount can, by its name.
+    let frames = ""
+    for i in 0..shown.len() {
+        let .Some(p) = g.parts.get_view(shown[i].part) else { continue }
+        if !drawn[i] && !p.optical { continue }
+        if o.parts.contains(p.node) { frames.push(path_of(shown[i].ring)) }
+        let k = owners.find_index { w => w == i }
+        page.hits.push(Hit { node: p.node, ring: shown[i].ring.clone(), label: if k is .Some(j) { .Some(boxes[j]) } else { .None } })
+    }
+    if frames != "" { s.push("<path id=\"selection\" d=\"$frames\" fill=\"none\" stroke=\"#0a84ff\" stroke-width=\"${f2(stroke * 3.0)}\" stroke-dasharray=\"${f1(font * 0.5)} ${f1(font * 0.4)}\"/>\n") }
+    let framed: Vec<u64> = [i for i in o.notes if i < page.notes.len()]
+    if framed.len() > 0 {
+        let d = ""
+        for i in framed { let b = page.notes[i]; d.push(path_of([b.0, math.DVec2.new(b.1.x, b.0.y), b.1, math.DVec2.new(b.0.x, b.1.y)])) }
+        // As thin on a zoomed page as on the whole one.
+        let px = size.x / 1600.0
+        s.push("<path id=\"selected-notes\" d=\"$d\" fill=\"none\" stroke=\"#0a84ff\" stroke-width=\"${f3(1.5 * px)}\" stroke-dasharray=\"${f2(6.0 * px)} ${f2(4.0 * px)}\"/>\n")
+        if framed.len() == 1 && o.parts.len() == 0 {
+            for h in note_handles(set.notes[framed[0]]) { s.push("<rect class=\"handle\" x=\"${f2(h.0.x - 4.0 * px)}\" y=\"${f2(h.0.y - 4.0 * px)}\" width=\"${f2(8.0 * px)}\" height=\"${f2(8.0 * px)}\" fill=\"#ffffff\" stroke=\"#0a84ff\" stroke-width=\"${f3(1.5 * px)}\"/>\n") }
+        }
+    }
+    s.push("</svg>\n")
+    page.svg = move s
+    move page
+}
+
+/// The symbols that this drawing uses, each defined once: name and drawing.
+priv struct Marks { ids: Vec<str>, inner: Vec<str> = [] }
+
+/// Symbol colours are see-through: a housing gets the page behind it, not the beam.
+priv fn page_at(outlines: Vec<Vec<math.DVec2>>, pal: Palette, at: math.DVec2) -> str { for r in outlines { if in_convex(at, r) { return pal.table.clone() } }; pal.background.clone() }
+
+priv fn Marks.use_symbol(m: Marks, outlines: Vec<Vec<math.DVec2>>, pal: Palette, u: f64, id: str, glass: bool, at: math.DVec2, turn: f64, scale: f64, flip: bool) -> str {
+    let place = "transform=\"translate(${f2(at.x)} ${f2(at.y)}) rotate(${f2(turn)}) scale(${f4(scale)} ${f4(if flip { -scale } else { scale })})\""
+    let back = if glass { "" } else { "<use href=\"#back-$id\" $place fill=\"${page_at(outlines, pal, at)}\"/>\n" }
+    let thick = f3(0.8 * u / scale)
+    // A mirrored symbol does not mirror its words.
+    if flip && m.ids.find_index({ x => x == id }) is .Some(i) && spot(m.inner[i], WORDS).is_some() { return "$back<g $place fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"$thick\">${upright(m.inner[i], turn)}</g>\n" }
+    "$back<use href=\"#sym-$id\" $place stroke-width=\"$thick\"/>\n"
+}
+
+/// A symbol that stands on the page by itself. One from a newer version is a plain box.
+priv fn Marks.free_symbol(m: Marks, all: Vec<Symbol>, outlines: Vec<Vec<math.DVec2>>, pal: Palette, u: f64, n: lab_core.PageNote) -> str {
+    if symbol_at(all, n.symbol) is .Some(k) { return m.use_symbol(outlines, pal, u, n.symbol, all[k].glass, n.a(), n.rotation, n.size.max(1e-3), n.flip) }
+    "<path class=\"unknown\" d=\"${path_of(symbol_corners(all, n))}\" fill=\"${page_at(outlines, pal, n.a())}\" stroke=\"currentColor\" stroke-width=\"${f2(0.8 * u)}\"/>\n"
+}
+
+/// The notes before or behind the parts; behind them with their symbols and beams.
+priv fn note_group(id: str, behind: bool, all: Vec<Symbol>, set: lab_core.PageSettings, m: Marks, outlines: Vec<Vec<math.DVec2>>, beams: Vec<str>, beam_of: Vec<u64>, tag_font: f64, u: f64, pal: Palette) -> str {
+    let out = ""
+    for i in 0..set.notes.len() {
+        let .Some(n) = set.notes.get_view(i) else { continue }
+        if n.behind != behind { continue }
+        if behind && n.is_symbol() { out.push("<g color=\"${pal.symbol}\">${m.free_symbol(all, outlines, pal, u, n)}</g>\n") }
+        if behind && n.is_beam() && beam_of.find_index({ k => k == i }) is .Some(k) { out.push("<g fill=\"none\" stroke-linecap=\"round\">${beams[k]}</g>\n") }
+        let note = draw_note(all, n, tag_font, u, pal.ink, set.theme)
+        if note != "" { out.push("$note\n") }
+    }
+    if out == "" { "" } else { "<g id=\"$id\" text-anchor=\"middle\">\n$out</g>\n" }
+}
+
+priv fn keep_wave(mut waves: Vec<(f64, f64)>, nm: f64) {
+    let key = std.f64.round(nm)
+    if waves.find_index({ w => w.0 == key }) is .Some(i) { waves[i].1 = nm } else { waves.push((key, nm)) }
+}
+
+/// A beam as wide as it is: a tint between its two sides.
+priv fn wide_beam(e: (Vec<math.DVec2>, Vec<math.DVec2>), color: str, dash: str, u: f64, theme: lab_core.PageTheme, faint: str) -> str {
+    let ring = e.0.clone()
+    for k in 0..e.1.len() { ring.push(e.1[e.1.len() - 1 - k]) }
+    "<g$faint><path d=\"${line_path(ring)}Z\" fill=\"$color\" fill-opacity=\"${if theme == .BlackWhite { "0.08" } else { "0.28" }}\" stroke=\"none\"/><path d=\"${line_path(e.0)} ${line_path(e.1)}\" stroke=\"$color\" stroke-width=\"${f2(0.6 * u)}\"$dash/></g>\n"
+}
+
+priv fn symbol_id(s: Symbol, length: f64) -> str { if s.length > 0.0 && length > 0.0 { "${s.id}-${f1(length)}" } else { s.id.clone() } }
+
+fn Page.word(mut p: Page, at: math.DVec2, size: f64, text: str, bold: bool, middle: bool, halo: bool, ink: Rgb) {
+    p.words.push(Word { at, size, bold, middle, halo, ink, text: p.texts.len() })
+    p.texts.push(text.clone())
+}
+
+/// The part drawn at a point of the page: the highest one, or the one whose name is there.
+pub fn Page.part_at(p: Page, at: math.DVec2) -> Option<u64> {
+    for h in p.hits { if h.label is .Some(b) && at.x >= b.0.x && at.y >= b.0.y && at.x <= b.1.x && at.y <= b.1.y { return .Some(h.node) } }
+    let found: Option<u64> = .None
+    for h in p.hits { if in_convex(at, h.ring) { found = .Some(h.node) } }
+    found
+}
+
+/// The page of a project in one go, as it is saved.
+pub fn page(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, set: lab_core.PageSettings, o: PageOptions) -> Page {
+    let all = symbols()
+    diagram(d, parts, t, all).render(all, set, o)
+}
+
+/// The top view of a project as an SVG file.
+pub fn top_view_svg(d: lab_core.Document, parts: lab_core.Parts, t: lab_optics.Trace, set: lab_core.PageSettings) -> str { page(d, parts, t, set, PageOptions {}).svg.clone() }

@@ -1,0 +1,274 @@
+/// The panels around the picture: which side holds each tab, in what order and how large. The 3D Layout and the 2D
+/// Diagram each have their own arrangement, which is kept in the user's data folder.
+namespace lab_app
+
+/// Left, bottom and right: the tabs, the one in front ("" for none), and the size.
+pub struct DockSet { tabs: Vec<Vec<str>>, front: Vec<str>, size: Vec<f32> }
+
+/// A tab that is dragged, and where the pointer is.
+pub struct TabDrag { id: str, x: f32, y: f32 }
+
+const LEFT: u64 = 0
+const BOTTOM: u64 = 1
+const RIGHT: u64 = 2
+
+priv fn listed(all: [str]) -> Vec<str> { [n.clone() for n in all] }
+
+/// The arrangement of a new installation, for 3D and for 2D.
+pub fn usual_docks() -> Vec<DockSet> {
+    [
+        DockSet { tabs: [listed(["scene", "library"]), listed(["profile", "problems", "parts", "compare"]), listed(["properties"])], front: listed(["scene", "profile", "properties"]), size: [LEFT_W, DOCK_H, RIGHT_W] }
+        DockSet { tabs: [listed(["symbols", "layers", "pages"]), [], listed(["diagram", "check"])], front: listed(["symbols", "", "diagram"]), size: [LEFT_2D_W, DOCK_H, RIGHT_W] }
+    ]
+}
+
+/// Every side shows a tab that it has: the one that was in front, else its first.
+priv fn DockSet.tidy(mut d: DockSet) { for i in 0..3 { if !d.tabs[i].contains(d.front[i]) { d.front[i] = if d.tabs[i].len() > 0 { d.tabs[i][0].clone() } else { "" } } } }
+
+/// The side that holds a tab; 3 for none.
+priv fn DockSet.side(d: DockSet, id: str) -> u64 { for i in 0..3 { if d.tabs[i].contains(id) { return i } }; 3 }
+
+/// Puts a tab on a side, in the place of the tab `target` (at the end without one), and in front.
+pub fn DockSet.put(mut d: DockSet, id: str, side: u64, target: str) {
+    if side > 2 || d.side(id) > 2 { return }
+    let at = d.tabs[side].find_index({ t => t == target })
+    for i in 0..3 { d.tabs[i].retain({ t => t != id }) }
+    let n = d.tabs[side].len()
+    let to = if at is .Some(k) && k < n { k } else { n }
+    let _ = try d.tabs[side].insert(to, id.clone())
+    d.front[side] = id.clone()
+    d.tidy()
+}
+
+/// The saved arrangement over the usual one: tabs that this version does not know are left out, and new ones get
+/// their usual place.
+pub fn merged(usual: DockSet, tabs: Vec<Vec<str>>, size: Vec<f64>) -> DockSet {
+    let out = DockSet { tabs: usual.tabs.clone(), front: usual.front.clone(), size: usual.size.clone() }
+    if tabs.any({ t => t.len() > 0 }) {
+        let new: Vec<Vec<str>> = [[], [], []]
+        for i in 0..least(tabs.len(), 3) { for id in tabs[i] { if usual.side(id) < 3 && !new.any({ t => t.contains(id) }) { new[i].push(id.clone()) } } }
+        for i in 0..3 { for id in usual.tabs[i] { if !new.any({ t => t.contains(id) }) { new[i].push(id.clone()) } } }
+        out.tabs = move new
+        out.tidy()
+    }
+    for i in 0..least(size.len(), 3) { if size[i].is_finite() && size[i] > 0.0 { out.size[i] = size[i].to_f32() } }
+    move out
+}
+
+pub fn docks_json(all: Vec<DockSet>) -> str {
+    let sets: Vec<str> = []
+    for d in all {
+        let sides: Vec<str> = ["[${std.text.join([lab_core.json_text(t) for t in s], ",")}]" for s in d.tabs]
+        sets.push("{\"tabs\":[${std.text.join(sides, ",")}],\"sizes\":[${d.size[0]},${d.size[1]},${d.size[2]}]}")
+    }
+    "{\"panels\":[${std.text.join(sets, ",")}]}\n"
+}
+
+/// Reads the arrangement. A damaged file gives the usual one.
+pub fn docks_from_json(text: str) -> Vec<DockSet> {
+    let out = usual_docks()
+    let .Ok(v) = (try std.json.decode<std.json.Value>(text)) else { return move out }
+    let .Some(list) = v.get_view("panels") else { return move out }
+    for k in 0..least(list.len(), 2) {
+        let .Some(p) = list.at_view(k) else { continue }
+        let tabs: Vec<Vec<str>> = []
+        if p.get_view("tabs") is .Some(t) { for i in 0..t.len() { let side: Vec<str> = []; if t.at_view(i) is .Some(s) { for j in 0..s.len() { if s.at_view(j) is .Some(x) && x.as_str() is .Some(name) { side.push(name.clone()) } } }; tabs.push(move side) } }
+        let size: Vec<f64> = []
+        if p.get_view("sizes") is .Some(t) { for i in 0..t.len() { size.push(if t.at_view(i) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }) } }
+        out[k] = merged(out[k], tabs, size)
+    }
+    move out
+}
+
+/// The arrangement of the workspace that is shown.
+pub fn State.dock_ix(s: State) -> u64 { if s.shown == .Space { 0 } else { 1 } }
+
+/// The side on which a tab can be seen now: 0 left, 1 bottom, 2 right, 3 none.
+pub fn State.side_of(s: State, id: str) -> u64 {
+    if s.focus { return 3 }
+    let d = s.docks[s.dock_ix()].front.view_of()
+    if d[0] == id { 0 } else if d[2] == id { 2 } else if d[1] == id && s.dock_open { 1 } else { 3 }
+}
+pub fn State.in_front(s: State, id: str) -> bool { s.side_of(id) < 3 }
+
+/// The room of a tab under its row of titles.
+pub fn State.pane_size(s: State, id: str) -> (f32, f32) {
+    let a = s.areas()
+    match s.side_of(id) { 0 => (a.left, a.bottom - a.top - TABS_ROW_H), 1 => (a.wide, a.dock - TABS_ROW_H), 2 => (a.right, a.bottom - a.top - TABS_ROW_H), _ => (0.0, 0.0) }
+}
+
+/// Brings a tab to the front, wherever it is, in its own workspace.
+pub fn show_tab(mut s: State, id: str) {
+    for k in 0..2 {
+        let side = s.docks[k].side(id)
+        if side > 2 { continue }
+        s.docks[k].front[side] = id.clone()
+        if side == BOTTOM { s.dock_open = true }
+        show(mut s, if k == 0 { .Space } else { .Diagram })
+        s.repage()
+    }
+}
+
+/// Moves a tab to another side or place, and keeps that.
+pub fn move_tab(mut s: State, id: str, side: u64, target: str) {
+    let k = s.dock_ix()
+    // A closed bottom panel opens for its new tab.
+    if side == BOTTOM { s.dock_open = true }
+    s.docks[k].put(id, side, target)
+    s.docks_changed = true
+    s.repage()
+}
+
+/// The side in which a tab is dropped at a place of the window; 3 for none. An empty side still takes tabs at the
+/// edge of the window.
+pub fn State.drop_side(s: State, x: f32, y: f32) -> u64 {
+    let a = s.areas()
+    if y < a.top || y > a.bottom { 3 } else if x < a.left.max(90.0) { LEFT } else if x > s.window_w - a.right.max(90.0) { RIGHT } else if y > a.bottom - a.dock.max(160.0) { BOTTOM } else { 3 }
+}
+
+/// Gives a side another size, by the place of its edge in the window.
+pub fn State.size_side(mut s: State, side: u64, x: f32, y: f32) {
+    let most = ((s.window_w - 360.0) / 2.0).max(180.0)
+    let k = s.dock_ix()
+    let a = s.areas()
+    s.docks[k].size[side] = match side {
+        LEFT => x.clamp(180.0, most)
+        RIGHT => (s.window_w - x).clamp(180.0, most)
+        _ => (a.bottom - y).clamp(120.0, (a.bottom - a.top - BAR_H - 120.0).max(120.0))
+    }
+    s.docks_changed = true
+}
+
+/// What stands on a tab.
+pub fn State.tab_title(s: State, id: str) -> str {
+    match id {
+        "scene" => "Scene", "library" => "Library", "profile" => "Beam profile", "parts" => "Parts list", "compare" => "Compare"
+        "problems" => "Problems (${s.issues.len()})"
+        "symbols" => "Symbols", "layers" => "Layers", "pages" => "Pages"
+        "check" => "Check (${s.page_issues.len()})"
+        _ => "Properties"
+    }
+}
+
+/// Reads and writes the arrangement, the user's own file.
+fn docks_file(s: State) -> str { s.folders.settings_file("panels.json") }
+pub fn State.read_docks(mut s: State) needs { std.sys.Fs } { let f = docks_file(s); if f != "" && (try std.sys.Fs.read_text(f)).ok() is .Some(text) { s.docks = docks_from_json(text) } }
+pub fn State.write_docks(mut s: State) needs { std.sys.Fs } {
+    s.docks_changed = false
+    let f = docks_file(s)
+    if f == "" { return }
+    try { lab_catalog.put_file(f, std.bytes.of_str(docks_json(s.docks)))? } catch { lab_catalog.StoreError { text } => s.trouble("Panels not saved: $text") }
+}
+
+// ---- drawing ----
+
+/// One side with its tabs and the pane in front.
+pub fn dock_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, place: lab_widgets.Place, w: f32, h: f32) {
+    let side: u64 = match place { .Left => LEFT, .Bottom => BOTTOM, .Right => RIGHT }
+    let name = match place { .Left => "left", .Bottom => "bottom", .Right => "right" }
+    let now = s.docks[s.dock_ix()].front[side].clone()
+    v.stack(name, ui.Box { style: v.style(ui.Style { bg: .Some(t.dock), clip_children: true }), w: .Fixed(w), h: if place == .Bottom { .Fixed(h) } else { .Fill } }) { mut v =>
+        v.col("panel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            tab_row(s, mut v, t, side, now, place)
+            pane(s, mut v, t, now, w, h - TABS_ROW_H)
+        }
+        match place {
+            .Left => v.row("edge place", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => pull_edge(mut v, "left edge", t, .Left) }
+            .Bottom => pull_edge(mut v, "bottom edge", t, .Bottom)
+            .Right => pull_edge(mut v, "right edge", t, .Right)
+        }
+    }
+}
+
+/// What a tab shows, in a room of `w` by `h`.
+priv fn pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, id: str, w: f32, h: f32) {
+    match id {
+        "profile" => profile_pane(s, mut v, t, w, h)
+        "problems" => problems_pane(s, mut v, t, w, h)
+        "parts" => parts_pane(s, mut v, t, w, h)
+        "compare" => compare_panel(s, mut v, t, w, h)
+        "properties" => properties_pane(s, mut v, t, w)
+        "diagram" => page_properties(s, mut v, t, w)
+        "check" => check_pane(s, mut v, t, w)
+        "" => {}
+        _ => {
+            let room = w - 16.0
+            v.col(s.tab_title(id), ui.Box { w: .Fixed(w - 3.0), h: .Fill, pad: ui.Insets { left: 8.0, top: 8.0, right: 5.0 } }) { mut v =>
+                match id {
+                    "scene" => scene_pane(s, mut v, t, room, h - 8.0)
+                    "library" => library_pane(s, mut v, t, room, h - 8.0 - 28.0 - 12.0 - 18.0)
+                    "symbols" => symbols_pane(s, mut v, t, room)
+                    "layers" => layers_pane(s, mut v, t, room)
+                    _ => pages_pane(s, mut v, t, room)
+                }
+            }
+        }
+    }
+}
+
+/// The tabs of a side. A tab can be dragged to another place or side; the right button offers the same.
+priv fn tab_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, side: u64, now: str, place: lab_widgets.Place) {
+    let ids = s.docks[s.dock_ix()].tabs[side].view_of()
+    v.col("tabs", ui.Box { h: .Fixed(TABS_ROW_H), style: v.style(ui.Style { bg: .Some(t.dock), clip_children: true }) }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(TABS_ROW_H - 1.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            for i in 0..ids.len() {
+                let id = ids[i].clone()
+                let title = s.tab_title(id)
+                let on = id == now
+                let font = ui.Font.sized(13.0, if on { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR })
+                let drawn = if s.tab_drag is .Some(d) { d.id == id } else { false }
+                let under = s.tab_drag.is_some() && !drawn && s.tab_over == id
+                let ink = if on { t.text } else { t.soft }
+                v.col(id, ui.Box { w: .Fixed(std.f32.ceil(v.measure_text(title, font)) + 20.0), h: .Fill, style: v.style(ui.Style { bg: .Some(if under { t.accent_soft } else { lab_widgets.clear() }) }) }) { mut v =>
+                    v.row("words", ui.Box { h: .Fixed(TABS_ROW_H - 3.0), align: .Center, justify: .Center, pad: ui.Insets { top: 3.0 } }) { mut v =>
+                        let st = v.style(ui.Style { color: .Some(if drawn { ink.scale_alpha(0.45) } else { ink }), hover_color: .Some(t.text), font })
+                        v.text("label", title, st)
+                    }
+                    v.rect("line", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if on { t.accent } else { lab_widgets.clear() }) }) })
+                }
+                v.describe_label(title)
+                if on { v.describe(ui.SELECTED, "") }
+                v.on_click(.Turn { place, tab: i })
+                v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button, clicks: _ } && button == .Right { .Send(.TabMenu { id: id.clone(), x: e.x + e.rect.x, y: e.y + e.rect.y }) } else { .Pass } }
+                v.on_drag { ev =>
+                    let far = ev.dx.abs() > 6.0 || ev.dy.abs() > 6.0
+                    match ev.kind {
+                        .Move => if drawn || far { .Some(.TabPull { id: id.clone(), x: ev.x, y: ev.y }) } else { .None }
+                        .End => if drawn { .Some(.TabDrop { x: ev.x, y: ev.y }) } else { .Some(.Turn { place, tab: i }) }
+                        .Cancel => .Some(.TabDrop { x: -1.0, y: -1.0 })
+                        _ => .None
+                    }
+                }
+            }
+            if place == .Bottom {
+                v.spacer("free", .Fill, .Fixed(1.0))
+                v.row("close", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { top: 1.0 } }) { mut v => lab_widgets.round_button(mut v, "x", "x", "Close the bottom panel", t, 24.0, 14.0, true, .Run("view.bottom_dock")) }
+            }
+        }
+        lab_widgets.line_h(mut v, "under", t)
+    }
+}
+
+/// The tab at a place of the window, by the widths of the words; "" for none.
+fn State.tab_at(mut s: State, x: f32, y: f32) -> str {
+    let a = s.areas()
+    let k = s.dock_ix()
+    for side in 0..3 {
+        let left = match side { LEFT => 0.0, BOTTOM => a.left, _ => s.window_w - a.right }
+        let wide = match side { LEFT => a.left, BOTTOM => a.wide, _ => a.right }
+        let top = if side == BOTTOM { a.bottom - a.dock } else { a.top }
+        if x < left || x >= left + wide || y < top || y >= top + TABS_ROW_H { continue }
+        let at = left + 6.0
+        for id in s.docks[k].tabs[side].clone() {
+            let w = std.f64.ceil(s.letters.width(s.tab_title(id), 13.0, if s.docks[k].front[side] == id { 600 } else { 400 })).to_f32() + 20.0
+            if x >= at && x < at + w { return id.clone() }
+            at += w
+        }
+    }
+    ""
+}
+
+/// The edge of one of the three panels.
+priv fn pull_edge(mut v: ui.View<Msg>, key: str, t: lab_widgets.Look, place: lab_widgets.Place) {
+    lab_widgets.edge(mut v, key, t, place) { e => match e { .Pull { x, y } => .Size { place, x, y }, .Reset => .Unsize(place), .Over(on) => .Edge(if !on { 0 } else if place == .Bottom { 2 } else { 1 }) } }
+}

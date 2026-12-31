@@ -1,0 +1,67 @@
+/// Split view: the room in 3D on the left and from straight above on the right. The pointer works in the
+/// half it is in, so `camera` is always the camera of that half and `other` that of the other half.
+namespace lab_app
+
+/// Whether the picture shows two halves now.
+pub fn State.halves(s: State) -> bool { s.split && s.shown == .Space }
+
+/// The camera of a half: 0 on the left, 1 on the right.
+pub fn State.camera_of(s: State, half: u64) -> lab_render.Camera { if half == s.half { s.camera } else { s.other } }
+
+/// Where a half begins, in points from the left edge of the picture.
+pub fn State.half_x(s: State, half: u64) -> f64 { if half == 1 && s.halves() { s.picture_place().2.to_f64() / 2.0 } else { 0.0 } }
+
+/// The half under a place of the picture.
+pub fn State.half_at(s: State, x: f64) -> u64 { if s.halves() && x >= s.half_x(1) { 1 } else { 0 } }
+
+/// The pointer goes to a half.
+pub fn State.enter(mut s: State, half: u64) {
+    if half == s.half { return }
+    let c = s.camera
+    s.camera = s.other
+    s.other = c
+    s.half = half
+    s.handle = .None
+}
+
+/// A place of the picture in the half that the pointer is in. While something is held the half stays.
+pub fn State.inside(mut s: State, x: f64) -> f64 {
+    if s.grip.is_none() { let h = s.half_at(x); s.enter(h) }
+    x - s.half_x(s.half)
+}
+
+/// The sine of half the view angle of a picture so many times wider than it is high.
+priv fn half_sine(aspect: f64) -> f64 { std.f64.sin_cos(std.f64.atan2(aspect.min(1.0) * 0.3093362496096232, 1.0)).0 }
+
+/// Shows the two halves, or only one: the left in 3D, or the right from above.
+pub fn split_view(mut s: State, on: bool, flat: bool) {
+    show(mut s, .Space)
+    if on {
+        if s.split { return }
+        let p = s.size()
+        let from = s.camera
+        let above = lab_render.Camera.top_view()
+        // The view was made for the full width; the right half has only half of it.
+        let far = half_sine(p.width / p.height) / half_sine(p.width / p.height / 2.0)
+        s.other = lab_render.Camera { target: from.target, distance: from.distance * far, turn: above.turn, tilt: above.tilt, flat: true }
+        if from.flat { let h = lab_render.Camera.orbit_view(); s.camera = lab_render.Camera { target: from.target, distance: from.distance, turn: h.turn, tilt: h.tilt } }
+        s.half = 0
+        s.split = true
+    } else if s.split {
+        s.enter(if flat { 1 } else { 0 })
+        s.split = false
+        s.half = 0
+    }
+    s.handle = .None
+}
+
+/// Both halves in one picture, `wide` by `high` pixels.
+pub fn join_halves(left: [u8], right: [u8], wide: u64, high: u64, mut out: Vec<u8>) {
+    let a = 4 * (wide / 2)
+    let b = 4 * wide - a
+    out.clear()
+    for y in 0..high {
+        out.push_bytes(left[y * a..(y + 1) * a])
+        out.push_bytes(right[y * b..(y + 1) * b])
+    }
+}

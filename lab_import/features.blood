@@ -1,0 +1,471 @@
+/// Flat faces, holes and shafts that are found in the triangles of a part, for snapping and mating.
+/// LabSetup's rules (features.rs, fit.rs and snaps.rs).
+namespace lab_import
+
+/// Faces within 2 degrees and 0.05 mm of a plane belong to it.
+const LEVEL: f64 = 0.999390827
+const LEVEL_GAP: f64 = 0.05
+/// Neighbours that turn by less than 40 degrees are one round surface; the edges of a box are not.
+const ROUND: f64 = 0.766044443
+const LEAST_PLANE: f64 = 25.0
+const MOST_PLANES: u64 = 12
+
+/// A mesh with shared corners, and what is next to what.
+pub struct Relief {
+    net: lab_geom.Net
+    ways: Vec<math.DVec3> = []
+    areas: Vec<f64> = []
+    /// Every edge with its faces, in order.
+    edges: Vec<(u64, u32)> = []
+    /// The faces next to each face.
+    near: Vec<Vec<u32>> = []
+    /// Edges that turn by more than 30 degrees or have one face, and the ends of them at each corner.
+    sharp: Vec<(u32, u32)> = []
+    links: Vec<Vec<u32>> = []
+}
+
+/// Prepares a mesh for the searches below. Worth keeping when a part is asked more than once.
+pub fn relief(mesh: lab_geom.Mesh) -> Relief {
+    let n = lab_geom.weld(mesh)
+    let r = Relief { net: lab_geom.Net { points: move n.points } }
+    let whole = lab_geom.Net { points: r.net.points.clone(), corners: move n.corners }
+    for f in 0..whole.count() {
+        let c = whole.cross(f)
+        let area = c.length() / 2.0
+        if area < 1e-9 { continue }
+        for k in 0..3u64 { r.net.corners.push(whole.corners[3 * f + k]) }
+        r.ways.push(c.scale(0.5 / area))
+        r.areas.push(area)
+    }
+    r.edges = r.net.edges()
+    for f in r.areas { r.near.push([]) }
+    for p in r.net.points { r.links.push([]) }
+    let i: u64 = 0
+    while i < r.edges.len() {
+        let j = i + 1
+        while j < r.edges.len() && r.edges[j].0 == r.edges[i].0 { j += 1 }
+        for a in i..j { for b in i..j { if a != b { r.near[r.edges[a].1.to_u64()].push(r.edges[b].1) } } }
+        if j - i != 2 || r.ways[r.edges[i].1.to_u64()].dot(r.ways[r.edges[i + 1].1.to_u64()]) < lab_geom.CREASE {
+            let a = r.edges[i].0 >> 32
+            let b = r.edges[i].0 & 4294967295
+            r.sharp.push((a.to_u32(), b.to_u32()))
+            r.links[a].push(b.to_u32())
+            r.links[b].push(a.to_u32())
+        }
+        i = j
+    }
+    move r
+}
+
+@inline
+fn Relief.at(r: Relief, f: u64, k: u64) -> math.DVec3 { r.net.points[r.net.corners[3 * f + k].to_u64()] }
+fn Relief.middle(r: Relief, f: u64) -> math.DVec3 { r.at(f, 0).add(r.at(f, 1)).add(r.at(f, 2)).scale(1.0 / 3.0) }
+
+/// The face that a click hit: on its plane, inside it and facing the same way, or else the nearest one.
+fn Relief.under(r: Relief, point: math.DVec3, normal: math.DVec3) -> Option<u64> {
+    let any = normal.length_sq() < 0.5
+    let best: Option<u64> = .None
+    let far: f64 = 1e300
+    for f in 0..r.areas.len() {
+        let n = r.ways[f]
+        if !any && n.dot(normal) <= 0.5 { continue }
+        if point.sub(r.at(f, 0)).dot(n).abs() < 0.1 {
+            let inside = true
+            for k in 0..3u64 { let a = r.at(f, k); if r.at(f, (k + 1) % 3).sub(a).cross(point.sub(a)).dot(n) <= -1e-6 { inside = false } }
+            if inside { return .Some(f) }
+        }
+        let d = r.middle(f).distance(point)
+        if d < far { far = d; best = .Some(f) }
+    }
+    best
+}
+
+/// The faces that hang together with a face without a turn of 40 degrees.
+priv fn Relief.round(r: Relief, seed: u64, mut done: Vec<bool>) -> Vec<u32> {
+    let out: Vec<u32> = [seed.to_u32()]
+    done[seed] = true
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i].to_u64()
+        i += 1
+        for u in r.near[t] { if !done[u.to_u64()] && r.ways[t].dot(r.ways[u.to_u64()]) > ROUND { done[u.to_u64()] = true; out.push(u) } }
+    }
+    move out
+}
+
+/// The faces around a face that lie in its plane.
+priv fn Relief.level(r: Relief, seed: u64, mut done: Vec<bool>) -> Vec<u32> {
+    let n = r.ways[seed]
+    let d = r.at(seed, 0).dot(n)
+    let out: Vec<u32> = [seed.to_u32()]
+    done[seed] = true
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i].to_u64()
+        i += 1
+        for u in r.near[t] {
+            let k = u.to_u64()
+            if done[k] || r.ways[k].dot(n) <= LEVEL { continue }
+            if (r.at(k, 0).dot(n) - d).abs() < LEVEL_GAP && (r.at(k, 1).dot(n) - d).abs() < LEVEL_GAP && (r.at(k, 2).dot(n) - d).abs() < LEVEL_GAP { done[k] = true; out.push(u) }
+        }
+    }
+    move out
+}
+
+/// The middle of some faces, their direction and their area.
+priv fn Relief.plane(r: Relief, faces: [u32]) -> (math.DVec3, math.DVec3, f64) {
+    let area: f64 = 0.0
+    let mid = math.DVec3.ZERO
+    let way = math.DVec3.ZERO
+    for f in faces {
+        let k = f.to_u64()
+        area += r.areas[k]
+        mid = mid.add(r.middle(k).scale(r.areas[k]))
+        way = way.add(r.ways[k].scale(r.areas[k]))
+    }
+    (mid.scale(1.0 / area), way.normalize_or_zero(), area)
+}
+
+/// How directions are spread: the sum of n times n, with weights.
+@derive(Copy)
+priv struct Spread { xx: f64 = 0.0, xy: f64 = 0.0, xz: f64 = 0.0, yy: f64 = 0.0, yz: f64 = 0.0, zz: f64 = 0.0 }
+
+priv fn Spread.add(mut s: Spread, n: math.DVec3, w: f64) {
+    s.xx += w * n.x * n.x
+    s.xy += w * n.x * n.y
+    s.xz += w * n.x * n.z
+    s.yy += w * n.y * n.y
+    s.yz += w * n.y * n.z
+    s.zz += w * n.z * n.z
+}
+priv fn Spread.of(s: Spread, v: math.DVec3) -> math.DVec3 { math.DVec3.new(s.xx * v.x + s.xy * v.y + s.xz * v.z, s.xy * v.x + s.yy * v.y + s.yz * v.z, s.xz * v.x + s.yz * v.y + s.zz * v.z) }
+priv fn Spread.total(s: Spread) -> f64 { s.xx + s.yy + s.zz }
+
+/// The direction that the directions spread along least: the axis when they are the walls of a cylinder.
+priv fn Spread.least(s: Spread, from: math.DVec3) -> math.DVec3 {
+    let v = from.normalize_or_zero()
+    if v.length_sq() < 0.5 { v = math.DVec3.Z }
+    for i in 0..100u64 {
+        let w = v.scale(s.total()).sub(s.of(v))
+        if w.length_sq() < 1e-30 { break }
+        v = w.normalize_or_zero()
+    }
+    v
+}
+
+/// Two directions across `n`.
+fn across(n: math.DVec3) -> (math.DVec3, math.DVec3) {
+    let u = n.cross(if n.x.abs() < 0.9 { math.DVec3.X } else { math.DVec3.Y }).normalize_or_zero()
+    (u, n.cross(u))
+}
+
+/// The circle that fits some points best: middle and radius.
+priv fn circle_of(p: [(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if p.len() < 3 { return .None }
+    // Around the mean the sums stay small.
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    for q in p { mx += q.0; my += q.1 }
+    mx /= p.len().to_f64()
+    my /= p.len().to_f64()
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let yy: f64 = 0.0
+    let xr: f64 = 0.0
+    let yr: f64 = 0.0
+    let rr: f64 = 0.0
+    for q in p {
+        let x = q.0 - mx
+        let y = q.1 - my
+        let r = x * x + y * y
+        xx += x * x
+        xy += x * y
+        yy += y * y
+        xr += x * r
+        yr += y * r
+        rr += r
+    }
+    let det = xx * yy - xy * xy
+    if det.abs() < 1e-12 * (xx + yy) * (xx + yy) || det == 0.0 { return .None }
+    let cx = (xr * yy - yr * xy) / (2.0 * det)
+    let cy = (yr * xx - xr * xy) / (2.0 * det)
+    .Some((cx + mx, cy + my, (cx * cx + cy * cy + rr / p.len().to_f64()).sqrt()))
+}
+priv fn gap(a: (f64, f64), x: f64, y: f64) -> f64 { ((a.0 - x) * (a.0 - x) + (a.1 - y) * (a.1 - y)).sqrt() }
+
+/// The cylinder that some faces are the wall of; nothing when they are flat or not round.
+priv fn Relief.cylinder(r: Relief, faces: [u32]) -> Option<lab_core.Feature> {
+    if faces.len() < 3 { return .None }
+    let s = Spread {}
+    for f in faces { s.add(r.ways[f.to_u64()], r.areas[f.to_u64()]) }
+    let a = s.least(math.DVec3.new(0.3, 0.5, 0.8))
+    let uv = across(a)
+    let p = s.of(uv.0).dot(uv.0)
+    let q = s.of(uv.0).dot(uv.1)
+    let t = s.of(uv.1).dot(uv.1)
+    // The walls stand along the axis and go round it by about 50 degrees at least.
+    let least = (p + t) / 2.0 - ((p - t) * (p - t) / 4.0 + q * q).sqrt()
+    if s.of(a).dot(a) > 0.02 * s.total() || least < 0.05 * s.total() { return .None }
+    let flat: Vec<(f64, f64)> = []
+    let lo: f64 = 1e300
+    let hi: f64 = -1e300
+    for f in faces { for k in 0..3u64 { let c = r.at(f.to_u64(), k); flat.push((c.dot(uv.0), c.dot(uv.1))); lo = lo.min(c.dot(a)); hi = hi.max(c.dot(a)) } }
+    let .Some(c) = circle_of(flat) else { return .None }
+    let off: f64 = 0.0
+    for x in flat { let g = gap(x, c.0, c.1) - c.2; off += g * g }
+    if !(c.2 >= 0.5 && c.2 <= 30.0) || (off / flat.len().to_f64()).sqrt() > 0.05 * c.2 + 0.05 { return .None }
+    // The walls of a hole face its axis.
+    let facing: f64 = 0.0
+    for f in faces {
+        let k = f.to_u64()
+        let m = r.middle(k)
+        facing += r.areas[k] * (if (c.0 - m.dot(uv.0)) * r.ways[k].dot(uv.0) + (c.1 - m.dot(uv.1)) * r.ways[k].dot(uv.1) >= 0.0 { 1.0 } else { -1.0 })
+    }
+    let hole = facing > 0.0
+    let centre = uv.0.scale(c.0).add(uv.1.scale(c.1))
+    // An end is closed when a face lies across the axis in its middle.
+    let shut = [false, false]
+    for f in 0..r.areas.len() {
+        if r.ways[f].dot(a).abs() <= 0.9 { continue }
+        let m = r.middle(f)
+        let h = m.dot(a)
+        if gap((m.dot(uv.0), m.dot(uv.1)), c.0, c.1) >= 0.8 * c.2 { continue }
+        if (h - lo).abs() < 0.3 { shut[0] = true }
+        if (h - hi).abs() < 0.3 { shut[1] = true }
+    }
+    // A hole opens at its open end, and a shaft ends at its closed one. Else the end that looks down counts.
+    let high = if shut[0] && !shut[1] { hole } else if shut[1] && !shut[0] { !hole } else { a.z.abs() < 0.1 || a.z < 0.0 }
+    .Some(if high { .Axis { origin: centre.add(a.scale(hi)), dir: a, radius: c.2, hole } } else { .Axis { origin: centre.add(a.scale(lo)), dir: a.neg(), radius: c.2, hole } })
+}
+
+priv fn same_axis(a: lab_core.Feature, b: lab_core.Feature) -> bool {
+    match a {
+        .Axis { origin: o, dir: d, radius: r, hole: _ } => match b {
+            .Axis { origin: p, dir: e, radius: q, hole: _ } => { let off = p.sub(o); d.dot(e).abs() > 0.999847695 && off.sub(d.scale(off.dot(d))).length() < 0.2 && (r - q).abs() < 0.2 }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// The holes and shafts of a part with a radius from 0.5 to 30 mm, and its twelve largest flat faces of at
+/// least 25 square millimetres.
+pub fn detect_features(mesh: lab_geom.Mesh) -> Vec<lab_core.Feature> {
+    let r = relief(mesh)
+    let n = r.areas.len()
+    let out: Vec<lab_core.Feature> = []
+    let done: Vec<bool> = Vec.filled(n, false)
+    let round: Vec<bool> = Vec.filled(n, false)
+    for t in 0..n {
+        if done[t] { continue }
+        let wall = r.round(t, mut done)
+        let .Some(f) = r.cylinder(wall) else { continue }
+        // The narrow strips of a round wall are no flat faces, however long they are.
+        for w in wall { round[w.to_u64()] = true }
+        if !(out.any { g => same_axis(f, g) }) { out.push(f) }
+    }
+    let order: Vec<(f64, u64)> = [(-r.areas[i], i) for i in 0..n]
+    order.sort_by { a, b => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater } }
+    done = move round
+    let planes: Vec<(f64, lab_core.Feature)> = []
+    for o in order {
+        if done[o.1] { continue }
+        let p = r.plane(r.level(o.1, mut done))
+        if p.2 >= LEAST_PLANE { planes.push((-p.2, .Plane { origin: p.0, normal: p.1 })) }
+    }
+    planes.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    for i in 0..planes.len() { if i < MOST_PLANES { out.push(planes[i].1) } }
+    move out
+}
+
+/// What is under a click: the hole or shaft when the surface is round there, or else the flat face.
+pub fn pick_feature(mesh: lab_geom.Mesh, point: math.DVec3, normal: math.DVec3) -> Option<lab_core.Feature> { relief(mesh).pick(point, normal) }
+
+/// The same with a surface that is ready.
+pub fn Relief.pick(r: Relief, point: math.DVec3, normal: math.DVec3) -> Option<lab_core.Feature> {
+    let .Some(t) = r.under(point, normal) else { return .None }
+    let done: Vec<bool> = Vec.filled(r.areas.len(), false)
+    if r.cylinder(r.round(t, mut done)) is .Some(f) { return .Some(f) }
+    let flat: Vec<bool> = Vec.filled(r.areas.len(), false)
+    let p = r.plane(r.level(t, mut flat))
+    .Some(.Plane { origin: p.0, normal: p.1 })
+}
+
+/// A round hole: the middle of its opening, the way out of it, and its width.
+@derive(Copy)
+pub struct Hole { origin: math.DVec3, z: math.DVec3, diameter: f64 }
+
+/// Faces as near as this to the click take part.
+const REACH: f64 = 6.0
+
+/// The round hole nearest to a click on the face around it, or on its wall.
+pub fn fit_axis(mesh: lab_geom.Mesh, point: math.DVec3, normal: math.DVec3) -> Option<Hole> {
+    let near: Vec<([math.DVec3; 3], math.DVec3, f64)> = []
+    for f in 0..mesh.triangle_count() {
+        let p = [mesh.points[mesh.corners[3 * f].to_u64()], mesh.points[mesh.corners[3 * f + 1].to_u64()], mesh.points[mesh.corners[3 * f + 2].to_u64()]]
+        // The box around it counts, as the wall of a deep hole has long narrow triangles.
+        if point.max(p[0].min(p[1]).min(p[2])).min(p[0].max(p[1]).max(p[2])).distance(point) > REACH { continue }
+        let c = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        let area = c.length() / 2.0
+        if area > 1e-9 { near.push((p, c.scale(0.5 / area), area)) }
+    }
+    if near.len() < 6 { return .None }
+    let way = normal.normalize_or_zero()
+    let s = Spread {}
+    for t in near { s.add(t.1, t.2) }
+    // The axis is the direction of the face around the hole, or a main direction of what is near.
+    let a = s.least(math.DVec3.new(0.3, 0.5, 0.8))
+    let uv = across(a)
+    let big = if s.of(uv.0).dot(uv.0) >= s.of(uv.1).dot(uv.1) { uv.0 } else { uv.1 }
+    let best: Option<(Hole, f64)> = .None
+    for g in [way, a, big, a.cross(big)] {
+        if g.length_sq() < 0.5 { continue }
+        if hole_along(near, g, point, way) is .Some(h) && (best is .None || h.1 >= (best ?? h).1) { best = .Some(h) }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+/// The hole along one direction, and how good it is.
+priv fn hole_along(near: [([math.DVec3; 3], math.DVec3, f64)], guess: math.DVec3, point: math.DVec3, way: math.DVec3) -> Option<(Hole, f64)> {
+    let s = Spread {}
+    let walls: u64 = 0
+    for t in near { if t.1.dot(guess).abs() < 0.3 { s.add(t.1, t.2); walls += 1 } }
+    if walls < 6 { return .None }
+    let a = s.least(guess)
+    if a.dot(guess) < 0.0 { a = a.neg() }
+    let uv = across(a)
+    // The place of each wall corner across the axis, the direction of its wall, and its height.
+    let p: Vec<((f64, f64), (f64, f64), f64)> = []
+    for t in near { if t.1.dot(guess).abs() < 0.3 { for q in t.0 { p.push(((q.dot(uv.0), q.dot(uv.1)), (t.1.dot(uv.0), t.1.dot(uv.1)), q.dot(a))) } } }
+    let click = (point.dot(uv.0), point.dot(uv.1))
+    // Circles through three corners each, always the same ones; the one with the most corners on it wins.
+    let seed: u64 = 0x2545f491
+    let most: u64 = 0
+    let ring = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..300u64 {
+        let pick = [0u64, 0, 0]
+        for k in 0..3u64 { seed = seed ^ (seed << 13); seed = seed ^ (seed >> 7); seed = seed ^ (seed << 17); pick[k] = seed % p.len() }
+        let .Some(c) = circle_of([p[pick[0]].0, p[pick[1]].0, p[pick[2]].0]) else { continue }
+        if !(c.2 >= 0.5 && c.2 <= 30.0) || gap(click, c.0, c.1) > c.2 + 3.0 { continue }
+        let n: u64 = 0
+        for w in p { if on_wall(w.0, w.1, c) { n += 1 } }
+        if n > most { most = n; ring = c }
+    }
+    if most < 6 { return .None }
+    let on: Vec<(f64, f64)> = []
+    let lo: f64 = 1e300
+    let hi: f64 = -1e300
+    for w in p { if on_wall(w.0, w.1, ring) { on.push(w.0); lo = lo.min(w.2); hi = hi.max(w.2) } }
+    let .Some(c) = circle_of(on) else { return .None }
+    let off: f64 = 0.0
+    for x in on { let g = gap(x, c.0, c.1) - c.2; off += g * g }
+    if !(c.2 >= 0.5 && c.2 <= 30.0) || (off / on.len().to_f64()).sqrt() > 0.05 * c.2 + 0.05 { return .None }
+    // A click on the face says which end is open.
+    let flip = way.dot(a) < -0.3
+    let origin = uv.0.scale(c.0).add(uv.1.scale(c.1)).add(a.scale(if flip { lo } else { hi }))
+    .Some((Hole { origin, z: if flip { a.neg() } else { a }, diameter: 2.0 * c.2 }, most.to_f64() / (1.0 + gap(click, c.0, c.1) / c.2)))
+}
+priv fn on_wall(p: (f64, f64), n: (f64, f64), c: (f64, f64, f64)) -> bool {
+    (gap(p, c.0, c.1) - c.2).abs() < 0.04 * c.2 + 0.03 && n.0 * (c.0 - p.0) + n.1 * (c.1 - p.1) > 0.0
+}
+
+@derive(Copy, Eq)
+pub enum SnapKind { FaceCentre, EdgeCentre, Vertex, MidEdge }
+
+/// A place to put a joint. `z` points out of the material.
+@derive(Copy)
+pub struct Snap { kind: SnapKind, origin: math.DVec3, z: math.DVec3, x: math.DVec3 }
+
+/// The best place near a click: the middle of a round edge within `radius`, then a corner, then the middle
+/// of a straight edge, and else the middle of the flat face.
+pub fn snap_points(r: Relief, point: math.DVec3, normal: math.DVec3, radius: f64) -> Option<Snap> {
+    let .Some(hit) = r.under(point, normal) else { return .None }
+    let up = r.ways[hit]
+    let near: Vec<(f64, u32, u32)> = []
+    for e in r.sharp {
+        let a = r.net.points[e.0.to_u64()]
+        let d = r.net.points[e.1.to_u64()].sub(a)
+        let t = if d.length_sq() > 0.0 { (point.sub(a).dot(d) / d.length_sq()).clamp(0.0, 1.0) } else { 0.0 }
+        let far = a.add(d.scale(t)).distance(point)
+        if far <= radius { near.push((far, e.0, e.1)) }
+    }
+    near.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let seen: Vec<bool> = Vec.filled(r.net.points.len(), false)
+    for e in near {
+        if seen[e.1.to_u64()] { continue }
+        let ring: Vec<u32> = [e.1]
+        seen[e.1.to_u64()] = true
+        let i: u64 = 0
+        while i < ring.len() { for w in r.links[ring[i].to_u64()] { if !seen[w.to_u64()] { seen[w.to_u64()] = true; ring.push(w) } }; i += 1 }
+        if r.circle(ring) is .Some(c) { return .Some(Snap { kind: .EdgeCentre, origin: c.0, z: c.1, x: across(c.1).0 }) }
+    }
+    let best = radius
+    let corner: Option<math.DVec3> = .None
+    for v in 0..r.net.points.len() {
+        if r.links[v].len() < 3 { continue }
+        let d = r.net.points[v].distance(point)
+        if d <= best { best = d; corner = .Some(r.net.points[v]) }
+    }
+    if corner is .Some(c) { return .Some(Snap { kind: .Vertex, origin: c, z: up, x: across(up).0 }) }
+    if near.len() > 0 {
+        let s = r.net.points[r.run_end(near[0].1, near[0].2).to_u64()]
+        let e = r.net.points[r.run_end(near[0].2, near[0].1).to_u64()]
+        let dir = e.sub(s).normalize_or_zero()
+        let x = dir.sub(up.scale(dir.dot(up))).normalize_or_zero()
+        return .Some(Snap { kind: .MidEdge, origin: s.add(e).scale(0.5), z: up, x: if x.length_sq() < 0.5 { across(up).0 } else { x } })
+    }
+    let done: Vec<bool> = Vec.filled(r.areas.len(), false)
+    let p = r.plane(r.level(hit, mut done))
+    .Some(Snap { kind: .FaceCentre, origin: p.0, z: p.1, x: across(p.1).0 })
+}
+
+/// The middle of a closed round edge, and the way out of the material.
+priv fn Relief.circle(r: Relief, ring: [u32]) -> Option<(math.DVec3, math.DVec3)> {
+    if ring.len() < 6 || (ring.any { v => r.links[v.to_u64()].len() != 2 }) { return .None }
+    let mid = math.DVec3.ZERO
+    for v in ring { mid = mid.add(r.net.points[v.to_u64()]) }
+    mid = mid.scale(1.0 / ring.len().to_f64())
+    let s = Spread {}
+    for v in ring { s.add(r.net.points[v.to_u64()].sub(mid), 1.0) }
+    let n = s.least(math.DVec3.new(0.3, 0.5, 0.8))
+    let uv = across(n)
+    let flat: Vec<(f64, f64)> = []
+    for v in ring {
+        let d = r.net.points[v.to_u64()].sub(mid)
+        if d.dot(n).abs() > LEVEL_GAP { return .None }
+        flat.push((d.dot(uv.0), d.dot(uv.1)))
+    }
+    let .Some(c) = circle_of(flat) else { return .None }
+    if !(c.2 >= 0.2 && c.2 <= 60.0) || (flat.any { q => (gap(q, c.0, c.1) - c.2).abs() > 0.05 * c.2 + 0.05 }) { return .None }
+    // The flat faces at the edge look out of the material.
+    let side: f64 = 0.0
+    for v in ring { for w in r.links[v.to_u64()] {
+        let key = if v < w { v.to_u64() << 32 | w.to_u64() } else { w.to_u64() << 32 | v.to_u64() }
+        let lo: u64 = 0
+        let hi = r.edges.len()
+        while lo < hi { let k = (lo + hi) / 2; if r.edges[k].0 < key { lo = k + 1 } else { hi = k } }
+        while lo < r.edges.len() && r.edges[lo].0 == key {
+            let f = r.edges[lo].1.to_u64()
+            let d = r.ways[f].dot(n)
+            if d.abs() > 0.9 { side += d * r.areas[f] }
+            lo += 1
+        }
+    } }
+    .Some((mid.add(uv.0.scale(c.0)).add(uv.1.scale(c.1)), if side < 0.0 { n.neg() } else { n }))
+}
+
+/// Follows a straight edge from `from`, away from `before`, to its end.
+priv fn Relief.run_end(r: Relief, before: u32, from: u32) -> u32 {
+    let was = before
+    let at = from
+    for i in 0..r.net.points.len() {
+        let l = r.links[at.to_u64()].view_of()
+        if l.len() != 2 { break }
+        let next = if l[0] == was { l[1] } else { l[0] }
+        let dir = r.net.points[at.to_u64()].sub(r.net.points[was.to_u64()]).normalize_or_zero()
+        if r.net.points[next.to_u64()].sub(r.net.points[at.to_u64()]).normalize_or_zero().dot(dir) < 0.999 { break }
+        was = at
+        at = next
+    }
+    at
+}

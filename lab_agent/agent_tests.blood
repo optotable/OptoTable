@@ -1,0 +1,153 @@
+namespace lab_agent
+
+/// What LabSetup 0.0.27 said, with the name of today.
+priv fn renamed(text: str) -> str { let t = text.replace("LabSetup", "OptoTable"); t.replace("labsetup", "optotable") }
+
+test "the help of the live commands is that of version 0.0.27" {
+    provide { std.sys.Host } {
+        let theirs = renamed(std.text.trim_end(std.sys.Fs.read_text("testdata/live/help.txt")?.replace("\r", "")))
+        assert help_text() == theirs
+        assert tools().len() == 55
+        let n = [0u64; 4]
+        for t in tools() { n[match t.group { .Read => 0, .Write => 1, .App => 2, .View => 3 }] += 1 }
+        assert n == [18, 23, 9, 5]
+    }
+}
+
+test "an MCP client gets the answers that LabSetup's server gives" {
+    provide { std.sys.Host } {
+        let ours: Vec<str> = []
+        for l in std.text.lines(renamed(std.sys.Fs.read_text("testdata/live/mcp-in.txt")?)) { if mcp_line(l, "0.0.27") is .Reply(r) { ours.push(r.clone()) } }
+        let theirs = std.text.lines(renamed(std.sys.Fs.read_text("testdata/live/mcp-out.txt")?))
+        assert ours.len() == theirs.len()
+        for i in 0..ours.len() {
+            // The parser words a broken line in its own way.
+            if theirs[i].contains("-32700") { assert ours[i].contains("\"code\":-32700") } else { assert ours[i] == theirs[i] }
+        }
+        // A call becomes the line of the live command, and its answer the text of the tool.
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"optotable_place\",\"arguments\":{\"part\":\"x\",\"pid\":12,\"doc\":\"3\",\"hole\":\"C14\"}}}"
+        let .Ask(c) = mcp_line(call, "1") else { assert false; return }
+        assert c.pid == .Some(12u64) && c.line == "{\"args\":{\"hole\":\"C14\",\"part\":\"x\"},\"cmd\":\"place\",\"doc\":\"3\",\"v\":1}"
+        assert mcp_answer(c, "{\"ok\":true,\"doc\":\"3\",\"result\":{}}\n", false) == "{\"id\":\"a\",\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"{\\\"ok\\\":true,\\\"doc\\\":\\\"3\\\",\\\"result\\\":{}}\",\"type\":\"text\"}]}}"
+        assert mcp_answer(c, "not there", true).contains("\"isError\":true")
+        assert mcp_line(call.replace("optotable_place", "optotable_fly"), "1") is .Reply(r) && r.contains("unknown tool 'optotable_fly'")
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?; std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+priv fn json_entry(kind: ConfigKind, program: str) -> str {
+    let p = jt(program)
+    if kind == .Opencode { "{\"type\":\"local\",\"command\":[$p,\"mcp\"]}" } else { "{\"command\":$p,\"args\":[\"mcp\"]}" }
+}
+
+/// Settings of an agent with the programs `a` as "labsetup" and `b` as "labsetup-blood", and something else.
+priv fn texts(kind: ConfigKind, a: str, b: str) -> str {
+    match kind {
+        .CodexToml => "# mine\nmodel = \"o\"\n\n[mcp_servers.labsetup]\ncommand = '$a'\nargs = [\"mcp\"]\n\n[mcp_servers.labsetup-blood]\ncommand = '$b'\nargs = [\"mcp\"]\n\n[mcp_servers.mine]\ncommand = 'mine.exe'\n"
+        .HermesYaml => "# mine\nmodel: o\nmcp_servers:\n  labsetup:\n    command: '$a'\n    args: [mcp]\n  labsetup-blood:\n    command: '$b'\n    args: [mcp]\n  mine:\n    command: 'mine.exe'\nlast: 1\n"
+        _ => {
+            let way = way_to(kind)
+            let inner = "{\"labsetup\":${json_entry(kind, a)},\"labsetup-blood\":${json_entry(kind, b)},\"mine\":${json_entry(kind, "mine.exe")}}"
+            for i in 0..way.len() { inner = "{\"${way[way.len() - 1 - i]}\":$inner,\"other $i\":[1,2.50]}" }
+            inner
+        }
+    }
+}
+
+test "Connect AI Agents enters this program, keeps the rest and a copy, and takes only its own entry out" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        let all = known_agents("$at/home", "$at/roaming", "$at/local/hermes")
+        assert all.len() >= 8
+        let exe = "C:\\Tools\\it's here\\optotable-cli.exe"
+        // Nothing is installed: nothing is written.
+        assert change_agents(all, .Some(exe.clone())).all({ r => r.1 == .NotFound })
+        assert (try std.sys.Fs.list(at)).ok() is .Some(l) && l.len() == 0
+        // Every agent has the entry that LabSetup 0.0.27 wrote, the one from before 0.1.0, and something else.
+        let rust = "C:\\Program Files\\LabSetup\\labsetup-cli.exe"
+        let blood = "D:\\Lab\\build\\lab_cli.exe"
+        let was: Vec<(str, str)> = []
+        for a in all {
+            std.sys.Fs.make_dir_all(a.detect)?
+            let text = texts(a.kind, rust, blood)
+            put(a.config, text)?
+            was.push((a.config.clone(), text))
+        }
+        assert agent_states(all, exe).all({ r => r.1 == "stale: $rust" })
+        assert change_agents(all, .Some(exe.clone())).all({ r => r.1 == .Updated(rust.clone()) })
+        for w in was {
+            let now = std.sys.Fs.read_text(w.0)?
+            assert now.contains("it") && now.contains("here") && now.contains("mine.exe") && !now.contains("labsetup") && now.contains(if w.1.contains("# mine") { "# mine" } else { "other 0" })
+            // The copy is the file as it was.
+            let copies: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(std.path.parent(w.0) ?? ".")? if e.name.starts_with(std.path.file_name(w.0) ?? "?") && e.name != (std.path.file_name(w.0) ?? "?")]
+            assert copies.len() == 1 && std.sys.Fs.read_text("${std.path.parent(w.0) ?? "."}/${copies[0]}")? == w.1
+        }
+        assert agent_states(all, exe).all({ r => r.1 == "set" })
+        assert change_agents(all, .Some(exe.clone())).all({ r => r.1 == .AlreadySet })
+        assert change_agents(all, .Some("D:\\new\\optotable-cli.exe")).all({ r => r.1 == .Updated(exe.clone()) })
+        assert change_agents(all, .None).all({ r => r.1 == .Removed })
+        assert change_agents(all, .None).all({ r => r.1 == .NotSet })
+        for a in all {
+            let now = std.sys.Fs.read_text(a.config)?
+            assert now.contains("mine.exe") && !now.contains("optotable")
+            // Both old ones go away at once, also without a new one, and one alone becomes the new one.
+            put(a.config, texts(a.kind, rust, blood))?
+        }
+        assert change_agents(all, .None).all({ r => r.1 == .Removed })
+        for a in all { assert !std.sys.Fs.read_text(a.config)?.contains("labsetup") }
+        for a in all {
+            let both = texts(a.kind, rust, blood)
+            let old = remove_entry(both, a.kind, "labsetup")?.0
+            assert state_of(old, a.kind, exe) == "stale: $blood"
+            let next = changed_text(old, a.kind, .Some(exe.clone()))?
+            assert next.1 == .Updated(blood.clone()) && entered(next.0, a.kind) == .Some(exe.clone())
+            for n in OLD_SERVERS { assert entered(next.0, a.kind, n).is_none() }
+            // An old one that comes back beside the new one is told and goes away again.
+            let back = changed_text(texts(a.kind, "node.exe", rust), a.kind, .Some(exe.clone()))?
+            assert back.1 == .Updated(rust.clone()) && entered(back.0, a.kind, "labsetup-blood").is_none()
+            // Entries of these names that start something else are not ours.
+            let old_names = texts(a.kind, "C:\\other\\server.exe", "node.exe")
+            assert changed_text(old_names, a.kind, .None)? == (old_names.clone(), Outcome.NotSet) && state_of(old_names, a.kind, exe) == "not set"
+            let beside = changed_text(old_names, a.kind, .Some(exe.clone()))?
+            assert beside.1 == .Added && entered(beside.0, a.kind, "labsetup") == .Some("C:\\other\\server.exe")
+            let foreign = old_names.replace("labsetup", "optotable")
+            assert (try changed_text(foreign, a.kind, .Some(exe.clone()))).ok().is_none()
+            assert changed_text(foreign, a.kind, .None)? == (foreign.clone(), Outcome.NotSet)
+            assert state_of(foreign, a.kind, exe).starts_with("not set: ")
+        }
+        let net = "{\"mcpServers\":{\"optotable\":{\"url\":\"https://example.org\"}}}"
+        assert (try changed_text(net, .McpServers, .Some(exe.clone()))).ok().is_none() && changed_text(net, .McpServers, .None)?.1 == .NotSet
+        // A file that cannot be read stays as it is.
+        put(all[0].config, "{ broken")?
+        assert change_agents([all[0].clone()], .Some(exe))[0].1 is .Failed(_) && std.sys.Fs.read_text(all[0].config)? == "{ broken"
+    }
+}
+
+test "Connect AI Agents keeps line ends and remarks, and does not say that it did what it could not" {
+    let exe = "C:\\optotable-cli.exe"
+    // Line ends and the first mark of the file stay, there and back.
+    for text in ["model = \"o\"\r\n\r\n[other]\r\nx = 1\r\n", "\u{feff}model = \"o\"\n"] {
+        let on = merge_entry(text, .CodexToml, exe)?
+        assert on.1 == .Added && on.0.contains("mcp_servers.optotable]") && on.0.starts_with("\u{feff}") == text.starts_with("\u{feff}")
+        assert !text.contains("\r\n") || !on.0.replace("\r\n", "").contains("\n")
+        let off = remove_entry(on.0, .CodexToml)?
+        assert off.1 == .Removed && std.text.trim_end(off.0) == std.text.trim_end(text)
+    }
+    let y = "mcp_servers: # my servers\n  other:\n    command: a\n"
+    let on = merge_entry(y, .HermesYaml, exe)?.0
+    assert on.contains("mcp_servers: # my servers") && on.contains("other:")
+    // Entries in other spellings: either really gone, or a word that it is left, and never "Removed" with the entry there.
+    for t in ["[mcp_servers.\"optotable\"]\ncommand = 'optotable-cli'\n", "[mcp_servers.optotable] # mine\ncommand = 'optotable-cli'\n", "mcp_servers.optotable.command = 'optotable-cli'\n", "[mcp_servers]\noptotable = { command = 'optotable-cli' }\n", "[ mcp_servers . optotable ]\ncommand = 'optotable-cli'\n"] {
+        match try remove_entry(t, .CodexToml) {
+            .Ok(r) => assert r.1 == .Removed && !r.0.contains("optotable")
+            .Err(_) => {}
+        }
+        match try merge_entry(t, .CodexToml, exe) {
+            .Ok(r) => assert entered(r.0, .CodexToml) == .Some(exe.clone())
+            .Err(_) => {}
+        }
+    }
+}

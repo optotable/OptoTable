@@ -1,0 +1,52 @@
+namespace lab_step
+
+/// What is wrong with a triangulation, or an empty text.
+priv fn fault(c: Cut) -> str {
+    for t in 0..c.cells.len() {
+        let q = c.cells[t]
+        if c.side(q.v[0], q.v[1], q.v[2]) <= 0.0 { return "triangle $t has no area" }
+        for i in 0..3u64 {
+            let o = q.next[i]
+            if o == NO_ONE { continue }
+            let w = c.cells[o.to_u64()]
+            let back = false
+            for k in 0..3u64 { if w.next[k] == t.to_u32() && w.v[after(k)] == q.v[before(i)] && w.v[before(k)] == q.v[after(i)] { back = true; if (w.edge[k] ^ q.edge[i]) != 0 { return "side $i of $t is marked on one side only" } } }
+            if !back { return "side $i of $t does not lead back" }
+        }
+    }
+    for v in 0..c.home.len() { let q = c.cells[c.home[v].to_u64()]; if q.v[0] != v.to_u32() && q.v[1] != v.to_u32() && q.v[2] != v.to_u32() { return "corner $v is lost" } }
+    ""
+}
+
+test "any outline is cut into triangles that fit together" {
+    let seed: u64 = 12345
+    for go in 0..40u64 {
+        let c = Cut.new(1.0, 1.0)
+        let nums: Vec<u32> = []
+        let n = 5 + go * 3
+        // Corners around a middle at any distance, some of them on a coarse grid so that many lie in line.
+        for i in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let r = 0.15 + 0.85 * (seed / 65536 % 1000).to_f64() / 1000.0
+            let sc = (6.283185307179586 * i.to_f64() / n.to_f64()).sin_cos()
+            let grid: f64 = if go % 2 == 0 { 1.0 } else { 1048576.0 }
+            let k = c.add(((SIDE / 2.0 + QUARTER * r * sc.1) / grid).round() * grid, ((SIDE / 2.0 + QUARTER * r * sc.0) / grid).round() * grid)
+            assert k != NO_ONE
+            if nums.len() == 0 || nums[nums.len() - 1] != k { nums.push(k) }
+            let f = fault(c)
+            std.test.assert_eq_str("$go of $i", f, "")
+        }
+        if go % 2 == 1 { continue }
+        for i in 0..nums.len() {
+            c.keep(nums[i], nums[(i + 1) % nums.len()])?
+            let f = fault(c)
+            std.test.assert_eq_str("$go of $i", f, "")
+        }
+        c.fill()
+        let whole: f64 = 0.0
+        for q in c.cells { if q.inside { whole += c.side(q.v[0], q.v[1], q.v[2]) } }
+        let sum: f64 = 0.0
+        for i in 0..nums.len() { sum += c.side(0, nums[i], nums[(i + 1) % nums.len()]) }
+        assert whole == sum
+    }
+}

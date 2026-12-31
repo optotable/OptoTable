@@ -1,0 +1,16 @@
+Package {
+    name: "lab_draw"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_parts" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+    test_deps: [Dep { name: "lab_system", caps: [.Env, .Fs] }]
+}

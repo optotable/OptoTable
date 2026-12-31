@@ -1,0 +1,136 @@
+namespace lab_draw
+
+/// A drawing of LabSetup's symbol library, in real millimetres. Its origin is the part's optical port and
+/// +x is the way of the light. `drawing` is SVG text.
+pub struct Symbol {
+    id: str, name: str, group: str
+    kinds: Vec<str>, generators: Vec<str>, parts: Vec<str>
+    lo: math.DVec2, hi: math.DVec2
+    /// Mirrors look against the light.
+    reversed: bool
+    /// Above 0 for a cavity, which is drawn as long as the part really is.
+    length: f64
+    /// Light shows through it.
+    glass: bool
+    drawing: str
+}
+
+/// Every symbol, in LabSetup's order.
+pub fn symbols() -> Vec<Symbol> { symbol_data() }
+
+priv fn has(list: Vec<str>, x: str) -> bool { x != "" && list.contains(x) }
+
+/// Where `small` starts in `s`.
+fn spot(s: str, small: str) -> Option<u64> { (try s.find(small)).ok() }
+
+/// The place of a symbol in the list, or none.
+pub fn symbol_at(all: Vec<Symbol>, id: str) -> Option<u64> { all.find_index { s => s.id == id } }
+
+/// Which lens drawing fits: the part's own word for it, then its name, then its focal length.
+pub fn lens_shape(name: str, shape: str, focal: Option<f64>) -> str {
+    let text = (if shape != "" { shape } else { name }).lower()
+    let concave = if text.contains("concave") || text.contains("negative") { true } else if text.contains("convex") || text.contains("positive") { false } else { (focal ?? 1.0) < 0.0 }
+    let form = if text.contains("meniscus") { "meniscus-" } else if text.contains("plano") { "plano-" } else { "" }
+    "$form${if concave { "concave" } else { "convex" }}"
+}
+
+/// The best symbol for a part, or none: by its name in the library, then by its shape, then by what it does.
+pub fn symbol_for(all: Vec<Symbol>, part: str, kind: str, generator: str, lens: str) -> Option<u64> {
+    let best: u64 = 0
+    let found: Option<u64> = .None
+    for i in 0..all.len() {
+        let kinds = has(all[i].kinds, kind)
+        let score: u64 = if has(all[i].parts, part) { 4 } else if has(all[i].generators, generator) && (all[i].kinds.len() == 0 || kinds) { 3 } else if kinds { if all[i].generators.len() == 0 { 2 } else { 1 } } else { 0 }
+        if score > best { best = score; found = .Some(i) }
+    }
+    if found is .Some(i) {
+        if lens != "" && all[i].id == "lens-convex" { return if symbol_at(all, "lens-$lens") is .Some(j) { .Some(j) } else { found } }
+        if lens == "concave" && all[i].id == "mirror" { return if symbol_at(all, "mirror-concave") is .Some(j) { .Some(j) } else { found } }
+    }
+    found
+}
+
+priv fn short(v: f64) -> str {
+    let s = std.text.fmt_f64_fixed(v, 2)
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// The drawing of a cavity made as long as the part: the lines keep their width.
+fn Symbol.stretched(s: Symbol, length: f64) -> str {
+    if s.length <= 0.0 || length <= 0.0 || (length - s.length).abs() < 1e-6 { return s.drawing.clone() }
+    let grow = length - s.length
+    let a = s.drawing.replace("width=\"${short(s.length)}\"", "width=\"${short(length)}\"")
+    let b = a.replace("L${short(s.length - 2.0)} ", "L${short(length - 2.0)} ")
+    let c = b.replace("<g id=\"cavity-mode\"", "<g id=\"cavity-mode\" transform=\"scale(${lab_core.format_decimal(length / s.length, 4)} 1)\"")
+    let d = c.replace("<g id=\"cavity-out\"", "<g id=\"cavity-out\" transform=\"translate(${short(grow)} 0)\"")
+    d.replace("<g id=\"cavity-label\"", "<g id=\"cavity-label\" transform=\"translate(${short(grow / 2.0)} 0)\"")
+}
+
+/// For black and white: every filled body turns white and every coloured line takes the colour of the ink.
+fn black_and_white(drawing: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let i: u64 = 0
+    let b: [u8] = drawing
+    while i + 9 <= b.len() {
+        if b[i] == '=' && b[i + 1] == '"' && b[i + 2] == '#' {
+            let line = i >= 6 && drawing[i - 6..i] == "stroke"
+            let body = i >= 4 && drawing[i - 4..i] == "fill"
+            out.push(drawing[at..i])
+            out.push(if line { "=\"currentColor" } else if body { "=\"#ffffff" } else { drawing[i..i + 9] })
+            i += 9
+            at = i
+        } else { i += 1 }
+    }
+    out.push(drawing[at..])
+    move out
+}
+
+/// The solid shape of a symbol: its bodies without a colour of their own.
+fn silhouette(drawing: str) -> str {
+    let out = ""
+    for tag in std.text.split(drawing, "<") {
+        if !tag.contains("class=\"body\"") { continue }
+        out.push("<")
+        let end = tag.find(">") ?? tag.len()
+        let rest = tag[0..end].clone()
+        for name in [" fill=\"", " fill-opacity=\""] {
+            while spot(rest, name) is .Some(i) {
+                let close = rest[i + name.len()..].find("\"") ?? 0
+                let next = "${rest[0..i]}${rest[i + name.len() + close + 1..]}"
+                rest = move next
+            }
+        }
+        out.push(rest)
+        out.push(">")
+    }
+    move out
+}
+
+/// A small picture of a symbol, as SVG text: dark lines on nothing.
+pub fn Symbol.thumbnail(s: Symbol) -> str {
+    let w = s.hi.x - s.lo.x
+    let h = s.hi.y - s.lo.y
+    let line = (w / 72.0).max(h / 40.0) * 1.2
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${s.lo.x - line} ${s.lo.y - line} ${w + 2.0 * line} ${h + 2.0 * line}\" color=\"#333333\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"${std.text.fmt_f64_fixed(line, 3)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${s.drawing}</svg>"
+}
+
+/// The symbol of a part: the one that was chosen for it, else the one that fits its first optical surface.
+pub fn symbol_of(all: Vec<Symbol>, n: lab_core.Node, def: lab_core.PartDef) -> Option<u64> {
+    if n.symbol_2d is .Some(id) && symbol_at(all, id) is .Some(i) { return .Some(i) }
+    let kind = if def.optical_ports.len() > 0 { def.optical_ports[0].kind.clone() } else { "" }
+    let generator = if def.geometry is .Parametric { generator: g, params: _ } { g.clone() } else { "" }
+    let focal: Option<f64> = if kind == "lens" { (try std.num.parse_f64(def.meta_text("focal_length_mm").trim())).ok() } else { .None }
+    symbol_for(all, n.part, kind, generator, lens_shape(def.name, def.meta_text("lens_shape"), focal))
+}
+
+/// The symbol as SVG inside another drawing: fitted into a box of `w` by `h` around (`x`, `y`).
+pub fn Symbol.placed(s: Symbol, x: f64, y: f64, w: f64, h: f64, ink: str, line: f64) -> str {
+    let size = s.hi.sub(s.lo)
+    let k = (w / size.x.max(1e-9)).min(h / size.y.max(1e-9))
+    let mid = s.lo.add(size.scale(0.5))
+    "<g transform=\"translate(${std.text.fmt_f64_fixed(x - mid.x * k, 3)} ${std.text.fmt_f64_fixed(y - mid.y * k, 3)}) scale(${std.text.fmt_f64_fixed(k, 5)})\" color=\"$ink\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"${std.text.fmt_f64_fixed(line, 3)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${s.drawing}</g>"
+}

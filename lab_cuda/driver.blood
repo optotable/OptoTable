@@ -1,0 +1,180 @@
+/// The driver of an NVIDIA card: the few functions of its CUDA Driver API that the painter needs.
+/// https://docs.nvidia.com/cuda/cuda-driver-api/
+namespace lab_cuda
+
+/// Where the functions are in the library of the driver, and some memory for the numbers that go to a kernel.
+@derive(Copy)
+pub struct Calls {
+    init: u64, count: u64, device: u64, name: u64, retain: u64, release: u64, enter: u64, wait: u64
+    load: u64, unload: u64, function: u64, global: u64, room: u64, free: u64, host_room: u64, host_free: u64
+    send: u64, bring: u64, fill: u64, launch: u64, numbers: u64
+}
+
+/// Each function gives the driver's own number for what went wrong, and 0 when all is well. Addresses on the card and
+/// handles are plain numbers here.
+pub service Driver {
+    /// None when this computer has no such driver, or one that is too old.
+    fn find() -> Option<Calls>
+    fn init(c: Calls) -> i32
+    fn count(c: Calls, mut n: i32) -> i32
+    fn device(c: Calls, mut device: i32, n: i32) -> i32
+    fn name(c: Calls, mut text: [u8], device: i32) -> i32
+    fn retain(c: Calls, mut context: u64, device: i32) -> i32
+    fn release(c: Calls, device: i32) -> i32
+    /// The context counts for the thread that calls.
+    fn enter(c: Calls, context: u64) -> i32
+    /// Waits until the card has done all; what failed before is told here at the latest.
+    fn wait(c: Calls) -> i32
+    fn load(c: Calls, mut module: u64, code: [u8]) -> i32
+    fn unload(c: Calls, module: u64) -> i32
+    fn function(c: Calls, mut function: u64, module: u64, name: std.ffi.CStr) -> i32
+    fn global(c: Calls, mut at: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32
+    fn room(c: Calls, mut at: u64, bytes: u64) -> i32
+    fn free(c: Calls, at: u64) -> i32
+    /// Memory of the PC that the card reaches by itself, for fast copies.
+    fn host_room(c: Calls, mut at: u64, bytes: u64) -> i32
+    fn host_free(c: Calls, at: u64) -> i32
+    fn send_faces(c: Calls, to: u64, from: [lab_render.Face]) -> i32
+    fn send_flats(c: Calls, to: u64, from: [lab_render.Flat]) -> i32
+    fn send_words(c: Calls, to: u64, from: [u32]) -> i32
+    fn send_numbers(c: Calls, to: u64, from: [f32]) -> i32
+    fn send_bytes(c: Calls, to: u64, from: [u8]) -> i32
+    /// These wait for the card first.
+    fn bring_words(c: Calls, mut to: [u32], from: u64) -> i32
+    fn bring_flats(c: Calls, mut to: [lab_render.Flat], from: u64) -> i32
+    /// To `host_room`, and from there into the memory of the program.
+    fn bring(c: Calls, host: u64, from: u64, bytes: u64) -> i32
+    fn take(mut to: [u8], host: u64)
+    fn fill(c: Calls, at: u64, value: u32, words: u64) -> i32
+    /// Starts `groups` groups of 256 threads. `turn` picks the place for the numbers, so that the last few calls keep theirs.
+    fn launch(c: Calls, function: u64, groups: u64, turn: u64, numbers: [u32; 2]) -> i32
+}
+
+/// Whether this system can have such a driver at all: NVIDIA has none for macOS.
+pub fn is_offered() -> bool { !(std.os.target() is .MacOs) }
+
+/// Functions of Windows and of Linux that open the library and copy memory.
+pub shareable extern service Dll {
+    @target(os = "windows")
+    fn load(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os = "windows")
+    fn find(dll: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @target(os = "windows")
+    fn room(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    @target(os = "windows")
+    fn put(to: u64, @ptr from: [u64], bytes: u64) = "RtlMoveMemory"
+    @target(os = "windows")
+    fn take(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlMoveMemory"
+    @target(os = "linux")
+    fn so_load(name: std.ffi.CStr, how: i32) -> u64 = "dlopen"
+    @target(os = "linux")
+    fn so_find(so: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os = "linux")
+    fn so_room(bytes: u64) -> u64 = "malloc"
+    @target(os = "linux")
+    fn so_put(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy"
+    @target(os = "linux")
+    fn so_take(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+/// The functions of the driver, each called by its address. Any thread may call them; the context counts for one thread.
+pub shareable extern service Cuda {
+    @indirect fn init(f: u64, flags: u32) -> i32
+    @indirect fn count(f: u64, mut n: i32) -> i32
+    @indirect fn device(f: u64, mut device: i32, n: i32) -> i32
+    @indirect fn name(f: u64, @ptr mut text: [u8], most: i32, device: i32) -> i32
+    @indirect fn retain(f: u64, mut context: u64, device: i32) -> i32
+    @indirect fn release(f: u64, device: i32) -> i32
+    @indirect fn enter(f: u64, context: u64) -> i32
+    @indirect fn wait(f: u64) -> i32
+    @indirect fn load(f: u64, mut module: u64, @ptr code: [u8]) -> i32
+    @indirect fn unload(f: u64, module: u64) -> i32
+    @indirect fn function(f: u64, mut function: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn global(f: u64, mut at: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn room(f: u64, mut at: u64, bytes: u64) -> i32
+    @indirect fn free(f: u64, at: u64) -> i32
+    @indirect fn host_room(f: u64, mut at: u64, bytes: u64, flags: u32) -> i32
+    @indirect fn send_faces(f: u64, to: u64, @ptr from: [lab_render.Face], bytes: u64) -> i32
+    @indirect fn send_flats(f: u64, to: u64, @ptr from: [lab_render.Flat], bytes: u64) -> i32
+    @indirect fn send_words(f: u64, to: u64, @ptr from: [u32], bytes: u64) -> i32
+    @indirect fn send_numbers(f: u64, to: u64, @ptr from: [f32], bytes: u64) -> i32
+    @indirect fn send_bytes(f: u64, to: u64, @ptr from: [u8], bytes: u64) -> i32
+    @indirect fn bring_words(f: u64, @ptr mut to: [u32], from: u64, bytes: u64) -> i32
+    @indirect fn bring_flats(f: u64, @ptr mut to: [lab_render.Flat], from: u64, bytes: u64) -> i32
+    @indirect fn bring(f: u64, to: u64, from: u64, bytes: u64) -> i32
+    @indirect fn fill(f: u64, at: u64, value: u32, words: u64) -> i32
+    @indirect fn launch(f: u64, function: u64, x: u32, y: u32, z: u32, each_x: u32, each_y: u32, each_z: u32, shared: u32, stream: u64, numbers: u64, extra: u64) -> i32
+}
+
+/// Only the folder System32 of Windows is searched, where the driver puts the file.
+const SYSTEM32: u32 = 0x800
+/// On Linux: find everything that the library needs at once.
+const RTLD_NOW: i32 = 2
+
+/// The address of a function of the driver, or 0.
+priv fn find_in(lib: u64, name: std.ffi.CStr) -> u64 needs { Dll } { if std.os.target() is .Windows { Dll.find(lib, name) } else if std.os.target() is .Linux { Dll.so_find(lib, name) } else { 0 } }
+
+/// For the numbers of so many calls there is room; one takes four words of 8 bytes.
+const TURNS: u64 = 256
+const FACE_BYTES: u64 = 108
+const FLAT_BYTES: u64 = 40
+
+/// The real driver.
+pub layer Driver.Live: Driver needs { Dll, Cuda } {
+    fn find() -> Option<Calls> {
+        let dll: u64 = 0
+        if std.os.target() is .Windows {
+            // "nvcuda.dll" in the letters of Windows.
+            let file: [u16; 11] = [110, 118, 99, 117, 100, 97, 46, 100, 108, 108, 0]
+            dll = Dll.load(file, 0, SYSTEM32)
+        } else if std.os.target() is .Linux { dll = Dll.so_load(c"libcuda.so.1", RTLD_NOW) }
+        if dll == 0 { return .None }
+        let at: [u64; 20] = [
+            find_in(dll, c"cuInit"), find_in(dll, c"cuDeviceGetCount"), find_in(dll, c"cuDeviceGet"), find_in(dll, c"cuDeviceGetName")
+            find_in(dll, c"cuDevicePrimaryCtxRetain"), find_in(dll, c"cuDevicePrimaryCtxRelease_v2"), find_in(dll, c"cuCtxSetCurrent"), find_in(dll, c"cuCtxSynchronize")
+            find_in(dll, c"cuModuleLoadData"), find_in(dll, c"cuModuleUnload"), find_in(dll, c"cuModuleGetFunction"), find_in(dll, c"cuModuleGetGlobal_v2")
+            find_in(dll, c"cuMemAlloc_v2"), find_in(dll, c"cuMemFree_v2"), find_in(dll, c"cuMemHostAlloc"), find_in(dll, c"cuMemFreeHost")
+            find_in(dll, c"cuMemcpyHtoD_v2"), find_in(dll, c"cuMemcpyDtoH_v2"), find_in(dll, c"cuMemsetD32_v2"), find_in(dll, c"cuLaunchKernel")
+        ]
+        for a in at { if a == 0 { return .None } }
+        let numbers = if std.os.target() is .Windows { Dll.room(0, TURNS * 32) } else if std.os.target() is .Linux { Dll.so_room(TURNS * 32) } else { 0 }
+        if numbers == 0 { return .None }
+        .Some(Calls {
+            init: at[0], count: at[1], device: at[2], name: at[3], retain: at[4], release: at[5], enter: at[6], wait: at[7], load: at[8], unload: at[9], function: at[10]
+            global: at[11], room: at[12], free: at[13], host_room: at[14], host_free: at[15], send: at[16], bring: at[17], fill: at[18], launch: at[19], numbers
+        })
+    }
+    fn init(c: Calls) -> i32 { Cuda.init(c.init, 0) }
+    fn count(c: Calls, mut n: i32) -> i32 { Cuda.count(c.count, mut n) }
+    fn device(c: Calls, mut device: i32, n: i32) -> i32 { Cuda.device(c.device, mut device, n) }
+    fn name(c: Calls, mut text: [u8], device: i32) -> i32 { Cuda.name(c.name, mut text, text.len().to_i32(), device) }
+    fn retain(c: Calls, mut context: u64, device: i32) -> i32 { Cuda.retain(c.retain, mut context, device) }
+    fn release(c: Calls, device: i32) -> i32 { Cuda.release(c.release, device) }
+    fn enter(c: Calls, context: u64) -> i32 { Cuda.enter(c.enter, context) }
+    fn wait(c: Calls) -> i32 { Cuda.wait(c.wait) }
+    fn load(c: Calls, mut module: u64, code: [u8]) -> i32 { Cuda.load(c.load, mut module, code) }
+    fn unload(c: Calls, module: u64) -> i32 { Cuda.unload(c.unload, module) }
+    fn function(c: Calls, mut function: u64, module: u64, name: std.ffi.CStr) -> i32 { Cuda.function(c.function, mut function, module, name) }
+    fn global(c: Calls, mut at: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32 { Cuda.global(c.global, mut at, mut bytes, module, name) }
+    fn room(c: Calls, mut at: u64, bytes: u64) -> i32 { Cuda.room(c.room, mut at, bytes) }
+    fn free(c: Calls, at: u64) -> i32 { Cuda.free(c.free, at) }
+    fn host_room(c: Calls, mut at: u64, bytes: u64) -> i32 { Cuda.host_room(c.host_room, mut at, bytes, 0) }
+    fn host_free(c: Calls, at: u64) -> i32 { Cuda.free(c.host_free, at) }
+    fn send_faces(c: Calls, to: u64, from: [lab_render.Face]) -> i32 { Cuda.send_faces(c.send, to, from, from.len() * FACE_BYTES) }
+    fn send_flats(c: Calls, to: u64, from: [lab_render.Flat]) -> i32 { Cuda.send_flats(c.send, to, from, from.len() * FLAT_BYTES) }
+    fn send_words(c: Calls, to: u64, from: [u32]) -> i32 { Cuda.send_words(c.send, to, from, from.len() * 4) }
+    fn send_numbers(c: Calls, to: u64, from: [f32]) -> i32 { Cuda.send_numbers(c.send, to, from, from.len() * 4) }
+    fn send_bytes(c: Calls, to: u64, from: [u8]) -> i32 { Cuda.send_bytes(c.send, to, from, from.len()) }
+    fn bring_words(c: Calls, mut to: [u32], from: u64) -> i32 { Cuda.bring_words(c.bring, mut to, from, to.len() * 4) }
+    fn bring_flats(c: Calls, mut to: [lab_render.Flat], from: u64) -> i32 { Cuda.bring_flats(c.bring, mut to, from, to.len() * FLAT_BYTES) }
+    fn bring(c: Calls, host: u64, from: u64, bytes: u64) -> i32 { Cuda.bring(c.bring, host, from, bytes) }
+    fn take(mut to: [u8], host: u64) { if std.os.target() is .Windows { Dll.take(mut to, host, to.len()) } else if std.os.target() is .Linux { let _ = Dll.so_take(mut to, host, to.len()) } }
+    fn fill(c: Calls, at: u64, value: u32, words: u64) -> i32 { Cuda.fill(c.fill, at, value, words) }
+    fn launch(c: Calls, function: u64, groups: u64, turn: u64, numbers: [u32; 2]) -> i32 {
+        // The driver takes a list of places, one for each number.
+        let at = c.numbers + turn % TURNS * 32
+        let words: [u64; 4] = [at + 16, at + 24, numbers[0].to_u64(), numbers[1].to_u64()]
+        if std.os.target() is .Windows { Dll.put(at, words, 32) } else if std.os.target() is .Linux { let _ = Dll.so_put(at, words, 32) }
+        Cuda.launch(c.launch, function, groups.to_u32(), 1, 1, 256, 1, 1, 0, 0, at, 0)
+    }
+}

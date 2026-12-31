@@ -1,0 +1,162 @@
+/// One line in, one line out, between a window and the programs of the same user: over a named pipe on Windows
+/// (windows.blood) and a Unix socket on Linux and macOS (unix.blood). The window asks `Server.poll` for new lines while it waits
+/// for its next event; nothing here ever blocks it.
+namespace lab_pipe
+
+pub const MAX_LINE: u64 = 1048576
+const LANES: u64 = 4
+const ROOM: u64 = 65536
+
+/// Why a pipe could not be opened or used.
+@derive(Eq, Show)
+pub struct PipeError { text: str }
+
+pub fn clean_name(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.text.chars(s) { let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'; out.push(if ok { c.to_u8() } else { '_' }) }
+    (try std.text.from_utf8_slice(out)).ok() ?? ""
+}
+
+@derive(Copy, Eq)
+enum Step { Listen, Read, Answer, Write }
+
+struct Lane { pipe: u64, step: Step = .Listen, ticket: u64 = 0, inbox: Vec<u8> = [], outbox: Vec<u8> = [], sent: u64 = 0, last: bool = false, since: u64 = 0 }
+
+/// The window's end: four places, so that agents can ask at the same time.
+pub struct Server { name: str = "", lanes: Vec<Lane> = [], next: u64 = 1, listener: u64 = 0 }
+
+/// Opens the place where clients come in. Nobody else can have taken the name before.
+pub fn open_server(name: str) -> Server needs { Os, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PipeError } { if std.os.target() is .Windows { open_named(name)? } else { open_socket(name)? } }
+
+/// The number of this process, and the full path of its program.
+pub fn process_number() -> u64 needs { Os } { if std.os.target() is .Windows { Os.this_number().to_u64() } else { Os.own_number().to_u64() } }
+pub fn program_path() -> str needs { Os, std.sys.Fs, std.sys.Env } { if std.os.target() is .Windows { named_program() } else { lab_system.own_path() } }
+
+/// Where the window with this process number listens. The names of LabSetup's own have no `blood`, so the two programs never meet.
+pub fn pipe_name(pid: u64) -> str needs { Os, std.sys.Env } { if std.os.target() is .Windows { pipe_of(pid) } else { "${socket_dir()}/$pid.sock" } }
+
+/// The windows of this user that listen: process number and full name.
+pub fn windows() -> Vec<(u64, str)> needs { Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env } { if std.os.target() is .Windows { named_pipes() } else { sockets() } }
+
+/// Sends one line and gives the answer without its line end.
+pub fn ask(name: str, line: str, connect_ms: u64, reply_ms: u64) -> str needs { Os, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { PipeError } {
+    if std.os.target() is .Windows { ask_named(name, line, connect_ms, reply_ms)? } else { ask_socket(name, line, reply_ms)? }
+}
+
+pub fn Server.is_open(s: Server) -> bool { s.lanes.len() > 0 }
+
+pub fn Server.close(mut s: Server) needs { Os, std.sys.Net, std.sys.Fs } {
+    if std.os.target() is .Windows { for l in s.lanes { let _ = Os.disconnect(l.pipe); let _ = Os.close(l.pipe) } } else if s.is_open() {
+        for l in s.lanes { hang_up(l.pipe) }
+        hang_up(s.listener)
+        let _ = try std.sys.Fs.remove(s.name)
+    }
+    s.lanes.clear()
+}
+
+/// How long a client may say nothing while others have no place.
+const SILENT_MS: u64 = 5000
+
+/// Sends the client away that has been silent the longest, when all places are taken and it had its time.
+fn Server.make_room(mut s: Server, now: u64, most: u64) needs { Os, std.sys.Net } {
+    let old: Option<u64> = .None
+    for i in 0..s.lanes.len() {
+        if s.lanes[i].step == .Listen { return }
+        if s.lanes[i].step == .Read && now >= s.lanes[i].since + most { if old is .Some(k) && s.lanes[k].since <= s.lanes[i].since { continue }; old = .Some(i) }
+    }
+    let .Some(i) = old else { return }
+    s.free(i)
+}
+
+/// Ends the talk with a client; its place is free again.
+priv fn Server.free(mut s: Server, i: u64) needs { Os, std.sys.Net } {
+    let h = s.lanes[i].pipe
+    if std.os.target() is .Windows { let _ = Os.disconnect(h) } else { hang_up(h); h = NOBODY }
+    s.lanes[i] = Lane { pipe: h }
+}
+
+/// What arrived since the last time: a number to answer to, and the line. A line that is too long comes as "".
+pub fn Server.poll(mut s: Server) -> Vec<(u64, str)> needs { Os, std.sys.Unix, std.sys.Net } {
+    s.make_room(now_ms(), SILENT_MS)
+    let out: Vec<(u64, str)> = []
+    let buf: Vec<u8> = Vec.filled(ROOM, 0u8)
+    for i in 0..s.lanes.len() {
+        if s.lanes[i].step == .Listen {
+            if std.os.target() is .Windows { if !come_in(s.lanes[i].pipe) { continue } } else {
+                let who = next_client(s.listener)
+                if who == NOBODY { continue }
+                s.lanes[i].pipe = who
+            }
+            s.lanes[i].step = .Read
+            s.lanes[i].since = now_ms()
+        }
+        if s.lanes[i].step == .Write && !s.lanes[i].push_out() { continue }
+        // Also while an answer is awaited, to notice that the client has left.
+        let gone = false
+        loop {
+            let got = if std.os.target() is .Windows { take_in(s.lanes[i].pipe, mut buf) } else { receive(s.lanes[i].pipe, mut buf) }
+            let .Some(n) = got else { gone = true; break }
+            if n == 0 { break }
+            s.lanes[i].inbox.push_bytes(buf[0..n])
+            if s.lanes[i].inbox.len() > MAX_LINE + ROOM { break }
+        }
+        // A client can have waited in the queue of the socket and given up: what it asked for is not done any more.
+        if gone && !(std.os.target() is .Windows) { s.free(i); continue }
+        if s.lanes[i].step == .Read {
+            let end = s.lanes[i].inbox.find_index({ b => b == '\n' })
+            if end is .Some(at) && at <= MAX_LINE {
+                let line = std.text.from_utf8_lossy(s.lanes[i].inbox[0..at])
+                let rest: Vec<u8> = []
+                rest.push_bytes(s.lanes[i].inbox[at + 1..])
+                s.lanes[i].inbox = move rest
+                s.lanes[i].ticket = s.next
+                s.lanes[i].step = .Answer
+                out.push((s.next, move line))
+                s.next += 1
+                continue
+            }
+            if s.lanes[i].inbox.len() > MAX_LINE {
+                s.lanes[i].inbox.clear()
+                s.lanes[i].last = true
+                s.lanes[i].ticket = s.next
+                s.lanes[i].step = .Answer
+                out.push((s.next, ""))
+                s.next += 1
+                continue
+            }
+        }
+        if gone { s.free(i) }
+    }
+    move out
+}
+
+/// Writes what is waiting; true when everything is out. A full buffer is tried again at the next poll.
+priv fn Lane.push_out(mut l: Lane) -> bool needs { Os, std.sys.Net } {
+    while l.sent < l.outbox.len() {
+        let n = std.num.min(l.outbox.len() - l.sent, 16384u64)
+        let part = l.outbox[l.sent..l.sent + n]
+        let put = if std.os.target() is .Windows { put_out(l.pipe, part) } else { send_some(l.pipe, part) }
+        let .Some(k) = put else { l.sent = l.outbox.len(); break }
+        if k == 0 { return false }
+        l.sent += k
+    }
+    l.outbox.clear()
+    l.sent = 0
+    l.step = .Read
+    l.since = now_ms()
+    true
+}
+
+/// Sends the answer to a line. A client that left meanwhile gets nothing.
+pub fn Server.answer(mut s: Server, ticket: u64, line: str) needs { Os, std.sys.Net } {
+    for i in 0..s.lanes.len() {
+        if s.lanes[i].step != .Answer || s.lanes[i].ticket != ticket { continue }
+        s.lanes[i].outbox.clear()
+        s.lanes[i].outbox.append_copy(std.bytes.of_str(line))
+        s.lanes[i].step = .Write
+        let _ = s.lanes[i].push_out()
+        return
+    }
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }

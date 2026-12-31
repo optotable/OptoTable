@@ -1,0 +1,457 @@
+/// CAD files, the wizard, pictures, bundles, the part box and the catalog in the window. All files are in a folder
+/// of the test; nothing is read from the user's libraries and nothing comes from the internet.
+namespace lab_app
+
+/// The window with the demo and an empty library in `dir`.
+priv fn window_in(dir: str) -> State needs { std.sys.Env, std.sys.Fs } {
+    let d = dir.replace("\\", "/")
+    let s = open_library(lab_catalog.Folders { library: "$d/library", catalogs: "$d/catalogs", cache: "$d/cache" })
+    s.resized(1440.0, 860.0)
+    move s
+}
+
+/// Does the work of the workers here, until there is none.
+priv fn run_jobs(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    for _ in 0..200 {
+        for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.jobs.push(.Mesh(e.clone())) }
+        if s.jobs.len() == 0 { return }
+        let .Some(j) = (try s.jobs.remove(0)).ok() else { return }
+        s.busy += 1
+        match move j {
+            .Mesh(e) => s.take_news(.Mesh(fetch(e)))
+            .Thumb { key, parts, file, fresh } => { let p = picture_of_part(parts, file, fresh); s.take_news(.Thumb { key, pixels: move p }) }
+            .Import(o) => { let a = take_in(o, { _, _ => true }); s.take_news(.Imported(move a)) }
+            .Download { ticket, url, folder } => {
+                let trouble = ""
+                let path = try { download_step(url, folder, { => true })? } catch { lab_import.ImportError { text } => { trouble = text.clone(); "" } }
+                s.take_news(.Downloaded { ticket, path, trouble })
+            }
+            .Books(f) => { let b = lab_catalog.load_books(f); s.take_news(.Books { books: move b.0, warnings: move b.1 }) }
+            _ => {}
+        }
+    }
+}
+
+priv fn copy_box(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = "${dir.replace("\\", "/")}/$name"
+    std.sys.Fs.write(to, std.sys.Fs.read("testdata/step/box.step")?)?
+    to
+}
+
+test "a link is downloaded, checked and imported" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        press(mut s, .Run("import.url"))
+        assert s.layer == .Import && s.importing.stage == .Link && spoken(s).any({ x => x.starts_with("Import from URL") })
+        press(mut s, .Form(.Link, "http://example.com/a.step"))
+        press(mut s, .Import(.Fetch))
+        run_jobs(mut s)
+        assert s.importing.stage == .Failed && s.importing.trouble != ""
+        press(mut s, .Import(.Another))
+        assert s.importing.stage == .Link
+        // The file of this link is there from before, so nothing is fetched.
+        let url = "https://example.com/files/Holder.step"
+        let to = "${s.folders.cache}/downloads"
+        std.sys.Fs.make_dir_all(to)?
+        let _ = copy_box(to, "Holder.step")?
+        std.sys.Fs.write("$to/Holder.step.url", std.bytes.of_str(url))?
+        press(mut s, .Form(.Link, url.clone()))
+        press(mut s, .Import(.Fetch))
+        assert s.importing.stage == .Working
+        run_jobs(mut s)
+        assert s.importing.stage == .Form && s.importing.part == "Holder"
+        press(mut s, .Run("set.import.vendor.3"))
+        press(mut s, .Form(.Category, "mounts/own"))
+        press(mut s, .Import(.Start))
+        // A click beside the sheet does not stop it.
+        press(mut s, .Dismiss)
+        assert s.importing.stage == .Working && s.layer == .Import
+        run_jobs(mut s)
+        assert s.importing.stage == .Done && s.importing.id == "other:Holder" && s.importing.told.contains("is in the library under mounts/own")
+        assert s.catalog.origin("other:Holder") == .Some(.User) && std.sys.Fs.exists("${s.folders.library}/parts")?
+        press(mut s, .Import(.Place))
+        assert s.placing == "other:Holder" && s.layer == .None
+        // Cancel: what comes later is not taken.
+        s.take_files(["x/Late.step"])
+        press(mut s, .Import(.Start))
+        let late = Arrived { ticket: s.importing.ticket, purpose: .Form, trouble: "late" }
+        press(mut s, .Import(.Close))
+        s.take_news(.Imported(move late))
+        assert s.layer == .None && s.importing.stage == .Closed
+    }
+}
+
+test "a folder is imported one file after another" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        let cad = "${dir.path().replace("\\", "/")}/cad"
+        std.sys.Fs.make_dir_all(cad)?
+        import_folder(mut s, cad)
+        assert s.importing.stage == .Failed && s.importing.trouble.ends_with("has no .step or .stp files.")
+        press(mut s, .Import(.Close))
+        let _ = copy_box(cad, "First.step")?
+        let _ = copy_box(cad, "Second.stp")?
+        std.sys.Fs.write("$cad/Third.step", std.bytes.of_str("no CAD file"))?
+        import_folder(mut s, cad)
+        assert s.layer == .Import && spoken(s).any({ x => x.contains("1 of 3") })
+        run_jobs(mut s)
+        assert s.layer == .None && s.message.starts_with("2 imported, 0 skipped, 1 failed")
+        assert s.own.libraries.len() == 1 && s.own.libraries[0].parts.len() == 2
+        import_folder(mut s, cad)
+        run_jobs(mut s)
+        assert s.message.starts_with("0 imported, 2 skipped, 1 failed")
+        // Another start finds them again.
+        let again = window_in(dir.path())
+        assert again.own.libraries.len() == 1 && again.catalog.origin(s.own.libraries[0].parts[0]) == .Some(.User)
+    }
+}
+
+test "a STEP file is inserted where it was dropped" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        s.put(lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive })
+        let a = copy_box(dir.path(), "One.step")?
+        let p = s.picture_place()
+        let x = (p.0 + p.2 / 2.0).to_f64()
+        let y = (p.1 + p.3 / 2.0).to_f64()
+        drop_files(mut s, ["notes.txt"], x, y)
+        assert s.message == "Only STEP files can be dropped" && s.jobs.len() == 0
+        // The same file twice: one part in the library, two in the project, side by side.
+        drop_files(mut s, [a.clone(), a.clone()], x, y)
+        assert s.jobs.len() == 2 && s.message.starts_with("Converting One")
+        run_jobs(mut s)
+        assert s.message == "Inserted One" && !tells(s, "Converting")
+        assert s.project.doc.nodes.len() == 2 && s.project.doc.nodes[0].part == s.project.doc.nodes[1].part
+        let gap = s.project.doc.nodes[1].position.x - s.project.doc.nodes[0].position.x
+        assert gap > 20.0
+        // The project takes the part along, and shows it without the library.
+        let file = "${dir.path().replace("\\", "/")}/out.labsetup"
+        s.project.path = file.clone()
+        press(mut s, .Run("file.save"))
+        assert s.message == "Saved" && s.project.extras.len() == 3
+        let other = std.test.TempDir.new()?
+        defer other.close_quiet()
+        let q = window_in(other.path())
+        open_path(mut q, file)
+        run_jobs(mut q)
+        assert q.catalog.origin(q.project.doc.nodes[0].part) == .Some(.Project) && q.shelf.models.len() == 1
+        // Undo takes away the step to the side, then the second part.
+        press(mut s, .Run("edit.undo"))
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.nodes.len() == 1
+    }
+}
+
+test "the connector wizard works in the window" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        s.define_connectors("generic:riser")
+        assert s.wizard.is_none() && s.message == "Only parts in your own library can get new connectors."
+        let a = copy_box(dir.path(), "One.step")?
+        s.take_files([a])
+        press(mut s, .Import(.Start))
+        run_jobs(mut s)
+        let id = s.importing.id.clone()
+        let had = if s.parts.get(id) is .Some(d) { d.connectors.len() } else { 99u64 }
+        let room = s.camera
+        press(mut s, .Import(.Define))
+        run_jobs(mut s)
+        assert s.wizard.is_some() && s.shown == .Space && spoken(s).any({ x => x.starts_with("Connectors ") })
+        let m = s.middle()
+        press(mut s, .Down { x: m.0, y: m.1, button: .Left, mods: ui.Mods {} })
+        press(mut s, .Up { x: m.0, y: m.1, left: 0.0, top: 0.0 })
+        assert (if s.wizard is .Some(w) { w.stage == .Ask } else { false })
+        press(mut s, .Wizard(.Optic))
+        press(mut s, .Wizard(.Text(1, "wide")))
+        press(mut s, .Wizard(.Add))
+        assert (if s.wizard is .Some(w) { w.message.starts_with("Enter the clear aperture") } else { false })
+        press(mut s, .Wizard(.Text(1, "20")))
+        press(mut s, .Wizard(.Add))
+        press(mut s, .Wizard(.Save))
+        assert s.wizard.is_none() && s.message.starts_with("Saved the connectors of ") && s.camera.distance == room.distance
+        assert (if s.parts.get(id) is .Some(d) { d.connectors.len() == had && d.optical_ports.len() == 1 && d.optical_ports[0].clear_aperture == .Some(20.0) } else { false })
+        let again = window_in(dir.path())
+        assert (if again.parts.get(id) is .Some(d) { d.optical_ports.len() == 1 } else { false })
+    }
+}
+
+test "small pictures are drawn once and kept" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        s.want_pictures()
+        assert s.jobs.len() == 0
+        press(mut s, .Run("library.open"))
+        s.want_pictures()
+        assert s.jobs.len() == 3
+        s.want_pictures()
+        assert s.jobs.len() == 3
+        let key = if s.jobs[0] is .Thumb { key, .. } { key.clone() } else { "" }
+        run_jobs(mut s)
+        assert s.pics_new.len() == 3 && s.pics_new[0].1.len() == 4 * THUMB * THUMB && s.pics_new[0].1.any({ b => b != 0 })
+        let file = thumb_file(s.folders.library, key)
+        let was = std.sys.Fs.read(file)?
+        // From the file it is the same picture, without drawing: no part is given.
+        let kept = picture_of_part([], file, false)
+        assert kept.len() == 4 * THUMB * THUMB && kept.any({ b => b != 0 }) && picture_of_part([], file, true).len() == 0 && std.sys.Fs.read(file)? == was
+    }
+}
+
+test "parts saved as a bundle are placed again" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        press(mut s, .Run("library.save_bundle"))
+        assert s.message == "Select a part to save as a bundle" && s.layer == .None
+        let root = s.project.doc.nodes[0].id
+        for n in s.project.doc.nodes { if s.project.doc.descendants(n.id).len() == 2 && n.parent is .Platform(_) { root = n.id } }
+        let size = s.project.doc.descendants(root).len() + 1
+        select(mut s, root)
+        press(mut s, .Run("library.save_bundle"))
+        assert s.layer == .Library && s.naming == .SaveBundle && s.name_text != ""
+        press(mut s, .Lib(.Name("Stack")))
+        press(mut s, .Lib(.Named))
+        assert s.message == "Saved bundle Stack" && s.own.bundles[0].nodes.len() == size
+        assert s.library_rows().0[1].id == "bundle:Stack" && s.pieces_of("bundle:Stack").len() == size
+        s.put(lab_file.Project { doc: lab_core.default_document(), path: "", format: .Archive })
+        press(mut s, .Take("bundle:Stack"))
+        assert s.placing == "bundle:Stack" && (if s.ghost_look is .Some(l) { l.pieces.len() >= size } else { false })
+        let m = s.middle()
+        s.move_ghost(m.0, m.1, false)
+        s.place_here()
+        assert s.project.doc.nodes.len() == size && s.selected() != 0
+        press(mut s, .Run("edit.undo"))
+        assert s.project.doc.nodes.len() == 0
+        // Rename, and delete after a question.
+        press(mut s, .Lib(.Rename("Stack")))
+        press(mut s, .Lib(.Name("Other")))
+        press(mut s, .Lib(.Named))
+        assert s.own.bundles[0].name == "Other"
+        press(mut s, .Lib(.AskDelete("Other")))
+        assert spoken(s).any({ x => x.starts_with("Delete bundle?") }) && s.own.bundles.len() == 1
+        press(mut s, .Lib(.DeleteBundle))
+        assert s.own.bundles.len() == 0 && window_in(dir.path()).own.bundles.len() == 0
+    }
+}
+
+test "lists, hidden parts and filters change what the library shows" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        press(mut s, .Run("library.open"))
+        let all = s.library_rows().0
+        let id = all[1].id.clone()
+        press(mut s, .Lib(.Menu(id.clone(), 100.0, 100.0)))
+        assert spoken(s).any({ x => x.starts_with("Edit connectors") }) && s.part_menu.is_some()
+        press(mut s, .Lib(.Hide(id.clone())))
+        assert s.library_rows().0.len() == all.len() - 1 && s.part_menu.is_none()
+        press(mut s, .Lib(.Hidden))
+        assert s.library_rows().0.len() == all.len()
+        press(mut s, .Lib(.New(id.clone())))
+        press(mut s, .Lib(.Name("Mine")))
+        press(mut s, .Lib(.Named))
+        assert s.own.active == "Mine" && s.library_rows().0.len() == 2
+        press(mut s, .Lib(.Remove(id)))
+        assert s.library_rows().0.len() == 0
+        press(mut s, .Lib(.List(false)))
+        assert s.own.active == ""
+        press(mut s, .Lib(.Group(false)))
+        assert s.lib.group == "posts" && s.library_rows().0.any({ r => r.title && r.id == "posts" }) && !s.library_rows().0.any({ r => r.title && r.id != "posts" })
+        assert spoken(s).any({ x => x.starts_with("Type: Posts") })
+        assert unit_system(lab_core.PartDef { id: "a", name: "", category: "", part_number: "TR50/M", geometry: .Mesh { asset: "" } }) == 1
+        assert tile_lines(all, 4)[0] == (0, 1)
+    }
+}
+
+test "a part is looked at in its own box" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        assert !can_run(s, "view.part_box")
+        let id = s.project.doc.nodes[0].id
+        select(mut s, id)
+        press(mut s, .Run("view.part_box"))
+        let name = s.name_of(id)
+        assert spoken(s).any({ x => x.starts_with("Move the part box") }) && spoken(s).any({ x => x.contains(name) })
+        let was = if s.box is .Some(b) { b.camera.turn } else { 0.0 }
+        press(mut s, .BoxAt(.Some((10.0, 10.0))))
+        press(mut s, .BoxDrag(60.0, 10.0, 50.0, 0.0))
+        assert (if s.box is .Some(b) { b.camera.turn != was && b.scene.view.faces.len() > 0 } else { false })
+        press(mut s, .Box(.Take(5.0, 5.0)))
+        press(mut s, .Box(.Pull(9000.0, 305.0)))
+        assert (if s.box is .Some(b) { b.at == (1440.0f32 - BOX_W, 300.0f32) } else { false })
+        press(mut s, .Run("selection.delete"))
+        assert s.box.is_none()
+    }
+}
+
+test "the catalog finds parts, keeps a list and says what it cannot download" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        press(mut s, .Run("catalog.open"))
+        assert s.layer == .Catalog && s.jobs.len() == 1 && spoken(s).any({ x => x.starts_with("Loading catalog") })
+        s.jobs.clear()
+        let none = lab_catalog.load_books(s.folders)
+        s.take_news(.Books { books: move none.0, warnings: move none.1 })
+        assert spoken(s).any({ x => x.starts_with("No catalogs yet.") })
+        std.sys.Fs.make_dir_all(s.folders.catalogs)?
+        std.sys.Fs.write("${s.folders.catalogs}/example.json", std.sys.Fs.read("testdata/catalog/catalog-example.json")?)?
+        let some = lab_catalog.load_books(s.folders)
+        s.take_news(.Books { books: move some.0, warnings: move some.1 })
+        let n = s.books.items.len()
+        assert n > 1 && s.shelves.total == n && spoken(s).any({ x => x.starts_with("$n parts") })
+        press(mut s, .Book(.Search("no such part")))
+        assert spoken(s).any({ x => x.starts_with("No parts match") })
+        press(mut s, .Book(.Search("")))
+        let good = ""
+        let bad = ""
+        for i in s.books.items { if i.step == "" { bad = i.part.clone() } else if !s.has_item(i) { good = i.part.clone() } }
+        if bad != "" { press(mut s, .Book(.Add(bad.clone()))); assert s.shelves.hint == "$bad has no STEP file to download." && s.own.picks.len() == 0 }
+        press(mut s, .Book(.Pick(good.clone())))
+        press(mut s, .Book(.Add(good.clone())))
+        assert spoken(s).any({ x => x.starts_with("To import (1)") }) && spoken(s).any({ x => x.starts_with("In list ") }) && window_in(dir.path()).own.picks == [good.clone()]
+        s.jobs.clear()
+        press(mut s, .Book(.Import))
+        assert s.jobs.len() == 1 && s.importing.stage == .Working && (if s.jobs[0] is .Import(o) { o.url.starts_with("https://") && o.spec.part == good } else { false })
+        // It comes back broken: the part stays in the list.
+        let a = Arrived { ticket: s.importing.ticket, purpose: .Batch, trouble: "Download failed: no answer" }
+        s.take_news(.Imported(move a))
+        assert s.message.starts_with("0 imported, 0 skipped, 1 failed") && s.own.picks.len() == 1
+        assert day_text(0) == "1970-01-01" && day_text(1798588800) == "2026-12-30" && day_text(951782400) == "2000-02-29"
+    }
+}
+
+/// The made-up page of the shop for the section that a question asks for.
+priv fn answer_of(json: str, question: str) -> Vec<u8> {
+    let out = json.clone()
+    for s in lab_catalog.SECTIONS { if question.contains("\"q\":\"$s\"") { out = json.replace("\\\"Fiber\\\"", "\\\"$s\\\"") } }
+    let b: Vec<u8> = []
+    b.push_bytes(std.bytes.of_str(out))
+    move b
+}
+
+test "an update goes on where it stopped and keeps the old parts when the shop changed" {
+    let json = provide { std.sys.Host, std.tasks.PoolTasks } { std.sys.Fs.read_text("testdata/catalog/thorlabs-search-page.json")? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let f = lab_catalog.Folders { cache: "cache" }
+        let page: Vec<u8> = [123, 125]
+        // The first question fails: the reason is told and nothing is replaced.
+        let asked: u64 = 0
+        let why = update_books(f, [], { _ => { asked += 1; (page.clone(), "no answer") } }, { _ => true })
+        assert why == "Update stopped: no answer. Press Update to continue." && asked >= 3 && (try std.sys.Fs.read("cache/thorlabs.index")).ok().is_none()
+        // An answer in another form is not taken for an empty shop.
+        let odd = update_books(f, [], { _ => (page.clone(), "") }, { _ => true })
+        assert odd.contains("no longer in the expected format")
+        assert update_books(f, [], { _ => (page.clone(), "") }, { _ => false }) == "Cancelled."
+        // Stopped after the first answer, the next update asks only for the rest.
+        let n: u64 = 0
+        assert update_books(f, [], { q => { n += 1; if n > 1 { (page.clone(), "Cancelled.") } else { (answer_of(json, q), "") } } }, { _ => true }) == "Cancelled."
+        let m: u64 = 0
+        assert update_books(f, [], { q => { m += 1; (answer_of(json, q), "") } }, { _ => true }) == "" && m == 2
+        let now = std.sys.Fs.read_text("cache/thorlabs.index")?
+        assert lab_catalog.read_index(now) is .Some(x) && x.1.len() == 2
+        // Much fewer parts than before: the old ones stay.
+        let fewer = update_books(f, [("Fiber", "Alpha", 1200)], { q => (answer_of(json, q), "") }, { _ => true })
+        assert fewer.contains("Fiber returned 1 parts, last time 1,200") && std.sys.Fs.read_text("cache/thorlabs.index")? == now
+        assert duration_text(1) == "about 1 min" && duration_text(130) == "about 1 h 5 min"
+    }
+}
+
+test "a project with a damaged part says so when it opens" provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+    // Text, words in the message.
+    for x in [("m_badtoml", "imported_box.toml"), ("m_badutf", "it is not readable text"), ("m_nodef", "not in the catalog")] {
+        let s = State.new(lab_core.default_document(), lab_core.Parts {})
+        open_path(mut s, "testdata/broken/${x.0}.labsetup")
+        assert s.message.contains(x.1)
+    }
+    for x in [("g_double_tree", "too many nodes"), ("g_nan_matrix", "not a number"), ("g_neg_mesh", "a mesh that is not there")] {
+        let s = State.new(lab_core.default_document(), lab_core.Parts {})
+        open_path(mut s, "testdata/broken/${x.0}.labsetup")
+        assert s.errands.len() == 1
+        s.receive(fetch(s.errands[0]))
+        assert s.message.contains(x.1)
+    }
+}
+
+test "a second save leaves one definition of a part, the newest" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        let d = lab_core.demo_document()
+        d.nodes = [d.nodes[0].clone()]
+        d.nodes[0].part = "imported:my box"
+        s.put(lab_file.Project { doc: move d, path: "${dir.path().replace("\\", "/")}/p.labsetup", format: .Archive })
+        let def = lab_core.PartDef { id: "imported:my box", name: "Old", category: "imported", geometry: .Parametric { generator: "post", params: lab_core.Params {} } }
+        s.add_part(def, .User)
+        press(mut s, .Run("file.save"))
+        assert s.message == "Saved" && s.project.extras.len() == 2 && s.project.extras[1].name == "thumbnail.png"
+        def.name = "New"
+        s.add_part(def, .User)
+        // A file of an older version with two of them is mended as well.
+        s.project.extras.push(lab_file.EmbeddedFile { name: "parts/other.toml", data: s.project.extras[0].data.clone() })
+        press(mut s, .Run("file.save"))
+        let p = lab_file.open(s.project.path)?
+        assert p.extras.len() == 2 && lab_catalog.parse_part(std.text.from_utf8_slice(p.extras[0].data)?)?.name == "New"
+    }
+}
+
+test "of two definitions of a part the library's counts, and without it the one that a save writes" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // A save was killed before the old file went: its name was given by another program.
+        let old = lab_core.PartDef { id: "imported:my box", name: "A, old", category: "imported", geometry: .Parametric { generator: "post", params: lab_core.Params {} } }
+        let new = lab_core.PartDef { id: "imported:my box", name: "New", category: "imported", geometry: .Parametric { generator: "post", params: lab_core.Params {} } }
+        let d = lab_core.demo_document()
+        d.nodes = [d.nodes[0].clone()]
+        d.nodes[0].part = "imported:my box"
+        let at = "${dir.path().replace("\\", "/")}/bench"
+        let extras = [lab_file.EmbeddedFile { name: "parts/${x.0}.toml", data: std.bytes.of_str(lab_catalog.part_text(x.1)) } for x in [("a mine", old.clone()), ("imported_my box", new.clone()), ("z mine", old.clone())]]
+        lab_file.save(lab_file.Project { doc: move d, path: at.clone(), format: .Folder, extras: move extras })?
+        for mine in [false, true] {
+            let s = window_in(dir.path())
+            if mine { s.add_part(new, .User) }
+            open_path(mut s, at)
+            assert s.layer == .None && s.message == "Opened." && !s.is_changed()
+            assert s.catalog.get("imported:my box") is .Some(p) && p.name == "New"
+            press(mut s, .Run("file.save"))
+            // The window that has the part in its library puts the folder in order.
+            let q = lab_file.open(at)?
+            assert s.message == "Saved" && q.extras.len() == if mine { 2 } else { 4 }
+        }
+    }
+}
+
+test "what is wrong with the library stays to be read, also with a project" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path().replace("\\", "/")
+        std.sys.Fs.make_dir_all("$at/library")?
+        std.sys.Fs.write("$at/library/library.json", std.bytes.of_str("{\"bundles\": ["))?
+        lab_file.save(lab_file.Project { doc: lab_core.demo_document(), path: "$at/p.labsetup", format: .Archive })?
+        let s = window_in(dir.path())
+        open_path(mut s, "$at/p.labsetup")
+        assert s.message == "Opened." && s.toasts.len() == 1 && s.toasts.items()[0].title.contains("damaged") && s.toasts.items()[0].is_sticky()
+        // An error of a project goes with that project.
+        s.trouble("none")
+        assert s.toasts.len() == 2
+        open_path(mut s, "$at/p.labsetup")
+        assert s.toasts.items()[0].title.contains("damaged") && !s.toasts.items().any({ i => i.title.contains("none") })
+    }
+}

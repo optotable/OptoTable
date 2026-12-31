@@ -1,0 +1,360 @@
+/// Dragging parts with the pointer: which handles a part has, and where a drag puts it. A drag is worked out
+/// from the project as it was when the pointer went down, so nothing adds up and nothing is changed here.
+namespace lab_mates
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Move, Rotate, Measure, Zone, Constrain, Aim, Camera }
+
+@derive(Copy, Eq)
+pub enum Handle {
+    /// Over the table, or the floor.
+    Plane
+    /// Up and down in its holder.
+    Slide
+    /// Around the vertical.
+    Ring
+    /// A jointed part itself: it goes along the freedoms of its joint.
+    Joint
+}
+
+/// A line of sight in the room: where it starts and its direction.
+@derive(Copy)
+pub struct Ray { from: math.DVec3, dir: math.DVec3 }
+
+const TURN_STEP: f64 = 0.2617993877991494
+const JOINT_STEP: f64 = 0.08726646259971647
+const UP: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+/// The table that a part is on: where its top is and how it is turned. The room for parts on the floor.
+pub fn root_frame(d: lab_core.Document, id: u64) -> (math.DVec3, f64) {
+    if d.root_platform(id) is .Some(p) && d.platform_pose(p) is .Some(q) { q } else { (math.DVec3.new(0.0, 0.0, 0.0), 0.0) }
+}
+
+/// The point of a part that goes on a hole: its seat, or its origin.
+priv fn local_anchor(parts: lab_core.Parts, n: lab_core.Node) -> math.DVec3 {
+    if n.shape is .Part && parts.get(n.part) is .Some(def) && def.connector("seat") is .Some(c) { return n.position.add(n.rotation.mul_vec3(c.frame.origin)) }
+    n.position
+}
+
+/// The point that a part turns around, in the room.
+pub fn anchor(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> Option<math.DVec3> {
+    let .Some(n) = d.node(id) else { return .None }
+    let root = root_frame(d, id)
+    let at = if n.parent is .Node(_) { if d.node_pose(id) is .Some(p) { p.0 } else { return .None } } else { local_anchor(parts, n) }
+    .Some(root.0.add(math.DQuat.from_rotation_z(root.1).mul_vec3(at)))
+}
+
+/// Whether a direction of a part is upright in the room.
+priv fn upright(d: lab_core.Document, id: u64, z: math.DVec3) -> bool { if d.node_pose(id) is .Some(p) { p.1.mul_vec3(z).normalize_or_zero().z.abs() > 0.9 } else { false } }
+
+/// What a constrained part may still do, and where the frame of its parent is in the room.
+pub fn constrained_motion(d: lab_core.Document, n: lab_core.Node) -> Option<(FreeMotion, (math.DVec3, math.DQuat))> {
+    let .Constrained { constraints } = n.attach else { return .None }
+    let .Some(p) = frame_of(d, n.parent) else { return .None }
+    .Some((free_motion((n.position, n.rotation), constraints), p))
+}
+
+/// The direction square to the plane in which a constrained part moves, in the frame of its parent.
+priv fn slide_normal(m: FreeMotion) -> math.DVec3 { if m.slides.len() == 2 { m.slides[0].cross(m.slides[1]).normalize_or_zero() } else { UP } }
+
+/// The direction square to the flat ring of a part, in the room.
+pub fn plane_normal(d: lab_core.Document, id: u64) -> math.DVec3 { if d.node(id) is .Some(n) && constrained_motion(d, n) is .Some(m) { m.1.1.mul_vec3(slide_normal(m.0)) } else { UP } }
+
+/// The middle and the axis of the ring that a part turns with, in the room.
+pub fn ring_axis(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> Option<(math.DVec3, math.DVec3)> {
+    let .Some(n) = d.node(id) else { return .None }
+    if constrained_motion(d, n) is .Some(m) {
+        let .Some(t) = m.0.turn else { return .None }
+        return .Some((m.1.0.add(m.1.1.mul_vec3(t.0)), m.1.1.mul_vec3(t.1)))
+    }
+    let .Some(a) = anchor(d, parts, id) else { return .None }
+    .Some((a, UP))
+}
+
+/// The handles of a part for a tool. A part that constraints hold has those of what it may still do.
+pub fn handles(d: lab_core.Document, parts: lab_core.Parts, id: u64, tool: Tool) -> Vec<Handle> {
+    let .Some(n) = d.node(id) else { return [] }
+    if n.locked || tool == .Measure || tool == .Zone || tool == .Constrain || tool == .Aim || tool == .Camera { return [] }
+    if n.attach is .Joint { joint } { return if joint.suppressed || dofs(joint.kind).len() == 0 { [] } else { [.Joint] } }
+    if constrained_motion(d, n) is .Some(f) {
+        if tool == .Rotate { return if f.0.turn.is_some() { [.Ring] } else { [] } }
+        return match f.0.slides.len() { 0 => [], 1 => [.Slide], _ => [.Plane] }
+    }
+    if tool == .Select { return [.Plane] }
+    let m = mate_frames(d, parts, n)
+    if tool == .Move {
+        // A part that slides in its holder can also be pulled off it sideways.
+        if m is .Some(f) && f.2.0 < f.2.1 { return [.Slide, .Plane] }
+        return [.Plane]
+    }
+    if n.parent is .Node(up) { return if m is .Some(f) && upright(d, up, f.0.z) { [.Ring] } else { [] } }
+    [.Ring]
+}
+
+/// The direction in which a mated or constrained part slides, in the room.
+pub fn slide_axis(d: lab_core.Document, parts: lab_core.Parts, id: u64) -> math.DVec3 {
+    if d.node(id) is .Some(n) && constrained_motion(d, n) is .Some(f) && f.0.slides.len() > 0 { return f.1.1.mul_vec3(f.0.slides[0]) }
+    if d.node(id) is .Some(n) && n.parent is .Node(up) && mate_frames(d, parts, n) is .Some(f) && d.node_pose(up) is .Some(p) {
+        return math.DQuat.from_rotation_z(root_frame(d, id).1).mul(p.1).mul_vec3(f.0.z).normalize_or_zero()
+    }
+    UP
+}
+
+/// A drag in progress.
+pub struct Drag {
+    handle: Handle
+    start: lab_core.Node
+    root: (math.DVec3, f64)
+    /// Where the pointer took hold of the part, in the room.
+    grab: math.DVec3
+    anchor: math.DVec3
+    holes: Option<lab_core.HoleSet> = .None
+    /// What a constrained part may do, and the frame of its parent in the room.
+    free: Option<(FreeMotion, (math.DVec3, math.DQuat))> = .None
+    /// The freedom of the joint that is dragged, once it is known, and the origin of the joint in the room.
+    dof: Option<u64> = .None
+    joint: Option<(math.DVec3, math.DQuat)> = .None
+}
+
+/// Begins a drag of a part at a point in the room. A part taken off another one goes on standing free.
+pub fn begin_drag(d: lab_core.Document, parts: lab_core.Parts, id: u64, handle: Handle, grab: math.DVec3) -> Option<Drag> {
+    let .Some(n) = d.node(id) else { return .None }
+    let start = n.to_owned()
+    let .Some(centre) = anchor(d, parts, id) else { return .None }
+    let free = constrained_motion(d, n)
+    if handle == .Plane && n.parent is .Node(_) && free.is_none() {
+        let .Some(p) = d.node_pose(id) else { return .None }
+        start.parent = if d.root_platform(id) is .Some(t) { .Platform(t) } else { .Room }
+        start.attach = .Free
+        start.position = p.0
+        start.rotation = p.1
+    }
+    let holes: Option<lab_core.HoleSet> = .None
+    if start.parent is .Platform(t) && d.platform(t) is .Some(p) { holes = (try lab_core.compute_holes(p)).ok() }
+    let dof: Option<u64> = .None
+    let at: Option<(math.DVec3, math.DQuat)> = .None
+    if handle == .Joint {
+        let .Joint { joint } = n.attach else { return .None }
+        if dofs(joint.kind).len() == 1 { dof = .Some(0) }
+        at = joint_origin(d, n, joint)
+        if at.is_none() { return .None }
+    }
+    .Some(Drag { handle, start: move start, root: root_frame(d, id), grab, anchor: centre, holes: move holes, free: move free, dof, joint: at })
+}
+
+/// Taking hold of the body of a part in a stack moves what can move there: the nearest part that slides, or
+/// the whole stack by its bottom part.
+pub fn begin_body_drag(d: lab_core.Document, parts: lab_core.Parts, id: u64, tool: Tool, grab: math.DVec3) -> Option<Drag> {
+    let have = handles(d, parts, id, tool)
+    if have.len() == 0 || have[0] == .Ring { return .None }
+    if stack_move(d, parts, id) is .Some(m) && d.node(id) is .Some(n) && n.parent is .Node(_) {
+        return match m {
+            .Slide(t) => if locked(d, t) { .None } else { begin_drag(d, parts, t, .Slide, grab) }
+            .Base(t) => if locked(d, t) { .None } else { begin_drag(d, parts, t, .Plane, grab) }
+        }
+    }
+    begin_drag(d, parts, id, if have.contains(.Joint) { .Joint } else if have.contains(.Plane) { .Plane } else { .Slide }, grab)
+}
+
+priv fn locked(d: lab_core.Document, id: u64) -> bool { if d.node(id) is .Some(n) { n.locked } else { true } }
+
+/// Where a line of sight meets the level plane at height `z`.
+pub fn on_plane(r: Ray, z: f64) -> Option<math.DVec3> {
+    if r.dir.z.abs() < 1e-9 { return .None }
+    let t = (z - r.from.z) / r.dir.z
+    if t > 0.0 { .Some(r.from.add(r.dir.scale(t))) } else { .None }
+}
+
+/// How far along a line lies the point nearest to a line of sight.
+priv fn along(p: math.DVec3, axis: math.DVec3, r: Ray) -> Option<f64> {
+    let dir = r.dir.normalize_or_zero()
+    let w = p.sub(r.from)
+    let b = axis.dot(dir)
+    let e = 1.0 - b * b
+    if e.abs() < 1e-6 { return .None }
+    .Some((b * dir.dot(w) - axis.dot(w)) / e)
+}
+
+/// The edit for the dragged part with the pointer on `ray`. Moves go from hole to hole; with `ctrl` by whole
+/// millimetres, and with `shift` freely. Turns go by 15 degrees and slides by 1 mm, or freely with `shift`.
+pub fn Drag.update(g: Drag, d: lab_core.Document, parts: lab_core.Parts, ray: Ray, shift: bool, ctrl: bool) -> Option<lab_core.Command> {
+    let s = g.start
+    if g.free is .Some(f) { return g.free_update(f.0, f.1, ray, shift) }
+    match g.handle {
+        .Joint => {
+            let .Joint { joint } = s.attach else { return .None }
+            let .Some(i) = g.dof else { return .None }
+            let .Some(at) = g.joint else { return .None }
+            let way = dofs(joint.kind)[i]
+            let axis = way.axis(at.1)
+            if way.turns() {
+                let .Some(raw) = angle_about(at.0, axis, g.grab, ray) else { return .None }
+                return g.joint_value(i, joint.values[i] + (if shift { raw } else { std.f64.round(raw / JOINT_STEP) * JOINT_STEP }))
+            }
+            let .Some(t) = along(g.grab, axis, ray) else { return .None }
+            g.joint_value(i, joint.values[i] + (if shift { t } else { std.f64.round(t) }))
+        }
+        .Plane => {
+            let .Some(p) = on_plane(ray, g.grab.z) else { return .None }
+            let by = math.DQuat.from_rotation_z(-g.root.1).mul_vec3(p.sub(g.grab))
+            let from = local_anchor(parts, s)
+            let to = math.DVec2.new(from.x + by.x, from.y + by.y)
+            let attach: lab_core.Attach = .Free
+            if ctrl { to = math.DVec2.new(std.f64.round(to.x), std.f64.round(to.y)) } else if !shift && g.holes is .Some(h) {
+                if snap(h, to, h.pitch.x.max(h.pitch.y)) is .Some(hit) { to = hit.position; attach = .Hole { hole: hit.hole } }
+            }
+            let at = math.DVec3.new(s.position.x + to.x - from.x, s.position.y + to.y - from.y, s.position.z)
+            .Some(.SetAttach { id: s.id, parent: s.parent, attach: move attach, position: at, rotation: s.rotation })
+        }
+        .Slide => {
+            let .Mate { slide, .. } = s.attach else { return .None }
+            let .Some(t) = along(g.grab, slide_axis(d, parts, s.id), ray) else { return .None }
+            slide_to(d, parts, s.id, if shift { slide + t } else { std.f64.round(slide + t) })
+        }
+        .Ring => {
+            let .Some(p) = on_plane(ray, g.grab.z) else { return .None }
+            let a = g.grab.sub(g.anchor)
+            let b = p.sub(g.anchor)
+            if a.x * a.x + a.y * a.y < 1e-12 || b.x * b.x + b.y * b.y < 1e-12 { return .None }
+            let raw = std.f64.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y)
+            turn_node(d, parts, s.id, if shift { raw } else { std.f64.round(raw / TURN_STEP) * TURN_STEP })
+        }
+    }
+}
+
+/// The angle about an axis from where the part was taken to where a line of sight meets the plane square to it.
+priv fn angle_about(o: math.DVec3, axis: math.DVec3, grab: math.DVec3, r: Ray) -> Option<f64> {
+    let down = r.dir.dot(axis)
+    if down.abs() < 1e-9 { return .None }
+    let t = o.sub(r.from).dot(axis) / down
+    if t <= 0.0 { return .None }
+    let a = grab.sub(o)
+    let b = r.from.add(r.dir.scale(t)).sub(o)
+    a = a.sub(axis.scale(a.dot(axis)))
+    b = b.sub(axis.scale(b.dot(axis)))
+    if a.length() < 1e-6 || b.length() < 1e-6 { return .None }
+    .Some(std.f64.atan2(axis.dot(a.cross(b)), a.dot(b)))
+}
+
+/// A drag along what the constraints leave free, worked out in the frame of the parent.
+priv fn Drag.free_update(g: Drag, m: FreeMotion, base: (math.DVec3, math.DQuat), ray: Ray, shift: bool) -> Option<lab_core.Command> {
+    let inv = base.1.inverse()
+    let r = Ray { from: inv.mul_vec3(ray.from.sub(base.0)), dir: inv.mul_vec3(ray.dir) }
+    let grab = inv.mul_vec3(g.grab.sub(base.0))
+    match g.handle {
+        .Plane => {
+            let n = slide_normal(m)
+            let down = r.dir.dot(n)
+            if down.abs() < 1e-9 { return .None }
+            let t = grab.sub(r.from).dot(n) / down
+            if t <= 0.0 { return .None }
+            .Some(g.shifted(r.from.add(r.dir.scale(t)).sub(grab)))
+        }
+        .Slide => {
+            if m.slides.len() == 0 { return .None }
+            let .Some(t) = along(grab, m.slides[0], r) else { return .None }
+            .Some(g.shifted(m.slides[0].scale(if shift { t } else { std.f64.round(t) })))
+        }
+        .Ring => {
+            let .Some(axis) = m.turn else { return .None }
+            let .Some(raw) = angle_about(axis.0, axis.1, grab, r) else { return .None }
+            .Some(g.turned(axis, if shift { raw } else { std.f64.round(raw / TURN_STEP) * TURN_STEP }))
+        }
+        .Joint => .None
+    }
+}
+
+priv fn Drag.shifted(g: Drag, by: math.DVec3) -> lab_core.Command { let s = g.start; .SetAttach { id: s.id, parent: s.parent, attach: s.attach.clone(), position: s.position.add(by), rotation: s.rotation } }
+
+priv fn Drag.turned(g: Drag, axis: (math.DVec3, math.DVec3), angle: f64) -> lab_core.Command {
+    let s = g.start
+    let to = turn_about((s.position, s.rotation), axis.0, math.DQuat.from_axis_angle(axis.1, angle))
+    .SetAttach { id: s.id, parent: s.parent, attach: s.attach.clone(), position: to.0, rotation: to.1.normalize_or_identity() }
+}
+
+priv fn Drag.joint_value(g: Drag, i: u64, to: f64) -> Option<lab_core.Command> {
+    let .Joint { joint } = g.start.attach else { return .None }
+    let j = joint.clone()
+    j.values[i] = to
+    j = within_limits(j)
+    let at = joint_pose(j)
+    .Some(.SetAttach { id: g.start.id, parent: g.start.parent, attach: .Joint { joint: move j }, position: at.0, rotation: at.1 })
+}
+
+/// The edit for a typed number: a move goes so many mm in the direction of the drag, a slide goes to that
+/// place, and a turn goes by so many degrees. `last` is where the drag has the part now.
+pub fn Drag.exact(g: Drag, d: lab_core.Document, parts: lab_core.Parts, to: f64, last: math.DVec3) -> Option<lab_core.Command> {
+    let s = g.start
+    if g.free is .Some(f) {
+        return match g.handle {
+            .Plane => { let way = last.sub(s.position).normalize_or_zero(); if way == ZERO3 { .None } else { .Some(g.shifted(way.scale(to))) } }
+            .Slide => if f.0.slides.len() == 0 { .None } else { .Some(g.shifted(f.0.slides[0].scale(to))) }
+            _ => if f.0.turn is .Some(axis) { .Some(g.turned(axis, lab_core.to_radians(to))) } else { .None }
+        }
+    }
+    match g.handle {
+        .Plane => {
+            let way = math.DVec2.new(last.x - s.position.x, last.y - s.position.y).normalize_or_zero()
+            if way == math.DVec2.ZERO { return .None }
+            .Some(.SetAttach { id: s.id, parent: s.parent, attach: .Free, position: s.position.add(way.scale(to).extend(0.0)), rotation: s.rotation })
+        }
+        .Slide => slide_to(d, parts, s.id, to)
+        .Ring => turn_node(d, parts, s.id, lab_core.to_radians(to))
+        .Joint => {
+            let .Joint { joint } = s.attach else { return .None }
+            let i = g.dof ?? 0
+            g.joint_value(i, if dofs(joint.kind)[i].turns() { joint.values[i] + lab_core.to_radians(to) } else { to })
+        }
+    }
+}
+
+/// The direction in which a constrained part slides, in the frame of its parent.
+pub fn Drag.slide_way(g: Drag) -> math.DVec3 { if g.free is .Some(f) && f.0.slides.len() > 0 { f.0.slides[0] } else { UP } }
+
+/// Where the joint of the dragged part is now, and whether that is an angle.
+pub fn Drag.joint_now(g: Drag, n: lab_core.Node) -> (f64, bool) { if n.attach is .Joint { joint } { let i = g.dof ?? 0; (joint.values[i], dofs(joint.kind)[i].turns()) } else { (0.0, false) } }
+
+/// Whether a typed number is an angle in degrees, and not a length.
+pub fn Drag.in_degrees(g: Drag) -> bool { g.handle == .Ring || g.handle == .Joint && g.start.attach is .Joint { joint } && dofs(joint.kind)[g.dof ?? 0].turns() }
+
+/// The directions in the room in which the part would move with each freedom of its joint.
+pub fn Drag.joint_ways(g: Drag) -> Vec<math.DVec3> {
+    let .Joint { joint } = g.start.attach else { return [] }
+    let .Some(at) = g.joint else { return [] }
+    [if w.turns() { w.axis(at.1).cross(g.grab.sub(at.0)).normalize_or_zero() } else { w.axis(at.1) } for w in dofs(joint.kind)]
+}
+
+/// The edit that turns one part around the vertical through its anchor. A mated part twists in its holder.
+pub fn turn_node(d: lab_core.Document, parts: lab_core.Parts, id: u64, angle: f64) -> Option<lab_core.Command> {
+    let .Some(s) = d.node(id) else { return .None }
+    if s.attach is .Mate { self_conn, parent_conn, slide, twist } {
+        let .Some(f) = mate_frames(d, parts, s) else { return .None }
+        let to = twist + (if slide_axis(d, parts, id).z < 0.0 { -angle } else { angle })
+        let pose = mate_pose(f.0, f.1, slide, to)
+        return .Some(.SetAttach { id, parent: s.parent, attach: .Mate { self_conn: self_conn.clone(), parent_conn: parent_conn.clone(), slide, twist: to }, position: pose.0, rotation: pose.1 })
+    }
+    let spin = math.DQuat.from_rotation_z(angle)
+    let pivot = local_anchor(parts, s)
+    .Some(.SetAttach { id, parent: s.parent, attach: s.attach.clone(), position: pivot.add(spin.mul_vec3(s.position.sub(pivot))), rotation: spin.mul(s.rotation).normalize_or_identity() })
+}
+
+/// The edit for everything that is selected, from the edit of the dragged part.
+pub fn Drag.with_others(g: Drag, d: lab_core.Document, parts: lab_core.Parts, move lead: lab_core.Command, selected: Vec<u64>) -> lab_core.Command fails { lab_core.CommandError } {
+    let id = g.start.id
+    if g.handle == .Slide && g.free.is_none() {
+        let was: f64 = if g.start.attach is .Mate { slide, .. } { slide } else { 0.0 }
+        let now: f64 = if lead is .SetAttach { attach, .. } && attach is .Mate { slide, .. } { slide } else { was }
+        let more = slide_others(d, parts, id, now - was, selected)
+        if more.len() == 0 { return move lead }
+        let all: Vec<lab_core.Command> = [move lead]
+        all.append_move(move more)
+        return .Batch(move all)
+    }
+    let root = d.chain_root(id)
+    let others: Vec<u64> = [r for r in d.chain_roots(selected) if r != root]
+    if others.len() == 0 || g.handle == .Ring || g.handle == .Joint { return move lead }
+    move_block(d, move lead, others)?
+}
+
+/// How the edit of a drag is called in the undo list.
+pub fn Drag.label(g: Drag) -> str { "${if g.handle == .Ring { "Rotate" } else { "Move" }} ${g.start.name}" }

@@ -1,0 +1,953 @@
+/// Draws the 3D view into pixels. The rules for light, holes and shadows are those of LabSetup's viewport.
+namespace lab_render
+
+/// What a picture shows besides the scene and the camera. Colours of the sky are stored values from 0 to 255.
+@derive(Copy, Eq)
+pub struct Shot {
+    wide: u64, high: u64
+    table: u64 = 0, hover: u64 = 0
+    beams: bool = true
+    /// The zones of this table are drawn, and parts and beams are pale; 0 for none.
+    zoned: u64 = 0
+    /// One look per pixel in place of four, while things move.
+    quick: bool = false
+    shadows: bool = true
+    /// Behind the room: the colour in the middle, a bit over half way out, and in the corners.
+    sky: [math.Vec3; 3]
+    /// The picture is clear behind the room, in place of the sky.
+    clear: bool = false
+}
+
+/// A triangle on the page. `w` is one over the distance and changes evenly over the page.
+@repr(C) @derive(Copy)
+pub struct Flat { x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, w: f32, wx: f32, wy: f32, face: u32 }
+
+/// The page is drawn in strips of rows, each by its own worker.
+const STRIP: u64 = 24
+/// Where a pixel is looked at, from its middle.
+const LOOK_X: [f32; 4] = [-0.125, 0.375, -0.375, 0.125]
+const LOOK_Y: [f32; 4] = [-0.375, -0.125, 0.125, 0.375]
+priv const EMPTY: u32 = 4294967295
+
+priv struct Strip { depth: Vec<f32> = [], face: Vec<u32> = [], light: Vec<f32> = [], full: Vec<f32> = [], out: Vec<u8> = [], rows: u64 = 0 }
+
+/// The shadow picture as the main light sees it.
+priv struct Shade { side: u64 = 0, x: math.Vec3 = NONE, y: math.Vec3 = NONE, z: math.Vec3 = NONE, left: f32 = 0.0, low: f32 = 0.0, depth: Vec<f32> = [] }
+
+/// Faces that go through the page together, by one worker.
+priv const HEAP: u64 = 4096
+
+/// Some faces of the scene on the page. `list` holds the numbers of the plain ones for each strip after
+/// each other, and `starts` where a strip begins in it.
+priv struct Batch { solid: Vec<Flat> = [], clear: Vec<Flat> = [], starts: Vec<u32> = [], list: Vec<u32> = [], next: Vec<u32> = [] }
+
+/// Memory that is kept from picture to picture, and the finished pixels: red, green, blue, alpha.
+pub struct Painter {
+    strips: Vec<Strip> = []
+    batches: Vec<Batch> = []
+    runs: Vec<(u64, u64)> = []
+    clear: Vec<Flat> = []
+    hidden: Vec<bool> = []
+    /// How many triangles the last picture was made of.
+    pub drawn: u64 = 0
+    shade: Shade = Shade {}
+    shade_of: u64 = 0
+    tables: Tables = Tables {}
+    pub pixels: Vec<u8> = []
+}
+
+/// Look-up tables for the tone curve and for stored colour values.
+pub struct Tables { tone: Vec<f32> = [], step: Vec<f32> = [], store: Vec<f32> = [], fade: Vec<f32> = [], open: Vec<f32> = [] }
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn holds(list: [u64], x: u32) -> bool { for i in list { if i == x.to_u64() { return true } }; false }
+
+pub fn Tables.new() -> Tables {
+    let t = Tables {}
+    let text: [u8] = TONE
+    for i in 0..text.len() / 2 { t.tone.push((digit(text[2 * i]) * 16 + digit(text[2 * i + 1])).to_f32()) }
+    let whole = std.f64.ln(1.0 + (TONE_HIGH / TONE_LOW).to_f64())
+    for i in 0..1536u64 {
+        let x = std.f32.from_bits((((127u64 + i / 128) << 23) + ((i % 128) << 16)).to_u32()).to_f64()
+        t.step.push((std.f64.ln(x) / whole).min(0.99999).to_f32() * (TONE_SIDE - 1).to_f32())
+    }
+    t.step.push(t.step[t.step.len() - 1])
+    for i in 0..258u64 { t.fade.push(std.f64.exp(-6.4324 * i.to_f64() / 256.0).to_f32()) }
+    for i in 0..4097u64 {
+        let x = i.to_f64() / 4096.0
+        t.store.push((255.0 * (if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 })).to_f32())
+    }
+    for i in 0..257u64 { t.open.push(light_of(i.to_f64() / 255.0)) }
+    move t
+}
+
+/// Where an amount of light lies along a side of the tone table.
+@inline
+fn Tables.place(t: Tables, v: f32) -> f32 {
+    let bits = (1.0 + v.max(0.0).min(15.9) / TONE_LOW).to_bits()
+    let i = (bits >> 16).to_u64() - 16256
+    let a = t.step[i]
+    a + (t.step[i + 1] - a) * (bits & 65535).to_f32() * 0.0000152587890625
+}
+
+/// Light to stored colour values from 0 to 255, by LabSetup's tone curve.
+@inline
+priv fn Tables.toned(t: Tables, c: math.Vec3) -> math.Vec3 {
+    let n: u64 = TONE_SIDE
+    let r = t.place(c.x)
+    let g = t.place(c.y)
+    let b = t.place(c.z)
+    let ri = r.to_u64()
+    let gi = g.to_u64()
+    let bi = b.to_u64()
+    let rf = r - ri.to_f32()
+    let gf = g - gi.to_f32()
+    let bf = b - bi.to_f32()
+    let at = ((ri * n + gi) * n + bi) * 3
+    let out = NONE
+    for k in 0..8u64 {
+        let wr = if k & 1 == 1 { rf } else { 1.0 - rf }
+        let wg = if k & 2 == 2 { gf } else { 1.0 - gf }
+        let wb = if k & 4 == 4 { bf } else { 1.0 - bf }
+        let w = wr * wg * wb
+        let p = at + ((k & 1) * n * n + (k / 2 & 1) * n + k / 4) * 3
+        out = math.Vec3.new(out.x + w * t.tone[p], out.y + w * t.tone[p + 1], out.z + w * t.tone[p + 2])
+    }
+    out
+}
+
+priv const EXPOSURE: f32 = 0.0010022
+/// Towards the two lights, and how strong they are.
+const KEY: math.Vec3 = math.Vec3 { x: 0.3705, y: -0.5187, z: 0.7707 }
+const FILL: math.Vec3 = math.Vec3 { x: -0.7104, y: 0.4736, z: 0.5209 }
+const KEY_LIGHT: f32 = 9.0198
+const FILL_LIGHT: math.Vec3 = math.Vec3 { x: 1.5127, y: 1.8675, z: 2.5055 }
+const AROUND: math.Vec3 = math.Vec3 { x: 0.11128, y: 0.12626, z: 0.16035 }
+const ACCENT: math.Vec3 = math.Vec3 { x: 0.003035, y: 0.230740, z: 1.0 }
+/// Parts that overlap.
+const CLASH: math.Vec3 = math.Vec3 { x: 0.8879, y: 0.0331, z: 0.0331 }
+
+/// Light from one lamp by the rules of Filament and Bevy: Burley for the matt part, GGX for the shine.
+@inline
+priv fn lamp(n: math.Vec3, v: math.Vec3, l: math.Vec3, nv: f32, matt: math.Vec3, f0: math.Vec3, rough: f32, more: f32) -> math.Vec3 {
+    let nl = n.dot(l)
+    if nl <= 0.0 { return NONE }
+    let h0 = l.add(v)
+    let h = h0.scale(1.0 / h0.length_sq().max(1e-12).sqrt())
+    let nh = n.dot(h).clamp(0.0, 1.0)
+    let lh = l.dot(h).clamp(0.0, 1.0)
+    let a = nh * rough
+    let k = rough / (1.0 - nh * nh + a * a)
+    let d = k * k * 0.31830987
+    let a2 = rough * rough
+    let vis = 0.5 / (nl * ((nv - a2 * nv) * nv + a2).sqrt() + nv * ((nl - a2 * nl) * nl + a2).sqrt())
+    let s = 1.0 - lh
+    let p = s * s * s * s * s
+    let f90 = (f0.x + f0.y + f0.z) * 16.5
+    let fr = f0.add(math.Vec3.splat(f90.min(1.0)).sub(f0).scale(p)).scale(d * vis)
+    let shine = fr.mul(math.Vec3.new(1.0 + f0.x * more, 1.0 + f0.y * more, 1.0 + f0.z * more))
+    let g90 = 0.5 + 2.0 * rough * lh * lh
+    let sl = 1.0 - nl
+    let sv = 1.0 - nv
+    let matt_part = (1.0 + (g90 - 1.0) * sl * sl * sl * sl * sl) * (1.0 + (g90 - 1.0) * sv * sv * sv * sv * sv) * 0.31830987
+    matt.scale(matt_part).add(shine).scale(nl)
+}
+
+/// The even light from all sides, for a colour and a roughness: how much of the colour and how much white.
+@inline
+priv fn even(t: Tables, rough: f32, nv: f32) -> (f32, f32) {
+    let rx = 1.0 - rough
+    let ry = 0.0425 - 0.0275 * rough
+    let a = (rx * rx).min(t.fade[(nv * 256.0).to_u64()]) * rx + ry
+    ((-1.04 * a + 1.04 - 0.572 * rough).max(0.00005), (1.04 * a - 0.04 + 0.022 * rough).max(0.00005))
+}
+
+priv fn lit(t: Tables, m: Stuff, color: math.Vec3, metal: f32, rough: f32, n: math.Vec3, v: math.Vec3, sun: f32, glow: f32) -> math.Vec3 {
+    let nv = n.dot(v).clamp(0.0001, 1.0)
+    let matt = color.scale(1.0 - metal)
+    let f0 = math.Vec3.splat(m.shine * (1.0 - metal)).add(color.scale(metal))
+    let ab = even(t, rough, nv)
+    let more = 1.0 / (ab.0 + ab.1) - 1.0
+    let r = rough * rough
+    let out = NONE
+    if sun > 0.0 { out = lamp(n, v, KEY, nv, matt, f0, r, more).scale(KEY_LIGHT * sun) }
+    out = out.add(lamp(n, v, FILL, nv, matt, f0, r, more).mul(FILL_LIGHT))
+    let one = even(t, 1.0, nv)
+    let soft = matt.scale(one.0).add(math.Vec3.splat(one.1)).add(f0.scale(ab.0).add(math.Vec3.splat(ab.1)).scale(((f0.x + f0.y + f0.z) * 16.5).min(1.0)))
+    out.add(soft.mul(AROUND)).add(math.Vec3.splat(glow))
+}
+
+const SHADOW_STEP: f32 = 8.79
+
+/// Draws the shadow picture. It has the coarse steps of LabSetup's: 9 metres over 1024 points.
+fn Shade.draw(mut h: Shade, s: Scene) {
+    let runs = shade_runs(s)
+    let way = shade_ways()
+    h.z = KEY
+    h.x = way.0
+    h.y = way.1
+    let lo = (1e9f32, 1e9f32)
+    let hi = (-1e9f32, -1e9f32)
+    for r in runs { for i in r.0..r.1 {
+        let f = s.faces[i]
+        if !f.dark { continue }
+        for p in [f.a, f.b, f.c] {
+            let x = p.dot(h.x)
+            let y = p.dot(h.y)
+            lo = (lo.0.min(x), lo.1.min(y))
+            hi = (hi.0.max(x), hi.1.max(y))
+        }
+    } }
+    h.side = 0
+    h.depth.clear()
+    let place = shade_place(lo, hi)
+    h.left = place.0
+    h.low = place.1
+    h.side = place.2
+    if h.side == 0 { return }
+    h.depth = Vec.filled(h.side * h.side, -1e9f32)
+    for r in runs { for i in r.0..r.1 {
+        let f = s.faces[i]
+        if !f.dark || f.flat.dot(KEY) <= 0.0 { continue }
+        let p = [f.a, f.b, f.c]
+        let q = [((p[0].dot(h.x) - h.left) / SHADOW_STEP, (p[0].dot(h.y) - h.low) / SHADOW_STEP), ((p[1].dot(h.x) - h.left) / SHADOW_STEP, (p[1].dot(h.y) - h.low) / SHADOW_STEP), ((p[2].dot(h.x) - h.left) / SHADOW_STEP, (p[2].dot(h.y) - h.low) / SHADOW_STEP)]
+        let area = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[1].1 - q[0].1) * (q[2].0 - q[0].0)
+        if area.abs() < 1e-9 { continue }
+        let y0 = (q[0].1.min(q[1].1).min(q[2].1) - 0.5).ceil().max(0.0).to_u64()
+        let y1 = least((q[0].1.max(q[1].1).max(q[2].1) + 0.5).floor().max(0.0).to_u64(), h.side)
+        let x0 = (q[0].0.min(q[1].0).min(q[2].0) - 0.5).ceil().max(0.0).to_u64()
+        let x1 = least((q[0].0.max(q[1].0).max(q[2].0) + 0.5).floor().max(0.0).to_u64(), h.side)
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = x.to_f32() + 0.5
+                let py = y.to_f32() + 0.5
+                let u = ((px - q[0].0) * (q[2].1 - q[0].1) - (py - q[0].1) * (q[2].0 - q[0].0)) / area
+                let v = ((q[1].0 - q[0].0) * (py - q[0].1) - (q[1].1 - q[0].1) * (px - q[0].0)) / area
+                if u < 0.0 || v < 0.0 || u + v > 1.0 { continue }
+                let d = p[0].dot(KEY) * (1.0 - u - v) + p[1].dot(KEY) * u + p[2].dot(KEY) * v
+                if d > h.depth[y * h.side + x] { h.depth[y * h.side + x] = d }
+            }
+        }
+    } }
+}
+
+/// How much of the main light reaches a point: the mean of the four nearest shadow points.
+@inline
+fn Shade.at(h: Shade, p: math.Vec3, n: math.Vec3) -> f32 {
+    if h.side == 0 { return 1.0 }
+    let q = p.add(n.scale(1.8 * SHADOW_STEP)).add(KEY.scale(20.0))
+    let x = (q.dot(h.x) - h.left) / SHADOW_STEP - 0.5
+    let y = (q.dot(h.y) - h.low) / SHADOW_STEP - 0.5
+    let most = (h.side - 1).to_f32()
+    if x < 0.0 || y < 0.0 || x >= most || y >= most { return 1.0 }
+    let xi = x.to_u64()
+    let yi = y.to_u64()
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let d = q.dot(KEY)
+    let k = yi * h.side + xi
+    let a: f32 = if h.depth[k] > d { 0.0 } else { 1.0 }
+    let b: f32 = if h.depth[k + 1] > d { 0.0 } else { 1.0 }
+    let c: f32 = if h.depth[k + h.side] > d { 0.0 } else { 1.0 }
+    let e: f32 = if h.depth[k + h.side + 1] > d { 0.0 } else { 1.0 }
+    (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + e * fx) * fy
+}
+
+/// The camera in single numbers.
+@derive(Copy)
+pub struct Eye { at: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3, flat: bool, k: f32, half_w: f32, half_h: f32, near: f32 }
+
+fn Camera.look(c: Camera, wide: u64, high: u64) -> Eye {
+    let a = c.axes()
+    let k = high.to_f64() * FOCUS / (if c.flat { c.distance } else { 1.0 })
+    Eye { at: v3(c.eye()), x: v3(a.0), y: v3(a.1), z: v3(a.2), flat: c.flat, k: k.to_f32(), half_w: wide.to_f32() / 2.0, half_h: high.to_f32() / 2.0, near: NEAR.to_f32() }
+}
+
+/// Where the line of sight through a page point meets the plane of a face, and the way there.
+@inline
+fn Eye.hit(e: Eye, f: Face, x: f32, y: f32) -> (math.Vec3, math.Vec3, f32) {
+    let u = (x - e.half_w) / e.k
+    let v = (e.half_h - y) / e.k
+    let from = if e.flat { e.at.add(e.x.scale(u)).add(e.y.scale(v)) } else { e.at }
+    let dir = if e.flat { e.z } else { e.z.add(e.x.scale(u)).add(e.y.scale(v)) }
+    let far = f.a.sub(from).dot(f.flat) / dir.dot(f.flat)
+    (from.add(dir.scale(far)), dir, far)
+}
+
+/// True when a wall stands between the eye and what it looks at, by LabSetup's rule.
+pub fn wall_hides(w: Wall, eye: math.DVec3, targets: [math.DVec3]) -> bool {
+    let from = math.DVec2.new(eye.x, eye.y)
+    if from.sub(w.inner.0).dot(w.outward) > w.thickness + 50.0 { return true }
+    let quad = [w.inner.0, w.inner.1, w.outer.1, w.outer.0]
+    let middle = w.inner.0.add(w.inner.1).add(w.outer.0).add(w.outer.1).scale(0.25)
+    for t in targets {
+        let dir = math.DVec2.new(t.x, t.y).sub(from)
+        let t0: f64 = 0.0
+        let t1: f64 = 1.0
+        for i in 0..4u64 {
+            let p = quad[i]
+            let e = quad[(i + 1) % 4].sub(p)
+            let n = math.DVec2.new(e.y, -e.x)
+            if n.dot(middle.sub(p)) > 0.0 { n = n.scale(-1.0) }
+            let over = n.dot(from.sub(p))
+            let along = n.dot(dir)
+            if along.abs() < 1e-12 { if over > 0.0 { t1 = -1.0 } } else if along < 0.0 { t0 = t0.max(-over / along) } else { t1 = t1.min(-over / along) }
+        }
+        if t0 <= t1 && (eye.z + (t.z - eye.z) * t0).min(eye.z + (t.z - eye.z) * t1) <= w.height { return true }
+    }
+    false
+}
+
+/// Which walls are not drawn. From above all of them are.
+priv fn hidden_walls(s: Scene, c: Camera, mut out: Vec<bool>) {
+    out.clear()
+    let at = c.eye()
+    let targets: Vec<math.DVec3> = [c.target]
+    for t in s.tops { targets.push(t) }
+    for w in s.walls { out.push(s.clears && !c.flat && wall_hides(w, at, targets)) }
+}
+
+/// Puts a face on the page, cut off at the eye.
+priv fn drop(e: Eye, f: Face, id: u32, page: (f32, f32), mut out: Vec<Flat>) {
+    let raw = [f.a, f.b, f.c]
+    let seen = [NONE, NONE, NONE]
+    for i in 0..3u64 { let d = raw[i].sub(e.at); seen[i] = math.Vec3.new(d.dot(e.x), d.dot(e.y), d.dot(e.z)) }
+    let q = [(0.0f32, 0.0f32, 0.0f32), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    if e.flat || (seen[0].z >= e.near && seen[1].z >= e.near && seen[2].z >= e.near) {
+        for i in 0..3u64 { q[i] = put(e, seen[i]) }
+        flat(q[0], q[1], q[2], id, page, mut out)
+        return
+    }
+    let v: Vec<math.Vec3> = []
+    for i in 0..3u64 {
+        let a = seen[i]
+        let b = seen[(i + 1) % 3]
+        if a.z >= e.near { v.push(a) }
+        if (a.z >= e.near) != (b.z >= e.near) { v.push(a.add(b.sub(a).scale((e.near - a.z) / (b.z - a.z)))) }
+    }
+    for i in 2..v.len() { flat(put(e, v[0]), put(e, v[i - 1]), put(e, v[i]), id, page, mut out) }
+}
+
+@inline
+priv fn put(e: Eye, p: math.Vec3) -> (f32, f32, f32) {
+    // Without perspective nearer still has to be larger.
+    if e.flat { return (e.half_w + p.x * e.k, e.half_h - p.y * e.k, 100000.0 - p.z) }
+    let w = 1.0 / p.z
+    (e.half_w + p.x * e.k * w, e.half_h - p.y * e.k * w, w)
+}
+
+priv fn flat(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), face: u32, page: (f32, f32), mut out: Vec<Flat>) {
+    let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    if area.abs() < 1e-7 || a.1.max(b.1).max(c.1) < 0.0 || a.1.min(b.1).min(c.1) > page.1 || a.0.max(b.0).max(c.0) < 0.0 || a.0.min(b.0).min(c.0) > page.0 { return }
+    let wx = ((b.2 - a.2) * (c.1 - a.1) - (c.2 - a.2) * (b.1 - a.1)) / area
+    let wy = ((c.2 - a.2) * (b.0 - a.0) - (b.2 - a.2) * (c.0 - a.0)) / area
+    out.push(Flat { x0: a.0, y0: a.1, x1: b.0, y1: b.1, x2: c.0, y2: c.1, w: a.2 - wx * a.0 - wy * a.1, wx, wy, face })
+}
+
+/// The part of a line of the page inside a triangle. Two triangles that share a side get the same number
+/// for it, so nothing shines through between them.
+@inline
+priv fn Flat.span(t: Flat, y: f32) -> (f32, f32) {
+    let lo: f32 = 1e9
+    let hi: f32 = -1e9
+    if (t.y0 <= y) != (t.y1 <= y) { let x = cross_at(t.x0, t.y0, t.x1, t.y1, y); lo = lo.min(x); hi = hi.max(x) }
+    if (t.y1 <= y) != (t.y2 <= y) { let x = cross_at(t.x1, t.y1, t.x2, t.y2, y); lo = lo.min(x); hi = hi.max(x) }
+    if (t.y2 <= y) != (t.y0 <= y) { let x = cross_at(t.x2, t.y2, t.x0, t.y0, y); lo = lo.min(x); hi = hi.max(x) }
+    (lo, hi)
+}
+
+@inline
+priv fn cross_at(x0: f32, y0: f32, x1: f32, y1: f32, y: f32) -> f32 {
+    if y0 < y1 { x0 + (x1 - x0) * ((y - y0) / (y1 - y0)) } else { x1 + (x0 - x1) * ((y - y1) / (y0 - y1)) }
+}
+
+/// The first pixel whose look point is at or right of `x`.
+@inline
+priv fn pixel(x: f32, off: f32, wide: u64) -> u64 { let p = (x - off - 0.5).ceil(); if p <= 0.0 { 0 } else { least(p.to_u64(), wide) } }
+
+@inline
+priv fn fill(mut depth: [f32], mut face: [u32], n: u64, w: f32, wx: f32, id: u32) {
+    for i in 0..n {
+        let here = w + wx * i.to_f32()
+        if here > depth[i] { depth[i] = here; face[i] = id }
+    }
+}
+
+@inline
+fn Strip.repeat(mut b: Strip, from: u64, to: u64) {
+    b.full[to] = b.full[from]
+    b.light[3 * to] = b.light[3 * from]
+    b.light[3 * to + 1] = b.light[3 * from + 1]
+    b.light[3 * to + 2] = b.light[3 * from + 2]
+}
+
+/// Draws one strip of the page.
+fn Strip.draw(mut b: Strip, index: u64, s: Scene, e: Eye, shot: Shot, batches: [Batch], clear: [Flat], tint: [u64], shade: Shade, tables: Tables) {
+    let wide = shot.wide
+    let top = index * STRIP
+    let rows = least(STRIP, shot.high - top)
+    let looks: u64 = if shot.quick { 1 } else { 4 }
+    let size = wide * rows
+    if b.depth.len() != size * looks || b.full.len() != size {
+        b.depth = Vec.filled(size * looks, 0.0f32)
+        b.face = Vec.filled(size * looks, EMPTY)
+        b.light = Vec.filled(size * 3, 0.0f32)
+        b.full = Vec.filled(size, 0.0f32)
+        b.out = Vec.filled(size * 4, 255u8)
+    } else {
+        for i in 0..size * looks { b.depth[i] = 0.0; b.face[i] = EMPTY }
+    }
+    b.rows = rows
+    let y0 = top.to_f32()
+    let y1 = (top + rows).to_f32()
+    for heap in batches { for k in heap.starts[index]..heap.starts[index + 1] {
+        let t = heap.solid[heap.list[k.to_u64()].to_u64()]
+        let first = t.y0.min(t.y1).min(t.y2)
+        let last = t.y0.max(t.y1).max(t.y2)
+        if last < y0 || first > y1 { continue }
+        let r0 = (first - y0 - 1.0).max(0.0).to_u64()
+        let r1 = least((last - y0 + 1.0).max(0.0).to_u64() + 1, rows)
+        for r in r0..r1 {
+            for l in 0..looks {
+                let ox = if looks == 1 { 0.0 } else { LOOK_X[l] }
+                let y = y0 + r.to_f32() + 0.5 + (if looks == 1 { 0.0 } else { LOOK_Y[l] })
+                let span = t.span(y)
+                if span.1 <= span.0 { continue }
+                let from = pixel(span.0, ox, wide)
+                let to = pixel(span.1, ox, wide)
+                if to <= from { continue }
+                let base = (l * rows + r) * wide
+                let w = t.w + t.wy * y + t.wx * (from.to_f32() + 0.5 + ox)
+                let n = to - from
+                fill(mut b.depth[base + from..base + to], mut b.face[base + from..base + to], n, w, t.wx, t.face)
+            }
+        }
+    } }
+    let part = 1.0 / looks.to_f32()
+    for r in 0..rows {
+        for x in 0..wide {
+            let at = r * wide + x
+            let first = b.face[at]
+            let px = x.to_f32() + 0.5
+            let py = y0 + r.to_f32() + 0.5
+            if shot.quick && first != EMPTY && s.faces[first.to_u64()].grid == 0 {
+                // Four pixels of one plain face share their light while things move.
+                if r % 2 == 1 && b.face[at - wide] == first && (x % 2 == 0 || b.face[at - 1] == first) && b.face[(r - 1) * wide + x / 2 * 2] == first {
+                    b.repeat(at - wide, at)
+                    continue
+                }
+                if r % 2 == 0 && x % 2 == 1 && b.face[at - 1] == first { b.repeat(at - 1, at); continue }
+            }
+            if looks == 1 || (b.face[at + size] == first && b.face[at + 2 * size] == first && b.face[at + 3 * size] == first) {
+                if first == EMPTY { b.full[at] = 0.0; b.light[3 * at] = 0.0; b.light[3 * at + 1] = 0.0; b.light[3 * at + 2] = 0.0; continue }
+                let c = tables.toned(shine(s, e, shot, tint, shade, tables, first, px, py))
+                b.full[at] = 1.0
+                b.light[3 * at] = c.x
+                b.light[3 * at + 1] = c.y
+                b.light[3 * at + 2] = c.z
+                continue
+            }
+            let sum = NONE
+            let full: f32 = 0.0
+            for l in 0..4u64 {
+                let id = b.face[at + l * size]
+                if id == EMPTY { continue }
+                let share = part
+                let before = false
+                for m in 0..4u64 { if m != l && b.face[at + m * size] == id { if m < l { before = true } else { share += part } } }
+                if before { continue }
+                // Looking from a point that the face covers keeps thin things in their own colour.
+                let c = tone_light(tables, shine(s, e, shot, tint, shade, tables, id, px + LOOK_X[l], py + LOOK_Y[l]))
+                sum = sum.add(c.scale(share))
+                full += share
+            }
+            b.full[at] = full
+            let k = if full > 0.0 { 1.0 / full } else { 0.0 }
+            b.light[3 * at] = tables.stored(sum.x * k)
+            b.light[3 * at + 1] = tables.stored(sum.y * k)
+            b.light[3 * at + 2] = tables.stored(sum.z * k)
+        }
+    }
+    for t in clear {
+        let first = t.y0.min(t.y1).min(t.y2)
+        let last = t.y0.max(t.y1).max(t.y2)
+        if last < y0 || first > y1 { continue }
+        let r0 = (first - y0 - 1.0).max(0.0).to_u64()
+        let r1 = least((last - y0 + 1.0).max(0.0).to_u64() + 1, rows)
+        let x0 = pixel(t.x0.min(t.x1).min(t.x2) - 1.0, 0.0, wide)
+        let x1 = pixel(t.x0.max(t.x1).max(t.x2) + 1.0, 0.0, wide)
+        for r in r0..r1 {
+            let spans = [(0.0f32, 0.0f32), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+            for l in 0..looks { spans[l] = t.span(y0 + r.to_f32() + 0.5 + (if looks == 1 { 0.0 } else { LOOK_Y[l] })) }
+            for x in x0..x1 {
+                let at = r * wide + x
+                let share: f32 = 0.0
+                for l in 0..looks {
+                    let px = x.to_f32() + 0.5 + (if looks == 1 { 0.0 } else { LOOK_X[l] })
+                    let py = y0 + r.to_f32() + 0.5 + (if looks == 1 { 0.0 } else { LOOK_Y[l] })
+                    if px >= spans[l].0 && px < spans[l].1 && t.w + t.wx * px + t.wy * py > b.depth[at + l * size] { share += part }
+                }
+                if share == 0.0 { continue }
+                let c = tone_light(tables, shine(s, e, shot, tint, shade, tables, t.face, x.to_f32() + 0.5, y0 + r.to_f32() + 0.5))
+                let own = s.faces[t.face.to_u64()]
+                let a = share * s.stuffs[own.stuff.to_u64()].alpha * (if shot.zoned != 0 && own.table == 0 && !s.stuffs[own.stuff.to_u64()].tool { PALE } else { 1.0 })
+                let kept = b.full[at] * (1.0 - a)
+                let whole = kept + a
+                b.light[3 * at] = tables.stored((tables.opened(b.light[3 * at]) * kept + c.x * a) / whole)
+                b.light[3 * at + 1] = tables.stored((tables.opened(b.light[3 * at + 1]) * kept + c.y * a) / whole)
+                b.light[3 * at + 2] = tables.stored((tables.opened(b.light[3 * at + 2]) * kept + c.z * a) / whole)
+                b.full[at] = whole
+            }
+        }
+    }
+    for r in 0..rows {
+        let y = y0 + r.to_f32() + 0.5 - shot.high.to_f32() / 2.0
+        for x in 0..wide {
+            let at = r * wide + x
+            let full = b.full[at].min(1.0)
+            if shot.clear {
+                for k in 0..3u64 { b.out[4 * at + k] = if full == 0.0 { 0 } else { (b.light[3 * at + k] + 0.5).to_u8() } }
+                b.out[4 * at + 3] = (full * 255.0 + 0.5).to_u8()
+                continue
+            }
+            let sky = if full >= 1.0 { shot.sky[0] } else { behind(shot, x.to_f32() + 0.5 - shot.wide.to_f32() / 2.0, y) }
+            if full == 0.0 {
+                b.out[4 * at] = (sky.x + 0.5).to_u8()
+                b.out[4 * at + 1] = (sky.y + 0.5).to_u8()
+                b.out[4 * at + 2] = (sky.z + 0.5).to_u8()
+                continue
+            }
+            b.out[4 * at] = (b.light[3 * at] * full + sky.x * (1.0 - full) + 0.5).to_u8()
+            b.out[4 * at + 1] = (b.light[3 * at + 1] * full + sky.y * (1.0 - full) + 0.5).to_u8()
+            b.out[4 * at + 2] = (b.light[3 * at + 2] * full + sky.z * (1.0 - full) + 0.5).to_u8()
+        }
+    }
+}
+
+/// How much of parts and beams is left while a zone is drawn.
+const PALE: f32 = 0.22
+
+/// The colour behind the room, `x` and `y` pixels from the middle of the picture.
+priv fn behind(shot: Shot, x: f32, y: f32) -> math.Vec3 {
+    let w = shot.wide.to_f32() / 2.0
+    let h = shot.high.to_f32() / 2.0
+    let out = (std.f32.sqrt(x * x + y * y) / std.f32.sqrt(w * w + h * h)).min(1.0)
+    if out < 0.55 { shot.sky[0].lerp(shot.sky[1], out / 0.55) } else { shot.sky[1].lerp(shot.sky[2], (out - 0.55) / 0.45) }
+}
+
+/// Toned light, open for mixing.
+@inline
+priv fn tone_light(t: Tables, c: math.Vec3) -> math.Vec3 {
+    let v = t.toned(c)
+    math.Vec3.new(t.opened(v.x), t.opened(v.y), t.opened(v.z))
+}
+
+/// From a stored value of 0 to 255 to light, and back.
+@inline
+fn Tables.opened(t: Tables, v: f32) -> f32 { let i = v.to_u64(); t.open[i] + (t.open[i + 1] - t.open[i]) * (v - i.to_f32()) }
+@inline
+fn Tables.stored(t: Tables, v: f32) -> f32 { let x = v.clamp(0.0, 0.9999) * 4096.0; let i = x.to_u64(); t.store[i] + (t.store[i + 1] - t.store[i]) * (x - i.to_f32()) }
+
+/// The light a face sends through a point of the page.
+priv fn shine(s: Scene, e: Eye, shot: Shot, tint: [u64], shade: Shade, tables: Tables, id: u32, x: f32, y: f32) -> math.Vec3 {
+    let f = s.faces[id.to_u64()]
+    let m = s.stuffs[f.stuff.to_u64()]
+    if !m.lit { return m.color }
+    let hit = e.hit(f, x, y)
+    let p = hit.0
+    let v = hit.1.scale(-1.0 / hit.1.length_sq().sqrt())
+    let n = f.flat
+    if f.na.dot(f.nb) < 0.9999 || f.na.dot(f.nc) < 0.9999 || f.na.dot(f.flat) < 0.9999 {
+        let u = f.b.sub(f.a)
+        let w = f.c.sub(f.a)
+        let q = p.sub(f.a)
+        let uu = u.dot(u)
+        let uw = u.dot(w)
+        let ww = w.dot(w)
+        let qu = q.dot(u)
+        let qw = q.dot(w)
+        let k = 1.0 / (uu * ww - uw * uw)
+        let i = ((qu * ww - qw * uw) * k).clamp(0.0, 1.0)
+        let j = ((qw * uu - qu * uw) * k).clamp(0.0, 1.0)
+        let sum = f.na.scale(1.0 - i - j).add(f.nb.scale(i)).add(f.nc.scale(j))
+        n = sum.scale(1.0 / sum.length_sq().max(1e-12).sqrt())
+    }
+    let color = m.color
+    let metal = m.metal
+    let rough = m.rough
+    let glow: f32 = 0.0
+    if f.grid != 0 {
+        let g = s.grids[(f.grid - 1).to_u64()]
+        let d = p.sub(g.at)
+        let across = d.x * g.cos + d.y * g.sin - g.first.0
+        let along = d.y * g.cos - d.x * g.sin - g.first.1
+        let slant = v.dot(f.flat).max(0.02)
+        let px = if e.flat { 1.0 / e.k } else { hit.2 * hit.1.length_sq().sqrt() / e.k / slant }
+        let gx = across / g.pitch.0
+        let gy = along / g.pitch.1
+        let cx = (gx + 0.5).floor()
+        let cy = (gy + 0.5).floor()
+        if cx >= 0.0 && cy >= 0.0 && cx.to_u64() < g.cols && cy.to_u64() < g.rows && g.exists[cy.to_u64() * g.cols + cx.to_u64()] {
+            let dx = (gx - cx) * g.pitch.0
+            let dy = (gy - cy) * g.pitch.1
+            let far = (dx * dx + dy * dy).sqrt()
+            let ring = (1.35 * g.radius).min(0.5 * g.pitch.0.min(g.pitch.1))
+            let edge = px * px / 12.0
+            let hole = (((g.radius * g.radius - edge).max(0.0).sqrt() - far) / px + 0.5).clamp(0.0, 1.0)
+            let rim = ((((ring * ring - edge).max(0.0).sqrt() - far) / px + 0.5).clamp(0.0, 1.0) - hole).max(0.0)
+            let cell = g.pitch.0 * g.pitch.1
+            let mean = 3.1415927 * g.radius * g.radius / cell
+            let mean_rim = 3.1415927 * (ring * ring - g.radius * g.radius) / cell
+            let t = std.f32.smoothstep(0.6, 1.6, g.radius / px)
+            let dim = (mean * 0.92 + mean_rim * 0.3) * (1.0 - t) + (hole * 0.92 + rim * 0.3) * t
+            let open = mean * (1.0 - t) + hole * t
+            color = color.scale(1.0 - dim)
+            metal = metal * (1.0 - open)
+            rough = rough + (1.0 - rough) * open
+        }
+    }
+    if f.grid != 0 && (f.table.to_u64() == shot.table || f.table.to_u64() == shot.zoned) {
+        let g = s.grids[(f.grid - 1).to_u64()]
+        let d = p.sub(g.at)
+        let px = if e.flat { 1.0 / e.k } else { hit.2 * hit.1.length_sq().sqrt() / e.k / v.dot(f.flat).max(0.02) }
+        let inside: f32 = 0.0
+        let line: f32 = 0.0
+        for z in g.zones {
+            let x = d.x * g.cos + d.y * g.sin - z.mid.0
+            let y = d.y * g.cos - d.x * g.sin - z.mid.1
+            let far = if z.half.1 < 0.0 { (x * x + y * y).sqrt() - z.half.0 } else {
+                let a = x.abs() - z.half.0
+                let b = y.abs() - z.half.1
+                (a.max(0.0) * a.max(0.0) + b.max(0.0) * b.max(0.0)).sqrt() + a.max(b).min(0.0)
+            }
+            inside = inside.max(1.0 - std.f32.smoothstep(-0.5 * px, 0.5 * px, far))
+            line = line.max(1.0 - std.f32.smoothstep(0.5 * px, 1.5 * px, far.abs()))
+        }
+        color = color.lerp(ACCENT, 0.15 * inside).lerp(ACCENT, 0.85 * line)
+    }
+    if f.table != 0 && !f.leg && f.table.to_u64() == shot.table { color = color.lerp(ACCENT, if f.flat.z > 0.5 { 0.18 } else { 0.25 }) }
+    if f.node != 0 {
+        if chosen(tint, f.node.to_u64()) { color = color.lerp(ACCENT, 0.65) } else if f.node.to_u64() == shot.hover { color = color.lerp(math.Vec3.splat(1.0), 0.4); glow = 0.12 } else if s.clash.len() > 0 && chosen(s.clash, f.node.to_u64()) { color = color.lerp(CLASH, 0.6) }
+    }
+    lit(tables, m, color, metal, rough, n, v, if e.flat { 1.0 } else { shade.at(p, f.flat) }, glow)
+}
+
+/// Whether a sorted list has this number.
+@inline
+priv fn chosen(list: [u64], x: u64) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi { let k = (lo + hi) / 2; if list[k] < x { lo = k + 1 } else { hi = k } }
+    lo < list.len() && list[lo] == x
+}
+
+/// Which level of detail a CAD part needs for its size on the page, and 3 when it is beside the page.
+fn Cast.level(c: Cast, e: Eye, shot: Shot) -> u64 {
+    let d = c.mid.sub(e.at)
+    let deep = d.dot(e.z)
+    if !e.flat && deep < -c.reach { return 3 }
+    let k = if e.flat { e.k } else if deep > c.reach { e.k / deep } else { return if shot.quick { 1 } else { 0 } }
+    // A ball is a little larger than its circle when it is near; a tenth is enough at the edges.
+    let r = c.reach * k * 1.1 + 4.0
+    if (d.dot(e.x) * k).abs() > e.half_w + r || (d.dot(e.y) * k).abs() > e.half_h + r { return 3 }
+    // As many triangles as its square on the page has pixels, and a quarter of that in motion.
+    let size = 2.0 * c.reach * k * (if shot.quick { 0.5 } else { 1.0 })
+    let room = (size * size).to_u64()
+    for l in 0..2u64 { if c.runs[l].1 - c.runs[l].0 <= room { return l } }
+    2
+}
+
+/// Puts some faces on the page and sorts them by strips.
+fn Batch.gather(mut b: Batch, s: Scene, e: Eye, shot: Shot, hidden: [bool], run: (u64, u64), count: u64) {
+    b.solid.clear()
+    b.clear.clear()
+    let page = (shot.wide.to_f32(), shot.high.to_f32())
+    for i in run.0..run.1 {
+        let f = s.faces[i]
+        let toward = if e.flat { e.z.neg() } else { e.at.sub(f.a) }
+        if f.flat.dot(toward) <= 0.0 { continue }
+        if f.wall != 0 && hidden[(f.wall - 1).to_u64()] { continue }
+        // A face whose look is not in the scene is left out.
+        let m = s.stuffs.get(f.stuff.to_u64()) ?? continue
+        if !m.lit && !m.tool && !shot.beams { continue }
+        if m.alpha < 1.0 || shot.zoned != 0 && (f.node != 0 || !m.lit && !m.tool) { drop(e, f, i.to_u32(), page, mut b.clear) } else { drop(e, f, i.to_u32(), page, mut b.solid) }
+    }
+    b.starts.clear()
+    for i in 0..count + 1 { b.starts.push(0) }
+    for t in b.solid { let r = t.strips(count); for i in r.0..r.1 { b.starts[i + 1] += 1 } }
+    b.next.clear()
+    for i in 0..count { b.starts[i + 1] += b.starts[i]; b.next.push(b.starts[i]) }
+    b.list.clear()
+    for i in 0..b.starts[count] { b.list.push(0) }
+    for k in 0..b.solid.len() {
+        let r = b.solid[k].strips(count)
+        for i in r.0..r.1 { b.list[b.next[i].to_u64()] = k.to_u32(); b.next[i] += 1 }
+    }
+}
+
+/// The strips that a triangle touches: from the first to before the second.
+@inline
+fn Flat.strips(t: Flat, count: u64) -> (u64, u64) {
+    let first = (t.y0.min(t.y1).min(t.y2).max(0.0).to_u64()) / STRIP
+    let last = (t.y0.max(t.y1).max(t.y2).max(0.0).min(65000.0).to_u64()) / STRIP + 1
+    (first, least(last, count))
+}
+
+/// Draws the scene. `rev` changes when the scene does; `selected` parts are blue, and `marked` ones
+/// have an outline.
+pub fn Painter.draw(mut p: Painter, s: Scene, c: Camera, shot: Shot, rev: u64, selected: [u64], marked: [u64]) needs { std.tasks.Tasks } {
+    if shot.wide == 0 || shot.high == 0 { return }
+    if p.tables.tone.len() == 0 { p.tables = Tables.new() }
+    // Without its picture nothing lies in the shadow.
+    if !shot.shadows { p.shade.side = 0 } else if p.shade_of != rev || p.shade.side == 0 { p.shade.draw(s); p.shade_of = rev }
+    let count = (shot.high + STRIP - 1) / STRIP
+    let plan = plan(s, c, shot, HEAP)
+    let e = plan.eye
+    p.runs = std.mem.replace(mut plan.runs, [])
+    p.hidden = std.mem.replace(mut plan.hidden, [])
+    while p.batches.len() < p.runs.len() { p.batches.push(Batch {}) }
+    let batches = std.mem.replace(mut p.batches, [])
+    let runs = p.runs.view_of()
+    let hidden = p.hidden.view_of()
+    std.tasks.par_for_chunks_mut(mut batches.view_of_mut(), 1, { i, mut part => part[0].gather(s, e, shot, hidden, if i < runs.len() { runs[i] } else { (0, 0) }, count) })
+    p.batches = move batches
+    p.clear.clear()
+    p.drawn = 0
+    for b in p.batches { p.drawn += b.solid.len(); for f in b.clear { p.clear.push(f) } }
+    let tint: Vec<u64> = selected.to_vec()
+    tint.sort_u64()
+    farthest_first(mut p.clear)
+    while p.strips.len() < count { p.strips.push(Strip {}) }
+    p.strips.truncate(count)
+    // The strips leave the painter while the workers read the rest of it.
+    let strips = std.mem.replace(mut p.strips, [])
+    let heaps = p.batches.view_of()
+    let clear = p.clear.view_of()
+    let picked = tint.view_of()
+    std.tasks.par_for_chunks_mut(mut strips.view_of_mut(), 1, { i, mut part => part[0].draw(i, s, e, shot, heaps, clear, picked, p.shade, p.tables) })
+    p.strips = move strips
+    p.pixels.clear()
+    for b in p.strips { p.pixels.push_bytes(b.out) }
+    let hot: [u64] = [shot.hover]
+    if shot.hover != 0 && !holds(selected, shot.hover.to_u32()) { p.outline(s, e, shot, hot, HOT_LINE.0, HOT_LINE.1) }
+    if marked.len() > 0 { p.outline(s, e, shot, marked, MARK_LINE.0, MARK_LINE.1) }
+}
+
+priv fn middle_w(t: Flat) -> f32 { t.w + t.wx * (t.x0 + t.x1 + t.x2) / 3.0 + t.wy * (t.y0 + t.y1 + t.y2) / 3.0 }
+
+/// The pixels that parts cover, for one part of the page: a bit for each look into a pixel, and how near the part is.
+priv struct Mark { x: u64, y: u64, wide: u64, high: u64, bits: Vec<u8>, near: Vec<f32> }
+
+@inline
+priv fn Mark.own(m: Mark, x: i64, y: i64, looks: u64) -> (f32, f32) {
+    let c = x - m.x.to_i64()
+    let r = y - m.y.to_i64()
+    if c < 0 || r < 0 || c >= m.wide.to_i64() || r >= m.high.to_i64() { return (0.0, 0.0) }
+    let at = r.to_u64() * m.wide + c.to_u64()
+    (std.u8.popcount(m.bits[at]).to_f32() / looks.to_f32(), m.near[at])
+}
+
+/// Where the parts are seen between `x0`, `y0` and `x1`, `y1`. See-through faces count where nothing solid is nearer.
+priv fn Painter.mark(p: Painter, s: Scene, nodes: [u64], place: (u64, u64, u64, u64), wide: u64, looks: u64) -> Mark {
+    let m = Mark { x: place.0, y: place.1, wide: place.2 - place.0, high: place.3 - place.1, bits: [], near: [] }
+    for y in place.1..place.3 {
+        let strip = p.strips[y / STRIP]
+        let size = strip.rows * wide
+        for x in place.0..place.2 {
+            let bits: u8 = 0
+            let near: f32 = 0.0
+            for l in 0..looks {
+                let at = l * size + (y % STRIP) * wide + x
+                let id = strip.face[at]
+                if id != EMPTY && holds(nodes, s.faces[id.to_u64()].node) { bits |= 1u8 << l.to_u8(); near = strip.depth[at] }
+            }
+            m.bits.push(bits)
+            m.near.push(near)
+        }
+    }
+    for b in p.batches { for t in b.clear {
+        if !holds(nodes, s.faces[t.face.to_u64()].node) { continue }
+        for y in m.y + inside(t.y0.min(t.y1).min(t.y2) - 1.0, m.y, m.high)..m.y + inside(t.y0.max(t.y1).max(t.y2) + 1.0, m.y, m.high) {
+            let strip = p.strips[y / STRIP]
+            for l in 0..looks {
+                let py = y.to_f32() + 0.5 + (if looks == 1 { 0.0 } else { LOOK_Y[l] })
+                let ox = if looks == 1 { 0.0 } else { LOOK_X[l] }
+                let span = t.span(py)
+                if span.1 <= span.0 { continue }
+                let from = pixel(span.0, ox, wide)
+                for x in (if from < m.x { m.x } else { from })..least(pixel(span.1, ox, wide), m.x + m.wide) {
+                    let w = t.w + t.wx * (x.to_f32() + 0.5 + ox) + t.wy * py
+                    if w <= strip.depth[(l * strip.rows + y % STRIP) * wide + x] { continue }
+                    let at = (y - m.y) * m.wide + x - m.x
+                    m.bits[at] |= 1u8 << l.to_u8()
+                    m.near[at] = m.near[at].max(w)
+                }
+            }
+        }
+    } }
+    move m
+}
+
+/// A line around parts, `px` pixels wide, where nothing nearer covers it.
+priv fn Painter.outline(mut p: Painter, s: Scene, e: Eye, shot: Shot, nodes: [u64], px: f32, ink: (f32, f32, f32)) {
+    let looks: u64 = if shot.quick { 1 } else { 4 }
+    let lo = (shot.wide.to_f32(), shot.high.to_f32())
+    let hi = (0.0f32, 0.0f32)
+    for b in p.batches { for list in [b.solid.view_of(), b.clear.view_of()] { for t in list {
+        if !holds(nodes, s.faces[t.face.to_u64()].node) { continue }
+        lo = (lo.0.min(t.x0).min(t.x1).min(t.x2), lo.1.min(t.y0).min(t.y1).min(t.y2))
+        hi = (hi.0.max(t.x0).max(t.x1).max(t.x2), hi.1.max(t.y0).max(t.y1).max(t.y2))
+    } } }
+    if hi.0 <= lo.0 { return }
+    let x0 = (lo.0 - 4.0).max(0.0).to_u64()
+    let y0 = (lo.1 - 4.0).max(0.0).to_u64()
+    let x1 = least((hi.0 + 5.0).max(0.0).to_u64(), shot.wide)
+    let y1 = least((hi.1 + 5.0).max(0.0).to_u64(), shot.high)
+    if x1 <= x0 || y1 <= y0 { return }
+    let mark = p.mark(s, nodes, (x0, y0, x1, y1), shot.wide, looks)
+    if !(mark.bits.any { b => b != 0 }) { p.outline_hidden(s, shot, nodes, (x0, y0, x1, y1), ink); return }
+    let reach = px.to_i64() + 1
+    for y in y0..y1 {
+        for x in x0..x1 {
+            // How much of the pixel is the part itself.
+            let own = mark.own(x.to_i64(), y.to_i64(), looks)
+            if own.0 >= 0.99 { continue }
+            let near: f32 = 0.0
+            let w: f32 = 0.0
+            for dy in -reach..reach + 1 {
+                for dx in -reach..reach + 1 {
+                    let ax = x.to_i64() + dx
+                    let ay = y.to_i64() + dy
+                    if ax < 0 || ay < 0 || ax >= shot.wide.to_i64() || ay >= shot.high.to_i64() { continue }
+                    let o = mark.own(ax, ay, looks)
+                    if o.0 == 0.0 { continue }
+                    let far = (dx * dx + dy * dy).to_f32().sqrt()
+                    let k = o.0 * (px + 1.0 - far).clamp(0.0, 1.0)
+                    if k > near { near = k; w = o.1 }
+                }
+            }
+            let a = near * (1.0 - own.0)
+            if a <= 0.0 { continue }
+            let strip = p.strips[y / STRIP]
+            let there = strip.depth[(y % STRIP) * shot.wide + x]
+            if own.0 == 0.0 && there > w * 1.002 { continue }
+            let at = 4 * (y * shot.wide + x)
+            p.pixels[at] = (p.pixels[at].to_f32() * (1.0 - a) + ink.0 * a).to_u8()
+            p.pixels[at + 1] = (p.pixels[at + 1].to_f32() * (1.0 - a) + ink.1 * a).to_u8()
+            p.pixels[at + 2] = (p.pixels[at + 2].to_f32() * (1.0 - a) + ink.2 * a).to_u8()
+        }
+    }
+}
+
+/// A place on the page as a row or column of a piece that starts at `from`.
+@inline
+priv fn inside(v: f32, from: u64, size: u64) -> u64 { let x = v - from.to_f32(); if x <= 0.0 { 0 } else { least(x.to_u64(), size) } }
+
+/// The outline of a selected part that other parts hide completely, such as a mirror seen from behind its
+/// mount. It is drawn over them, so that the selection can always be found.
+priv fn Painter.outline_hidden(mut p: Painter, s: Scene, shot: Shot, nodes: [u64], place: (u64, u64, u64, u64), ink: (f32, f32, f32)) {
+    let wide = place.2 - place.0
+    let high = place.3 - place.1
+    let mask: Vec<bool> = Vec.filled(wide * high, false)
+    for heap in p.batches { for list in [heap.solid.view_of(), heap.clear.view_of()] { for t in list {
+        if !holds(nodes, s.faces[t.face.to_u64()].node) { continue }
+        for y in inside(t.y0.min(t.y1).min(t.y2), place.1, high)..inside(t.y0.max(t.y1).max(t.y2) + 1.0, place.1, high) {
+            for x in inside(t.x0.min(t.x1).min(t.x2), place.0, wide)..inside(t.x0.max(t.x1).max(t.x2) + 1.0, place.0, wide) {
+                let px = (place.0 + x).to_f32() + 0.5
+                let py = (place.1 + y).to_f32() + 0.5
+                let a = (t.x1 - t.x0) * (py - t.y0) - (t.y1 - t.y0) * (px - t.x0)
+                let b = (t.x2 - t.x1) * (py - t.y1) - (t.y2 - t.y1) * (px - t.x1)
+                let c = (t.x0 - t.x2) * (py - t.y2) - (t.y0 - t.y2) * (px - t.x2)
+                if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) { mask[y * wide + x] = true }
+            }
+        }
+    } } }
+    if wide < 3 || high < 3 { return }
+    for y in 1..high - 1 {
+        for x in 1..wide - 1 {
+            let at = y * wide + x
+            if mask[at] || !(mask[at - 1] || mask[at + 1] || mask[at - wide] || mask[at + wide]) { continue }
+            let to = 4 * ((place.1 + y) * shot.wide + place.0 + x)
+            p.pixels[to] = ink.0.to_u8()
+            p.pixels[to + 1] = ink.1.to_u8()
+            p.pixels[to + 2] = ink.2.to_u8()
+        }
+    }
+}
+
+/// What is under a point of the page.
+@derive(Copy, Eq)
+pub enum Under { Nothing, Part(u64), Table(u64) }
+
+priv fn passes(from: math.Vec3, dir: math.Vec3, mid: math.Vec3, reach: f32) -> bool {
+    let d = mid.sub(from)
+    let off = d.cross(dir)
+    off.length_sq() <= reach * reach * dir.length_sq() * 1.001
+}
+
+pub fn pick(s: Scene, c: Camera, size: PageSize, at: math.DVec2) -> (Under, f64) {
+    let hit = pick_face(s, c, size, at)
+    let .Some(i) = hit.0 else { return (.Nothing, hit.1) }
+    let f = s.faces[i]
+    (if f.node != 0 { .Part(f.node.to_u64()) } else { .Table(f.table.to_u64()) }, hit.1)
+}
+
+/// The nearest wall that is seen under a point of the page, with its number from 0, and how far away it is.
+pub fn pick_wall(s: Scene, c: Camera, size: PageSize, at: math.DVec2) -> Option<(u64, f64)> {
+    if s.walls.len() == 0 { return .None }
+    let hidden: Vec<bool> = []
+    hidden_walls(s, c, mut hidden)
+    let r = c.ray(at, size)
+    let from = v3(r.0)
+    let dir = v3(r.1)
+    let best: Option<(u64, f64)> = .None
+    // The walls lie at the start of the faces.
+    for f in s.faces {
+        if f.node != 0 || f.table != 0 { break }
+        if f.wall == 0 || hidden[(f.wall - 1).to_u64()] { continue }
+        let far = f.hit_by(from, dir)
+        if far > 0.0 && !(best is .Some(b) && b.1 <= far.to_f64()) { best = .Some(((f.wall - 1).to_u64(), far.to_f64())) }
+    }
+    best
+}
+
+/// How far away a line meets the front of a face; 0 when it does not.
+@inline
+priv fn Face.hit_by(f: Face, from: math.Vec3, dir: math.Vec3) -> f32 {
+    let down = f.flat.dot(dir)
+    if down >= 0.0 { return 0.0 }
+    let far = f.a.sub(from).dot(f.flat) / down
+    if far <= 0.0 { return 0.0 }
+    let p = from.add(dir.scale(far))
+    if f.b.sub(f.a).cross(p.sub(f.a)).dot(f.flat) < 0.0 || f.c.sub(f.b).cross(p.sub(f.b)).dot(f.flat) < 0.0 || f.a.sub(f.c).cross(p.sub(f.c)).dot(f.flat) < 0.0 { return 0.0 }
+    far
+}
+
+/// The nearest face of a part or table under a point of the page, and how far away it is.
+pub fn pick_face(s: Scene, c: Camera, size: PageSize, at: math.DVec2) -> (Option<u64>, f64) {
+    let r = c.ray(at, size)
+    let from = v3(r.0)
+    let dir = v3(r.1)
+    let best: f32 = 1e9
+    let found: Option<u64> = .None
+    // CAD parts count only when the line passes through the ball around them.
+    let levels: Vec<u64> = [if passes(from, dir, c.mid, c.reach) { 0u64 } else { 3 } for c in s.casts]
+    let runs: Vec<(u64, u64)> = []
+    s.runs(levels, mut runs)
+    for r in runs { for i in r.0..r.1 {
+        let f = s.faces[i]
+        if f.node == 0 && f.table == 0 { continue }
+        let far = f.hit_by(from, dir)
+        if far <= 0.0 || far >= best { continue }
+        best = far
+        found = .Some(i)
+    } }
+    (found, best.to_f64())
+}
+
+/// While the 3D view moves, a picture that takes long is drawn a little coarser the next time, and finer again
+/// when there is time, as in LabSetup. A picture that stands still is always as fine as the screen.
+pub fn next_fine(now: f32, took_ns: u64) -> f32 {
+    if took_ns > 11000000 { (now * 0.85).max(0.5) } else if took_ns < 6000000 { (now / 0.85).min(1.0) } else { now }
+}

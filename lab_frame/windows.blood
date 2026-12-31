@@ -1,0 +1,130 @@
+/// The window on Windows: the title bar that this program draws itself, the pointer, and files dropped from the
+/// Explorer. Blood's shell does not pass these messages on, so the window
+/// procedure of Windows is asked first here; everything else goes to Blood's own one.
+namespace lab_frame
+
+/// A place in the title bar that takes clicks, in points.
+@repr(C, nopad) @derive(Copy)
+pub struct Place { x: f32, y: f32, w: f32, h: f32 }
+
+pub extern service Shell {
+    @target(os = "windows")
+    fn hwnd_for_host(host: u64) -> u64 = "blood_win_hwnd_for_host"
+    @target(os = "windows")
+    fn set_titlebar(hwnd: u64, height: f32, flags: u32, places: [Place]) -> u32 = "blood_win_set_titlebar"
+    /// With `index` -16: the style of a window. A window that fills the screen has no frame to pull.
+    @target(os = "windows")
+    fn window_long(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+}
+
+pub extern service Drops {
+    @c_symbol("lab_drop_proc")
+    fn drop_sym() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @target(os = "windows")
+    fn accept(hwnd: u64, on: i32) = "DragAcceptFiles"
+    /// With `which` 0xFFFFFFFF: how many files there are.
+    @target(os = "windows")
+    fn file(drop: u64, which: u32, mut out: [u16]) -> u32 = "DragQueryFileW"
+    @target(os = "windows")
+    fn point(drop: u64, mut out: [i32]) -> i32 = "DragQueryPoint"
+    @target(os = "windows")
+    fn finish(drop: u64) = "DragFinish"
+    @target(os = "windows")
+    fn proc_of(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    @target(os = "windows")
+    fn set_proc(hwnd: u64, index: i32, proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>) -> u64 = "SetWindowLongPtrW"
+    @target(os = "windows")
+    fn call_proc(proc: u64, hwnd: u64, msg: u32, w: u64, l: i64) -> i64 = "CallWindowProcW"
+    @target(os = "windows")
+    fn put(hwnd: u64, name: u64, value: u64) -> i32 = "SetPropW"
+    @target(os = "windows")
+    fn get(hwnd: u64, name: u64) -> u64 = "GetPropW"
+    @target(os = "windows")
+    fn take(hwnd: u64, name: u64) -> u64 = "RemovePropW"
+    @target(os = "windows")
+    fn post(hwnd: u64, msg: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    @target(os = "windows")
+    fn load_cursor(module: u64, id: u64) -> u64 = "LoadCursorW"
+    @target(os = "windows")
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor"
+}
+
+/// Numbers that name what is kept with the window: the procedure from before, and the files that were dropped.
+const OLD: u64 = 0x4C41
+const DROP: u64 = 0x4C42
+const POINTER: u64 = 0x4C43
+const WM_DROPFILES: u32 = 0x233
+const WM_SETCURSOR: u32 = 0x20
+const WM_MOUSEMOVE: u32 = 0x200
+/// The message that wakes Blood's shell.
+const WAKE: u32 = 0x8001
+
+@c_fn("lab_drop_proc")
+pub fn drop_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Drops } {
+    if !(std.os.target() is .Windows) { return 0 }
+    if msg == WM_DROPFILES {
+        let old = Drops.take(hwnd, DROP)
+        if old != 0 { Drops.finish(old) }
+        let _ = Drops.put(hwnd, DROP, w)
+        let _ = Drops.post(hwnd, WAKE, 0, 0)
+        return 0
+    }
+    let answer = Drops.call_proc(Drops.get(hwnd, OLD), hwnd, msg, w, l)
+    // The toolkit has no crosshair of its own. Only over the inside of the window, not at its edges.
+    if msg == WM_MOUSEMOVE || (msg == WM_SETCURSOR && (l & 0xFFFF) == 1) {
+        let id = Drops.get(hwnd, POINTER)
+        if id != 0 { let _ = Drops.set_cursor(Drops.load_cursor(0, id)); if msg == WM_SETCURSOR { return 1 } }
+    }
+    answer
+}
+
+priv fn show_for(hwnd: u64, p: Pointer) needs { Drops } {
+    let id: u64 = match p { .Usual => 0, .Cross => 32515, .Move => 32646 }
+    if hwnd == 0 || Drops.get(hwnd, OLD) == 0 || Drops.get(hwnd, POINTER) == id { return }
+    if id == 0 { let _ = Drops.take(hwnd, POINTER) } else { let _ = Drops.put(hwnd, POINTER, id) }
+}
+
+/// Lets a window take files.
+priv fn take_files(hwnd: u64) needs { Drops } {
+    if hwnd == 0 || Drops.get(hwnd, OLD) != 0 { return }
+    // The old procedure is written down first: a message can come at any moment.
+    let was = Drops.proc_of(hwnd, -4)
+    if was == 0 || Drops.put(hwnd, OLD, was) == 0 { return }
+    let _ = Drops.set_proc(hwnd, -4, Drops.drop_sym())
+    Drops.accept(hwnd, 1)
+}
+
+priv fn fallen(hwnd: u64) -> (Vec<str>, i32, i32) needs { Drops } {
+    let drop = Drops.take(hwnd, DROP)
+    if drop == 0 { return ([], 0, 0) }
+    let at: [i32; 2] = [0, 0]
+    let _ = Drops.point(drop, mut at)
+    let none: [u16; 1] = [0]
+    let n = Drops.file(drop, 0xFFFFFFFF, mut none)
+    let out: Vec<str> = []
+    for i in 0..n {
+        let text: [u16; 1024] = [0; 1024]
+        let long = Drops.file(drop, i, mut text)
+        if long > 0 && long < 1024 { out.push(utf8_of(text[0..long.to_u64()])) }
+    }
+    Drops.finish(drop)
+    (move out, at[0], at[1])
+}
+
+/// Text in the two-byte letters of Windows.
+pub fn utf8_of(w: [u16]) -> str {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < w.len {
+        let c = w[i].to_u32()
+        i += 1
+        if c >= 0xD800 && c < 0xDC00 && i < w.len && w[i] >= 0xDC00 && w[i] < 0xE000 { c = 0x10000 + (c - 0xD800) * 1024 + (w[i].to_u32() - 0xDC00); i += 1 }
+        if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+        if c < 0x80 { b.push(c.to_u8()) } else if c < 0x800 { b.push((0xC0 + c / 64).to_u8()); b.push((0x80 + c % 64).to_u8()) } else if c < 0x10000 { b.push((0xE0 + c / 4096).to_u8()); b.push((0x80 + c / 64 % 64).to_u8()); b.push((0x80 + c % 64).to_u8()) } else { b.push((0xF0 + c / 262144).to_u8()); b.push((0x80 + c / 4096 % 64).to_u8()); b.push((0x80 + c / 64 % 64).to_u8()); b.push((0x80 + c % 64).to_u8()) }
+    }
+    (try std.text.from_utf8_slice(b)).ok() ?? ""
+}
+
+test "file names from Windows become text" {
+    assert utf8_of([67, 58, 92, 0xE9, 0x20AC, 0xD83D, 0xDE00]) == "C:\\é€😀" && utf8_of([0xD800]) == "\u{FFFD}" && utf8_of([]) == ""
+}

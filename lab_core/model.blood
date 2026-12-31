@@ -1,0 +1,402 @@
+namespace lab_core
+
+pub const SCHEMA_VERSION: u64 = 3
+pub const MAX_ID: u64 = 2147483647
+
+/// JSON that this project keeps but does not understand yet, exactly as LabSetup wrote it.
+@derive(Eq)
+pub struct RawField { key: str, json: str }
+
+/// A door or window in a room wall.
+@derive(Eq)
+pub struct Opening { id: u64, name: str, wall: u64, offset: f64, width: f64, height: f64, sill: f64, extra: Vec<RawField> = [] }
+
+@derive(Eq)
+pub struct Room {
+    /// Inner face of the walls.
+    outline: Vec<math.DVec2>
+    wall_height: f64 = 3000.0
+    wall_thickness: f64 = 150.0
+    openings: Vec<Opening> = []
+    /// False: no floor or walls are built; the outline still limits the view.
+    walls: bool = true
+    extra: Vec<RawField> = []
+}
+
+pub fn Room.standard() -> Room {
+    Room { outline: [math.DVec2.new(-3000.0, -2500.0), math.DVec2.new(3000.0, -2500.0), math.DVec2.new(3000.0, 2500.0), math.DVec2.new(-3000.0, 2500.0)] }
+}
+
+@derive(Copy, Eq)
+pub enum PlatformKind { OpticalTable, Breadboard, Custom }
+
+@derive(Copy, Eq)
+pub enum Surface { Stainless, BlackAnodized }
+
+@derive(Copy, Eq)
+pub enum Support {
+    Legs { size: f64, inset: f64 }
+    Fixed
+    Isolators { size: f64, inset: f64 }
+    /// On another platform, `standoff` above its top.
+    OnPlatform { parent: u64, standoff: f64 }
+}
+
+/// An optical table, breadboard or custom platform. Its frame lies on the top surface.
+@derive(Eq)
+pub struct Platform {
+    id: u64
+    name: str
+    kind: PlatformKind
+    surface: Surface = .Stainless
+    outline: Outline
+    thickness: f64
+    top_height: f64
+    position: math.DVec2 = math.DVec2.ZERO
+    rotation_z: f64 = 0.0
+    hole_grid: Option<HoleGrid> = .None
+    support: Support = .Fixed
+    select_lock: bool = false
+    extra: Vec<RawField> = []
+}
+
+/// What a part is placed on.
+@derive(Copy, Eq)
+pub enum Parent { Room, Platform(u64), Node(u64) }
+
+/// How a part is held by its parent.
+@derive(Eq)
+pub enum Attach {
+    Free
+    Hole { hole: LatticeIndex }
+    Mate { self_conn: str, parent_conn: str, slide: f64, twist: f64 }
+    /// Faces and axes of the part that are held against those of its parent.
+    Constrained { constraints: Vec<Constraint> }
+    Joint { joint: Joint }
+}
+
+@derive(Copy, Eq)
+pub enum ConstraintKind { Mate, Flush, Concentric, Angle }
+
+pub fn ConstraintKind.name(k: ConstraintKind) -> str { match k { .Mate => "Mate", .Flush => "Flush", .Concentric => "Concentric", .Angle => "Angle" } }
+
+/// One constraint between a face or axis of a part and one of its parent, each in its own frame.
+@derive(Eq)
+pub struct Constraint {
+    kind: ConstraintKind
+    child: Feature
+    parent: Feature
+    /// The gap along the parent's normal, for Mate and Flush.
+    offset: f64 = 0.0
+    /// Radians: of an Angle, or the twist of a Concentric with its rotation locked.
+    angle: f64 = 0.0
+    /// The axis of the part runs against that of its parent.
+    flip: bool = false
+    lock_rotation: bool = false
+    extra: Vec<RawField> = []
+}
+
+@derive(Copy, Eq)
+pub enum JointKind { Rigid, Revolute, Slider, Cylindrical, PinSlot, Planar, Ball }
+
+pub fn JointKind.name(k: JointKind) -> str { match k { .Rigid => "Rigid", .Revolute => "Revolute", .Slider => "Slider", .Cylindrical => "Cylindrical", .PinSlot => "PinSlot", .Planar => "Planar", .Ball => "Ball" } }
+
+@derive(Copy, Eq)
+pub struct Limit { min: f64, max: f64, rest: f64 }
+
+pub const UPRIGHT: Frame = Frame { origin: math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }, z: math.DVec3 { x: 0.0, y: 0.0, z: 1.0 }, x: math.DVec3 { x: 1.0, y: 0.0, z: 0.0 } }
+
+/// A joint between an origin of the part and one of its parent.
+@derive(Eq)
+pub struct Joint {
+    kind: JointKind = .Rigid
+    /// Its origin in the part; z is the axis of the joint.
+    child: Frame = UPRIGHT
+    /// Its origin in the frame of the parent.
+    parent: Frame = UPRIGHT
+    offset: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    angle: f64 = 0.0
+    flip: bool = false
+    /// The motion now, in the order of the freedoms of its kind: mm or radians.
+    values: [f64; 3] = [0.0, 0.0, 0.0]
+    limits: [Option<Limit>; 3] = [.None, .None, .None]
+    /// It holds the part but does not move for now.
+    suppressed: bool = false
+    /// The order in which joints were made.
+    seq: u64 = 0
+    extra: Vec<RawField> = []
+}
+
+@derive(Copy, Eq)
+pub enum Shape {
+    Box { size: math.DVec3 }
+    Cylinder { radius: f64, length: f64 }
+    Part
+}
+
+@derive(Copy, Eq)
+pub enum Finish {
+    AnodizedBlack
+    Stainless
+    Mirror
+    Glass
+    Painted { r: u8, g: u8, b: u8 }
+    Beam { wavelength_nm: f64 }
+}
+
+/// A placed object. Position and rotation are relative to its parent.
+@derive(Eq)
+pub struct Node {
+    id: u64
+    name: str
+    part: str
+    parent: Parent = .Room
+    attach: Attach = .Free
+    position: math.DVec3 = math.DVec3.new(0.0, 0.0, 0.0)
+    rotation: math.DQuat = math.DQuat.IDENTITY
+    shape: Shape = .Part
+    finish: Finish = .AnodizedBlack
+    params: Params = Params {}
+    pickable: bool = true
+    locked: bool = false
+    select_lock: bool = false
+    note: str = ""
+    symbol_2d: Option<str> = .None
+    extra: Vec<RawField> = []
+}
+
+/// Parts that move together.
+@derive(Eq)
+pub struct Group { id: u64, name: str, members: Vec<u64>, extra: Vec<RawField> = [] }
+
+/// A named point on a beam.
+@derive(Eq)
+pub struct BeamPin { name: str, at: math.DVec3 }
+
+pub struct Document {
+    name: str
+    room: Room
+    platforms: Vec<Platform> = []
+    nodes: Vec<Node> = []
+    groups: Vec<Group> = []
+    /// The settings of the 2D drawing as LabSetup's own JSON; empty when they are the standard ones.
+    svg_export: str = ""
+    beam_pins: Vec<BeamPin> = []
+    next_id: u64 = 1
+    extra: Vec<RawField> = []
+}
+
+pub fn Document.new(name: str) -> Document { Document { name: name.clone(), room: Room.standard() } }
+
+/// A new id. Ids only grow, so an undone part never shares its id with a new one.
+pub fn Document.allocate_id(mut d: Document) -> u64 {
+    let id = d.next_id
+    d.next_id += 1
+    id
+}
+
+pub fn Document.bump_next_id(mut d: Document, used: u64) { if used >= d.next_id { d.next_id = used + 1 } }
+
+/// The place of a part in the list. Parts almost always lie in the order of their ids, so halving finds them at once;
+/// one that lies elsewhere is searched for.
+pub fn Document.node_index(d: Document, id: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.nodes.len()
+    while lo < hi { let m = (lo + hi) / 2; if d.nodes[m].id < id { lo = m + 1 } else { hi = m } }
+    if lo < d.nodes.len() && d.nodes[lo].id == id { return .Some(lo) }
+    if id == 0 { return .None }
+    d.nodes.find_index { n => n.id == id }
+}
+pub fn Document.platform_index(d: Document, id: u64) -> Option<u64> { d.platforms.find_index { p => p.id == id } }
+pub fn Document.group_index(d: Document, id: u64) -> Option<u64> { d.groups.find_index { g => g.id == id } }
+
+pub fn Document.node(d: Document, id: u64) -> Option<view Node> {
+    let .Some(i) = d.node_index(id) else { return .None }
+    d.nodes.get_view(i)
+}
+
+pub fn Document.platform(d: Document, id: u64) -> Option<view Platform> {
+    let .Some(i) = d.platform_index(id) else { return .None }
+    d.platforms.get_view(i)
+}
+
+/// Whether two projects hold the same thing. The next free id is left out: it only grows.
+pub fn Document.content_eq(a: Document, b: Document) -> bool {
+    a.name == b.name && a.room == b.room && a.platforms == b.platforms && a.nodes == b.nodes && a.groups == b.groups
+        && a.svg_export == b.svg_export && a.beam_pins == b.beam_pins && a.extra == b.extra
+}
+
+/// The part at the bottom of the stack that `id` belongs to.
+pub fn Document.chain_root(d: Document, id: u64) -> u64 {
+    let at = id
+    // The bound stops loops in a damaged file.
+    for _ in 0..d.nodes.len() {
+        let .Some(n) = d.node(at) else { return at }
+        if n.parent is .Node(p) && d.node_index(p) is .Some(_) { at = p } else { return at }
+    }
+    at
+}
+
+/// What the stack of `id` stands on.
+pub fn Document.top_parent(d: Document, id: u64) -> Parent {
+    if d.node(d.chain_root(id)) is .Some(n) { n.parent } else { .Room }
+}
+
+pub fn Document.root_platform(d: Document, id: u64) -> Option<u64> { if d.top_parent(id) is .Platform(p) { .Some(p) } else { .None } }
+
+/// Position and rotation in the frame of the root platform, or the room.
+pub fn Document.node_pose(d: Document, id: u64) -> Option<(math.DVec3, math.DQuat)> {
+    let .Some(first) = d.node(id) else { return .None }
+    let position = first.position
+    let rotation = first.rotation
+    let parent = first.parent
+    for _ in 0..d.nodes.len() + 1 {
+        let .Node(up) = parent else { return .Some((position, rotation)) }
+        let .Some(n) = d.node(up) else { return .None }
+        position = n.position.add(n.rotation.mul_vec3(position))
+        rotation = n.rotation.mul(rotation)
+        parent = n.parent
+    }
+    .None
+}
+
+/// Every part that is drawn in a stack or alone: each one that stands on no other part, followed by all above it.
+pub fn Document.in_stacks(d: Document) -> Vec<u64> {
+    let n = d.nodes.len()
+    // The first and the last part right above each one, and the next one beside it; `n` for none.
+    let first = Vec.filled(n, n)
+    let last = Vec.filled(n, n)
+    let beside = Vec.filled(n, n)
+    for i in 0..n {
+        if d.nodes[i].parent is .Node(p) && d.node_index(p) is .Some(k) && k != i {
+            if first[k] == n { first[k] = i } else { beside[last[k]] = i }
+            last[k] = i
+        }
+    }
+    let out: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for i in 0..n {
+        if d.nodes[i].parent is .Node(_) { continue }
+        out.push(d.nodes[i].id)
+        if first[i] != n { waiting.push(first[i]) }
+        while (try waiting.pop()).ok() is .Some(at) {
+            out.push(d.nodes[at].id)
+            if beside[at] != n { waiting.push(beside[at]) }
+            if first[at] != n { waiting.push(first[at]) }
+        }
+    }
+    move out
+}
+
+/// Every part above `id`, parents before children.
+pub fn Document.descendants(d: Document, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let waiting: Vec<u64> = [id]
+    while (try waiting.pop()).ok() is .Some(at) {
+        if at != id {
+            if out.contains(at) { continue }
+            out.push(at)
+        }
+        let below: Vec<u64> = []
+        for n in d.nodes { if n.parent is .Node(p) && p == at && n.id != id { below.push(n.id) } }
+        below.reverse()
+        for b in below { waiting.push(b) }
+    }
+    move out
+}
+
+pub fn rotate2(p: math.DVec2, angle: f64) -> math.DVec2 {
+    let sc = std.f64.sin_cos(angle)
+    math.DVec2.new(p.x * sc.1 - p.y * sc.0, p.x * sc.0 + p.y * sc.1)
+}
+
+/// Where a platform's frame is in the room, and its turn about the vertical.
+pub fn Document.platform_pose(d: Document, id: u64) -> Option<(math.DVec3, f64)> {
+    let chain: Vec<u64> = []
+    let at = id
+    loop {
+        let .Some(i) = d.platform_index(at) else { return .None }
+        if chain.len() > d.platforms.len() { return .None }
+        chain.push(i)
+        if d.platforms[i].support is .OnPlatform { parent, .. } { at = parent } else { break }
+    }
+    let k = chain.len() - 1
+    let origin = d.platforms[chain[k]].position.extend(d.platforms[chain[k]].top_height)
+    let turn = d.platforms[chain[k]].rotation_z
+    while k > 0 {
+        k -= 1
+        let i = chain[k]
+        if d.platforms[i].support is .OnPlatform { standoff, .. } {
+            origin = origin.add(rotate2(d.platforms[i].position, turn).extend(standoff + d.platforms[i].thickness))
+            turn += d.platforms[i].rotation_z
+        }
+    }
+    .Some((origin, turn))
+}
+
+/// Position and rotation of a part in the room.
+pub fn Document.world_pose(d: Document, id: u64) -> Option<(math.DVec3, math.DQuat)> {
+    let .Some(local) = d.node_pose(id) else { return .None }
+    let .Some(p) = d.root_platform(id) else { return .Some(local) }
+    let .Some(base) = d.platform_pose(p) else { return .None }
+    let turn = math.DQuat.from_rotation_z(base.1)
+    .Some((base.0.add(turn.mul_vec3(local.0)), turn.mul(local.1)))
+}
+
+pub fn Document.contains_id(d: Document, id: u64) -> bool {
+    d.nodes.any({ n => n.id == id }) || d.platforms.any({ p => p.id == id })
+        || d.room.openings.any({ o => o.id == id }) || d.groups.any({ g => g.id == id })
+}
+
+/// Leg centres in the platform's frame; empty when it has no legs.
+pub fn Platform.leg_positions(p: Platform) -> Vec<math.DVec2> {
+    let .Legs { size, inset } = p.support else { return [] }
+    let flat: Vec<math.DVec2> = p.outline.flatten() ?? []
+    if flat.len() == 0 { return [] }
+    let corners = p.outline.points()
+    if lab_geom.signed_area(corners) < 0.0 { corners.reverse() }
+    let n = corners.len()
+    let near: Vec<math.DVec2> = []
+    for k in 0..n {
+        if lab_geom.interior_angle(corners, k) > to_radians(150.0) + 1e-9 { continue }
+        let c = corners[k]
+        let u = corners[(k + n - 1) % n].sub(c).normalize_or_zero()
+        let v = corners[(k + 1) % n].sub(c).normalize_or_zero()
+        let theta = std.f64.acos(u.dot(v).clamp(-1.0, 1.0))
+        near.push(c.add(u.add(v).normalize_or_zero().scale(inset / std.f64.sin(theta / 2.0))))
+    }
+    // Extra legs where two are more than 2.2 m apart.
+    let points: Vec<math.DVec2> = []
+    let m = near.len()
+    for k in 0..m {
+        let a = near[k]
+        let b = near[(k + 1) % m]
+        points.push(a)
+        let gap = a.distance(b)
+        if m > 1 && gap > 2200.0 {
+            let parts = (gap / 2200.0).ceil()
+            for s in 1..parts.to_u64() { points.push(a.add(b.sub(a).scale(s.to_f64() / parts))) }
+        }
+    }
+    let legs = legs_that_fit(flat, points, size)
+    if legs.len() > 0 { return move legs }
+    let b = p.outline.bounds()
+    let square: Vec<math.DVec2> = [
+        math.DVec2.new(b.0.x + inset, b.0.y + inset), math.DVec2.new(b.1.x - inset, b.0.y + inset),
+        math.DVec2.new(b.1.x - inset, b.1.y - inset), math.DVec2.new(b.0.x + inset, b.1.y - inset),
+    ]
+    let second = legs_that_fit(flat, square, size)
+    if second.len() > 0 { return move second }
+    let centre = b.0.add(b.1).scale(0.5)
+    if lab_geom.point_in_polygon(flat, centre) { [centre] } else { [] }
+}
+
+priv fn legs_that_fit(flat: [math.DVec2], points: [math.DVec2], size: f64) -> Vec<math.DVec2> {
+    let kept: Vec<math.DVec2> = []
+    for c in points {
+        if kept.len() == 12 { break }
+        if !lab_geom.point_in_polygon(flat, c) || lab_geom.distance_to_boundary(flat, c) < size * 0.7072 { continue }
+        if kept.all({ k => k.distance(c) >= size }) { kept.push(c) }
+    }
+    move kept
+}

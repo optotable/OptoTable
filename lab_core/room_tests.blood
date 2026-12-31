@@ -1,0 +1,87 @@
+namespace lab_core
+
+fn v2(x: f64, y: f64) -> math.DVec2 { math.DVec2.new(x, y) }
+fn door(id: u64, wall: u64, offset: f64) -> Opening { Opening { id, name: "Door $id", wall, offset, width: 1000.0, height: 2100.0, sill: 0.0 } }
+fn room_with(move outline: Vec<math.DVec2>, move openings: Vec<Opening>) -> Room { let r = Room.standard(); r.outline = move outline; r.openings = move openings; r }
+/// Where the openings are.
+fn spots(r: Room) -> Vec<(u64, f64)> { [(o.wall, (o.offset * 1000000.0).round() / 1000000.0) for o in r.openings] }
+fn told(fixes: Vec<OpeningFix>) -> str { std.text.join([f.text() for f in fixes], " · ") }
+fn why(r: Room) -> str { try { r.validate()?; "" } catch { RoomError { text } => text } }
+fn five(move openings: Vec<Opening>) -> Room { room_with([v2(-3000.0, -2500.0), v2(0.0, -2500.0), v2(3000.0, -2500.0), v2(3000.0, 2500.0), v2(-3000.0, 2500.0)], move openings) }
+
+test "corners of the room are added, moved and removed, and its doors follow" {
+    let square = Room.standard().outline
+    let r = room_with(square.clone(), [door(1, 0, 600.0), door(2, 0, 4000.0), door(3, 2, 600.0)])
+    let a = r.with_corner_inserted(0)?
+    assert a.1.len() == 0 && a.0.outline[1] == v2(0.0, -2500.0) && spots(a.0) == [(0, 600.0), (1, 1000.0), (3, 600.0)]
+    let b = room_with(square.clone(), [door(1, 3, 600.0), door(2, 3, 3500.0)]).with_corner_inserted(3)?
+    assert b.0.outline[4] == v2(-3000.0, 0.0) && spots(b.0) == [(3, 600.0), (4, 1000.0)]
+    let c = room_with(square.clone(), [door(1, 0, 2400.0)]).with_corner_inserted(0)?
+    assert told(c.1) == "Moved Door 1 to fit Wall 1" && spots(c.0) == [(0, 1950.0)]
+    let d = five([door(1, 0, 600.0), door(2, 1, 500.0), door(3, 3, 600.0)]).with_corner_removed(1)?
+    assert d.1.len() == 0 && d.0.outline == square && spots(d.0) == [(0, 600.0), (0, 3500.0), (2, 600.0)]
+    let e = five([door(1, 4, 600.0), door(2, 2, 600.0)]).with_corner_removed(0)?
+    let along = v2(0.0, -600.0).dot(v2(3000.0, -5000.0).normalize_or_zero())
+    assert e.0.openings[0].wall == 3 && (e.0.openings[0].offset - along).abs() < 1e-6 && e.0.openings[1].wall == 1
+    assert try { let _ = room_with([v2(0.0, 0.0), v2(5000.0, 0.0), v2(0.0, 5000.0)], []).with_corner_removed(0)?; "" } catch { RoomError { text } => text } == "Corners need at least 3 entries"
+    let m = room_with(square.clone(), [door(1, 0, 4000.0), door(2, 1, 600.0)])
+    let f = m.with_corner_moved(1, v2(1000.0, -2500.0))?
+    assert told(f.1) == "Moved Door 1 to fit Wall 1" && (f.0.openings[0].offset + 1000.0 - f.0.opening_limits(0).1).abs() < 1e-6 && f.0.openings[1].offset == 600.0
+    let g = m.with_corner_moved(2, v2(3000.0, -1500.0))?
+    assert told(g.1) == "Removed Door 2, which no longer fits" && g.0.openings.len() == 1
+}
+
+test "the room becomes a rectangle or an L, and changes its height" {
+    let square = Room.standard().outline
+    let r = room_with(square.clone(), [door(1, 0, 600.0), door(2, 2, 3500.0)])
+    let a = r.with_rectangle(v2(8000.0, 4000.0))?
+    assert a.1.len() == 0 && a.0.rectangle() == .Some(v2(8000.0, 4000.0)) && a.0.outline[0] == v2(-4000.0, -2000.0) && a.0.openings == r.openings
+    let cw = Room.standard()
+    cw.outline.reverse()
+    assert cw.with_rectangle(v2(4000.0, 4000.0))?.0.outline[0] == v2(-2000.0, 2000.0) && cw.with_l_shape()?.0.outline[0] == v2(-3000.0, -2500.0)
+    let l = r.with_l_shape()?
+    assert l.1.len() == 0 && l.0.outline[3] == v2(1000.0, 833.0) && spots(l.0) == [(0, 600.0), (4, 1500.0)] && l.0.rectangle().is_none()
+    assert l.0.with_rectangle(v2(6000.0, 5000.0))?.0.openings == r.openings
+    let k = room_with(square.clone(), [door(1, 2, 600.0)]).with_l_shape()?
+    assert told(k.1) == "Moved Door 1 to fit Wall 5" && k.0.openings[0].offset == 50.0
+    let wide = room_with(square.clone(), [door(1, 0, 600.0), door(2, 0, 1000.0), door(3, 0, 5500.0)])
+    assert told(wide.refit_openings()) == "Moved Door 2 to fit Wall 1 · Moved Door 3 to fit Wall 1" && spots(wide) == [(0, 600.0), (0, 1650.0), (0, 4950.0)]
+    assert wide.refit_openings().len() == 0
+    wide.openings.push(Opening { id: 4, name: "Window 1", wall: 2, offset: 600.0, width: 1200.0, height: 1200.0, sill: 900.0 })
+    let low = wide.with_dimensions(1100.0, 150.0)?
+    assert low.1.len() == 4 && low.0.openings.len() == 3 && low.0.openings[0].height == 1100.0
+}
+
+test "the room knows its walls and says what is wrong with it" {
+    let r = Room.standard()
+    assert [r.wall_compass(w) for w in 0..4u64] == ["South", "East", "North", "West"] && r.wall_length(1) == 5000.0 && r.wall_length(4) == 0.0
+    assert r.opening_limits(0) == (50.0, 5950.0) && r.wall_bodies()?.len() == 4
+    let ring: Vec<math.DVec2> = [v2(3000.0 * ((k.to_f64() * 45.0 - 112.5) * std.f64.PI / 180.0).cos(), 3000.0 * ((k.to_f64() * 45.0 - 112.5) * std.f64.PI / 180.0).sin()) for k in 0..8u64]
+    assert [room_with(ring.clone(), []).wall_compass(w) for w in 0..8u64] == ["South", "South-east", "East", "North-east", "North", "North-west", "West", "South-west"]
+    let sq = r.outline.clone()
+    assert why(room_with(sq.clone(), [door(1, 0, 5500.0)])) == "Door 1 does not fit on wall 1: it must lie between 50 and 5950 mm from the wall start"
+    assert why(room_with(sq.clone(), [door(1, 0, 600.0), door(2, 0, 1620.0)])) == "Door 1 and Door 2 overlap"
+    assert why(room_with(sq.clone(), [door(1, 7, 600.0)])) == "Door 1 is on wall 8, which does not exist"
+    assert why(room_with([v2(0.0, 0.0), v2(6000.0, 0.0), v2(6000.0, 5000.0), v2(3100.0, 5000.0), v2(3100.0, 4000.0), v2(2900.0, 4000.0), v2(2900.0, 5000.0), v2(0.0, 5000.0)], [])).contains("too short for its thickness")
+}
+
+test "a wall moves along the way it faces, and the doors of its neighbours stay" {
+    let r = Room.standard()
+    r.walls = true
+    r.outline = [math.DVec2.new(-3000.0, -2500.0), math.DVec2.new(3000.0, -2500.0), math.DVec2.new(3000.0, 2500.0), math.DVec2.new(-3000.0, 2500.0)]
+    r.openings = [Opening { id: 900, name: "Door 1", wall: 1, offset: 600.0, width: 1000.0, height: 2100.0, sill: 0.0 }]
+    // Wall 1 is the south one: its end is the start of the wall with the door.
+    let south = r.with_wall_moved(0, 500.0)?
+    assert south.0.outline[0].y == -3000.0 && south.0.outline[1].y == -3000.0 && south.0.outline[2].y == 2500.0
+    assert (south.0.openings[0].offset - 1100.0).abs() < 1e-9 && south.1.len() == 0
+    let east = r.with_wall_moved(1, -1000.0)?
+    assert east.0.outline[1].x == 2000.0 && east.0.outline[2].x == 2000.0 && east.0.openings[0].offset == 600.0
+    // Moved over the door, the door is moved too; and a wall cannot pass the opposite one.
+    let near = r.with_wall_moved(0, -1000.0)?
+    assert near.1.len() == 1 && near.0.openings[0].offset >= 50.0
+    assert (try r.with_wall_moved(0, -5000.0)).ok().is_none() && (try r.with_wall_moved(9, 1.0)).ok().is_none()
+    // Beside a slanted wall the corner slides along it.
+    r.outline[2] = math.DVec2.new(2000.0, 2500.0)
+    let slant = r.with_wall_moved(2, 500.0)?
+    assert (slant.0.outline[2].x - 1900.0).abs() < 1e-9 && slant.0.outline[2].y == 3000.0
+}

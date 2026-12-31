@@ -1,0 +1,44 @@
+/// Pictures of one thing alone.
+namespace lab_render
+
+/// Looks at everything from the front right and a little above, as LabSetup's small pictures do.
+pub fn Scene.portrait(s: Scene) -> Camera {
+    let r = (s.hi.sub(s.lo).length() / 2.0).max(1.0)
+    if s.hi.x < s.lo.x { return Camera.orbit_view() }
+    Camera { target: s.lo.add(s.hi).scale(0.5), distance: (r / std.f64.sin(HALF_ANGLE) * 1.05).max(r + NEAR + 2.0), turn: 0.6947, tilt: 0.4731 }
+}
+
+/// How much of a pixel shows something, from 0 to 1.
+priv fn Painter.cover(p: Painter, x: u64, y: u64) -> f32 {
+    let strip = p.strips[y / STRIP]
+    let size = strip.face.len() / 4
+    let at = (y % STRIP) * (size / strip.rows) + x
+    let n: f32 = 0.0
+    for l in 0..4u64 { if strip.face[at + l * size] != EMPTY { n += 0.25 } }
+    n
+}
+
+/// A small square picture of a part: red, green, blue and how solid, for each pixel. Around the part it is clear.
+pub fn thumbnail(s: Scene, size: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let p = Painter {}
+    let none = math.Vec3.new(0.0, 0.0, 0.0)
+    p.draw(s, s.portrait(), Shot { wide: size, high: size, sky: [none, none, none] }, 1, [], [])
+    let out = std.mem.replace(mut p.pixels, [])
+    for y in 0..size { for x in 0..size {
+        let a = p.cover(x, y)
+        let at = 4 * (y * size + x)
+        // The black behind the part goes out of its edges.
+        if a > 0.0 && a < 1.0 { for k in 0..3u64 { out[at + k] = (out[at + k].to_f32() / a).min(255.0).to_u8() } }
+        out[at + 3] = (a * 255.0).to_u8()
+    } }
+    move out
+}
+
+/// Where a click hits the part that stands alone, and which way its face looks.
+pub fn pick_point(s: Scene, c: Camera, size: PageSize, at: math.DVec2) -> Option<(math.DVec3, math.DVec3)> {
+    let hit = pick_face(s, c, size, at)
+    let .Some(i) = hit.0 else { return .None }
+    let r = c.ray(at, size)
+    let n = s.faces[i].flat
+    .Some((r.0.add(r.1.scale(hit.1)), math.DVec3.new(n.x.to_f64(), n.y.to_f64(), n.z.to_f64())))
+}

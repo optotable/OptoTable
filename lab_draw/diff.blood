@@ -1,0 +1,284 @@
+/// Compares two versions of a project: parts, tables, lasers and constraints, matched by their ids.
+namespace lab_draw
+
+/// A smaller move, in millimetres or degrees, is not told: saving and opening can change the last digits.
+priv const LEAST: f64 = 0.01
+
+pub struct DiffPose { position: math.DVec3, turns: (f64, f64, f64) }
+
+@derive(Copy, Eq)
+pub enum DiffKind { Added, Removed, Moved, Changed, Resized }
+
+pub fn DiffKind.name(k: DiffKind) -> str { match k { .Added => "added", .Removed => "removed", .Moved => "moved", .Changed => "changed", .Resized => "resized" } }
+
+pub struct DiffEntry { id: u64, name: str, part: str }
+pub struct DiffMove { id: u64, name: str, from: DiffPose, to: DiffPose, distance_mm: f64, turn_deg: f64 }
+pub struct DiffValue { key: str, from: str, to: str }
+pub struct DiffChange { id: u64, name: str, changes: Vec<DiffValue> }
+/// Something about a table, a laser or a constraint of a part.
+pub struct DiffNote { id: u64, name: str, kind: DiffKind, detail: str = "" }
+
+pub struct Diff {
+    added: Vec<DiffEntry> = []
+    removed: Vec<DiffEntry> = []
+    moved: Vec<DiffMove> = []
+    changed: Vec<DiffChange> = []
+    platforms: Vec<DiffNote> = []
+    sources: Vec<DiffNote> = []
+    constraints: Vec<DiffNote> = []
+}
+
+pub fn Diff.count(d: Diff) -> u64 { d.added.len() + d.removed.len() + d.moved.len() + d.changed.len() + d.platforms.len() + d.sources.len() + d.constraints.len() }
+
+/// The parts of the newer project that are new, moved or changed.
+pub fn Diff.touched(d: Diff) -> Vec<u64> {
+    let all: Vec<u64> = [e.id for e in d.added]
+    for m in d.moved { all.push(m.id) }
+    for c in d.changed { all.push(c.id) }
+    for c in d.sources { if c.kind != .Removed { all.push(c.id) } }
+    for c in d.constraints { if c.kind == .Added { all.push(c.id) } }
+    all.sort_u64()
+    let out: Vec<u64> = []
+    for id in all { if out.len() == 0 || out[out.len() - 1] != id { out.push(id) } }
+    move out
+}
+
+/// Turns about Z, then Y, then X, in degrees, as the glam library that LabSetup uses gives them.
+pub fn turns_of(q: math.DQuat) -> (f64, f64, f64) {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let c12 = q.y * z2 + q.w * x2
+    let c22 = 1.0 - (q.x * x2 + q.y * y2)
+    let level = std.f64.sqrt(c22 * c22 + c12 * c12)
+    let ry = std.f64.atan2(-(q.x * z2 - q.w * y2), level)
+    // Looking straight up or down, only the sum of the other two turns means anything.
+    let straight = level <= 16.0 * 2.220446049250313e-16
+    let rz = if straight { std.f64.atan2(-(q.x * y2 - q.w * z2), 1.0 - (q.x * x2 + q.z * z2)) } else { std.f64.atan2(q.x * y2 + q.w * z2, 1.0 - (q.y * y2 + q.z * z2)) }
+    let rx = if straight { 0.0 } else { std.f64.atan2(c12, c22) }
+    (lab_core.to_degrees(rz), lab_core.to_degrees(ry), lab_core.to_degrees(rx))
+}
+
+fn two_digits(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 2) }
+
+// ---- values as Rust's own debug text shows them ----
+
+priv fn dn(x: f64) -> str {
+    let s = plain(x)
+    if s.contains(".") || s.contains("e") || !x.is_finite() { move s } else { "$s.0" }
+}
+priv fn d2(v: math.DVec2) -> str { "DVec2(${dn(v.x)}, ${dn(v.y)})" }
+
+priv fn finish_words(f: lab_core.Finish) -> str {
+    match f {
+        .AnodizedBlack => "AnodizedBlack", .Stainless => "Stainless", .Mirror => "Mirror", .Glass => "Glass"
+        .Painted { r, g, b } => "Painted { rgb: [$r, $g, $b] }"
+        .Beam { wavelength_nm } => "Beam { wavelength_nm: ${dn(wavelength_nm)} }"
+    }
+}
+
+priv fn outline_words(o: lab_core.Outline) -> str {
+    match o {
+        .Rectangle { size } => "Rectangle { size: ${d2(size)} }"
+        .RoundedRectangle { size, radius } => "RoundedRectangle { size: ${d2(size)}, radius: ${dn(radius)} }"
+        .LShape { size, notch, notch_corner } => "LShape { size: ${d2(size)}, notch: ${d2(notch)}, notch_corner: ${match notch_corner { .XNegYNeg => "XNegYNeg", .XPosYNeg => "XPosYNeg", .XPosYPos => "XPosYPos", .XNegYPos => "XNegYPos" }} }"
+        .Polygon { corners } => "Polygon { corners: [${std.text.join(["FilletCorner { point: ${d2(c.point)}, radius: ${dn(c.radius)} }" for c in corners], ", ")}] }"
+    }
+}
+
+priv fn grid_words(g: Option<lab_core.HoleGrid>) -> str {
+    let .Some(x) = g else { return "None" }
+    let thread = match x.thread { .M4 => "M4", .M6 => "M6", .Unc8_32 => "Unc8_32", .Unc1_4_20 => "Unc1_4_20" }
+    let zones: Vec<str> = []
+    for z in x.exclusions {
+        let shape = match z.shape { .Rect { center, size } => "Rect { center: ${d2(center)}, size: ${d2(size)} }", .Circle { center, radius } => "Circle { center: ${d2(center)}, radius: ${dn(radius)} }" }
+        zones.push("ExclusionZone { name: ${lab_core.json_text(z.name)}, shape: $shape }")
+    }
+    "Some(HoleGrid { pitch: ${d2(x.pitch)}, thread: $thread, margin: ${dn(x.margin)}, origin: ${if x.origin is .At(p) { "At(${d2(p)})" } else { "Auto" }}, exclusions: [${std.text.join(zones, ", ")}] })"
+}
+
+priv fn table_words(p: lab_core.Platform) -> str {
+    let kind = match p.kind { .OpticalTable => "OpticalTable", .Breadboard => "Breadboard", .Custom => "Custom" }
+    let surface = match p.surface { .Stainless => "Stainless", .BlackAnodized => "BlackAnodized" }
+    let support = match p.support {
+        .Legs { size, inset } => "Legs { size: ${dn(size)}, inset: ${dn(inset)} }"
+        .Fixed => "Fixed"
+        .Isolators { size, inset } => "Isolators { size: ${dn(size)}, inset: ${dn(inset)} }"
+        .OnPlatform { parent, standoff } => "OnPlatform { parent: PlatformId($parent), standoff: ${dn(standoff)} }"
+    }
+    "${p.name} $kind $surface ${grid_words(p.hole_grid)} $support"
+}
+
+// ---- comparing ----
+
+priv fn value_text(v: Option<lab_core.ParamValue>) -> str {
+    let .Some(x) = v else { return "(default)" }
+    match x { .Number(n) => plain(n), .Text(s) => s.clone(), .Flag(b) => "$b" }
+}
+
+priv fn value_of(p: lab_core.Params, key: str) -> Option<lab_core.ParamValue> { for x in p.items { if x.key == key { return .Some(x.value.clone()) } }; .None }
+
+priv fn same_value(a: Option<lab_core.ParamValue>, b: Option<lab_core.ParamValue>) -> bool {
+    if a is .Some(x) && b is .Some(y) && x is .Number(m) && y is .Number(k) { return m == k || (m - k).abs() < 1e-9 }
+    a == b
+}
+
+priv fn changes_of(a: lab_core.Node, b: lab_core.Node) -> Vec<DiffValue> {
+    let out: Vec<DiffValue> = []
+    for f in [("name", a.name.clone(), b.name.clone()), ("part", a.part.clone(), b.part.clone()), ("finish", finish_words(a.finish), finish_words(b.finish)), ("note", a.note.clone(), b.note.clone())] {
+        if f.1 != f.2 { out.push(DiffValue { key: f.0.clone(), from: f.1.clone(), to: f.2.clone() }) }
+    }
+    let keys: Vec<str> = [p.key.clone() for p in a.params.items]
+    for p in b.params.items { if !keys.contains(p.key) { keys.push(p.key.clone()) } }
+    keys.sort()
+    for k in keys {
+        let x = value_of(a.params, k)
+        let y = value_of(b.params, k)
+        if !same_value(x, y) { out.push(DiffValue { key: k.clone(), from: value_text(x), to: value_text(y) }) }
+    }
+    move out
+}
+
+priv fn constraints_on(n: lab_core.Node) -> Vec<lab_core.Constraint> { if n.attach is .Constrained { constraints } { constraints.clone() } else { [] } }
+
+priv fn constraint_note(n: lab_core.Node, kind: DiffKind, c: lab_core.Constraint) -> DiffNote {
+    DiffNote { id: n.id, name: n.name.clone(), kind, detail: "${c.kind.name()} (offset ${two_digits(c.offset)} mm, angle ${two_digits(lab_core.to_degrees(c.angle))}°)" }
+}
+
+priv fn compare_constraints(older: lab_core.Document, newer: lab_core.Document) -> Vec<DiffNote> {
+    let out: Vec<DiffNote> = []
+    for b in newer.nodes {
+        let .Some(a) = older.node(b.id) else { continue }
+        let was = constraints_on(a)
+        let now = constraints_on(b)
+        for c in was { if !now.contains(c) { out.push(constraint_note(b, .Removed, c)) } }
+        for c in now { if !was.contains(c) { out.push(constraint_note(b, .Added, c)) } }
+    }
+    move out
+}
+
+priv fn compare_tables(older: lab_core.Document, newer: lab_core.Document) -> Vec<DiffNote> {
+    let out: Vec<DiffNote> = []
+    for a in older.platforms { if newer.platform(a.id).is_none() { out.push(DiffNote { id: a.id, name: a.name.clone(), kind: .Removed }) } }
+    for b in newer.platforms {
+        let .Some(a) = older.platform(b.id) else { out.push(DiffNote { id: b.id, name: b.name.clone(), kind: .Added }); continue }
+        let far = a.position.distance(b.position)
+        let up = b.top_height - a.top_height
+        let turn = lab_core.to_degrees((a.rotation_z - b.rotation_z).abs())
+        if far > LEAST || up.abs() > LEAST || turn > LEAST {
+            let rise = two_digits(up)
+            out.push(DiffNote { id: b.id, name: b.name.clone(), kind: .Moved, detail: "moved ${two_digits(far)} mm, height ${if rise.starts_with("-") { "" } else { "+" }}$rise mm, turned ${two_digits(turn)}°" })
+        }
+        if a.outline != b.outline || (a.thickness - b.thickness).abs() > LEAST {
+            out.push(DiffNote { id: b.id, name: b.name.clone(), kind: .Resized, detail: "outline ${outline_words(a.outline)} → ${outline_words(b.outline)}, thickness ${plain(a.thickness)} → ${plain(b.thickness)} mm" })
+        }
+        let x = table_words(a)
+        let y = table_words(b)
+        if x != y { out.push(DiffNote { id: b.id, name: b.name.clone(), kind: .Changed, detail: "$x → $y" }) }
+    }
+    move out
+}
+
+priv fn angle(a: math.DVec3, b: math.DVec3) -> f64 { std.f64.acos((a.dot(b) / std.f64.sqrt(a.length_sq() * b.length_sq())).clamp(-1.0, 1.0)) }
+
+priv fn own_name(d: lab_core.Document, id: u64) -> str { if d.node(id) is .Some(n) { n.name.clone() } else { "" } }
+
+priv fn compare_lasers(older: lab_core.Document, newer: lab_core.Document, parts: lab_core.Parts) -> Vec<DiffNote> {
+    let out: Vec<DiffNote> = []
+    let was = lab_optics.scene(older, parts).sources
+    let now = lab_optics.scene(newer, parts).sources
+    for a in was { if !now.any({ b => b.node == a.node }) { out.push(DiffNote { id: a.node, name: own_name(older, a.node), kind: .Removed, detail: "${plain(a.wavelength_nm)} nm" }) } }
+    for b in now {
+        let .Some(i) = was.find_index({ a => a.node == b.node }) else { out.push(DiffNote { id: b.node, name: own_name(newer, b.node), kind: .Added, detail: "${plain(b.wavelength_nm)} nm" }); continue }
+        let a = was[i].clone()
+        let what: Vec<str> = []
+        for f in [("wavelength_nm", a.wavelength_nm, b.wavelength_nm), ("waist_mm", a.waist_mm, b.waist_mm), ("m2", a.m2, b.m2), ("polarization_deg", a.pol.azimuth_deg, b.pol.azimuth_deg), ("ellipticity_deg", a.pol.ellipticity_deg, b.pol.ellipticity_deg)] {
+            if (f.1 - f.2).abs() > 1e-9 { what.push("${f.0} ${plain(f.1)} → ${plain(f.2)}") }
+        }
+        let far = a.origin.distance(b.origin)
+        let turn = lab_core.to_degrees(angle(a.dir, b.dir))
+        if far > LEAST { what.push("moved ${two_digits(far)} mm") }
+        if turn > LEAST { what.push("turned ${two_digits(turn)}°") }
+        if what.len() > 0 { out.push(DiffNote { id: b.node, name: own_name(newer, b.node), kind: .Changed, detail: std.text.join(what, "; ") }) }
+    }
+    move out
+}
+
+/// What changed from `d` to `newer`, each list in the order of the ids.
+pub fn compare(d: lab_core.Document, newer: lab_core.Document, parts: lab_core.Parts) -> Diff {
+    let out = Diff { platforms: compare_tables(d, newer), constraints: compare_constraints(d, newer), sources: compare_lasers(d, newer, parts) }
+    for n in d.nodes { if newer.node(n.id).is_none() { out.removed.push(DiffEntry { id: n.id, name: n.name.clone(), part: n.part.clone() }) } }
+    for b in newer.nodes {
+        let .Some(a) = d.node(b.id) else { out.added.push(DiffEntry { id: b.id, name: b.name.clone(), part: b.part.clone() }); continue }
+        if d.world_pose(a.id) is .Some(p) && newer.world_pose(b.id) is .Some(q) {
+            let far = p.0.distance(q.0)
+            let same = p.1.x * q.1.x + p.1.y * q.1.y + p.1.z * q.1.z + p.1.w * q.1.w
+            let turn = lab_core.to_degrees(2.0 * std.f64.acos(same.abs().min(1.0)))
+            if far > LEAST || turn > LEAST {
+                out.moved.push(DiffMove { id: b.id, name: b.name.clone(), from: DiffPose { position: p.0, turns: turns_of(p.1) }, to: DiffPose { position: q.0, turns: turns_of(q.1) }, distance_mm: far, turn_deg: turn })
+            }
+        }
+        let c = changes_of(a, b)
+        if c.len() > 0 { out.changed.push(DiffChange { id: b.id, name: b.name.clone(), changes: move c }) }
+    }
+    out.added.sort_by_key { e => e.id }
+    out.removed.sort_by_key { e => e.id }
+    out.moved.sort_by_key { e => e.id }
+    out.changed.sort_by_key { e => e.id }
+    out.platforms.sort_by_key { e => e.id }
+    out.sources.sort_by_key { e => e.id }
+    out.constraints.sort_by_key { e => e.id }
+    move out
+}
+
+// ---- telling ----
+
+priv fn place(p: math.DVec3) -> str { "(${two_digits(p.x)}, ${two_digits(p.y)}, ${two_digits(p.z)})" }
+
+pub fn DiffMove.describe(m: DiffMove) -> str {
+    let out: Vec<str> = []
+    if m.distance_mm > LEAST { out.push("moved ${two_digits(m.distance_mm)} mm, ${place(m.from.position)} → ${place(m.to.position)}") }
+    if m.turn_deg > LEAST { out.push("turned ${two_digits(m.turn_deg)}°") }
+    std.text.join(out, "; ")
+}
+
+pub fn DiffChange.describe(c: DiffChange) -> str { std.text.join(["${x.key} ${x.from} → ${x.to}" for x in c.changes], "; ") }
+
+priv fn note_lines(list: Vec<DiffNote>) -> Vec<str> { ["${x.id} ${x.name} ${x.kind.name()}: ${x.detail}" for x in list] }
+
+/// The report as text, one line for each difference.
+pub fn Diff.to_text(d: Diff) -> str {
+    if d.count() == 0 { return "No differences.\n" }
+    let sections: Vec<(str, Vec<str>)> = [
+        ("Added", ["${e.id} ${e.name} (${e.part})" for e in d.added])
+        ("Removed", ["${e.id} ${e.name} (${e.part})" for e in d.removed])
+        ("Moved", ["${m.id} ${m.name}: ${m.describe()}" for m in d.moved])
+        ("Changed", ["${c.id} ${c.name}: ${c.describe()}" for c in d.changed])
+        ("Platforms", note_lines(d.platforms))
+        ("Beam sources", note_lines(d.sources))
+        ("Constraints", note_lines(d.constraints))
+    ]
+    let out = ""
+    for s in sections {
+        if s.1.len() == 0 { continue }
+        out.push("${s.0} (${s.1.len()}):\n")
+        for l in s.1 { out.push("  $l\n") }
+    }
+    move out
+}
+
+priv fn json_entries(list: Vec<DiffEntry>) -> str { json_list(["{\"id\":${e.id},\"name\":${q(e.name)},\"part\":${q(e.part)}}" for e in list]) }
+priv fn json_notes(list: Vec<DiffNote>) -> str { json_list(["{\"detail\":${q(e.detail)},\"id\":${e.id},\"kind\":\"${e.kind.name()}\",\"name\":${q(e.name)}}" for e in list]) }
+priv fn json_pose(p: DiffPose) -> str { "{\"position_mm\":[${n(p.position.x)},${n(p.position.y)},${n(p.position.z)}],\"rotation_zyx_deg\":[${n(p.turns.0)},${n(p.turns.1)},${n(p.turns.2)}]}" }
+
+/// The same as JSON.
+pub fn Diff.to_json(d: Diff) -> str {
+    let moved = json_list(["{\"distance_mm\":${n(m.distance_mm)},\"from\":${json_pose(m.from)},\"id\":${m.id},\"name\":${q(m.name)},\"to\":${json_pose(m.to)},\"turn_deg\":${n(m.turn_deg)}}" for m in d.moved])
+    let changed: Vec<str> = []
+    for c in d.changed {
+        let values = json_list(["{\"from\":${q(x.from)},\"key\":${q(x.key)},\"to\":${q(x.to)}}" for x in c.changes])
+        changed.push("{\"changes\":$values,\"id\":${c.id},\"name\":${q(c.name)}}")
+    }
+    let raw = "{\"added\":${json_entries(d.added)},\"changed\":${json_list(changed)},\"constraints\":${json_notes(d.constraints)},\"moved\":$moved,\"platforms\":${json_notes(d.platforms)},\"removed\":${json_entries(d.removed)},\"sources\":${json_notes(d.sources)}}"
+    std.json.format_pretty(raw) ?? raw
+}

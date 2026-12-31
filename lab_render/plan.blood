@@ -1,0 +1,69 @@
+/// What two painters share: the one of this library, which is the pattern, and `lab_cuda`, which draws on an NVIDIA card.
+namespace lab_render
+
+/// How one picture is drawn: the camera, the walls that are left out, and the stretches of faces that count, in
+/// pieces of `most` faces.
+pub struct Plan { eye: Eye, hidden: Vec<bool>, runs: Vec<(u64, u64)> }
+
+pub fn plan(s: Scene, c: Camera, shot: Shot, most: u64) -> Plan {
+    let eye = c.look(shot.wide, shot.high)
+    let hidden: Vec<bool> = []
+    hidden_walls(s, c, mut hidden)
+    let levels: Vec<u64> = [c.level(eye, shot) for c in s.casts]
+    let whole: Vec<(u64, u64)> = []
+    s.runs(levels, mut whole)
+    Plan { eye, hidden: move hidden, runs: pieces(whole, most) }
+}
+
+/// Cuts stretches into pieces of at most `most`.
+pub fn pieces(runs: [(u64, u64)], most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in runs {
+        let at = r.0
+        while at < r.1 { out.push((at, least(at + most, r.1))); at += most }
+    }
+    move out
+}
+
+/// The faces that can throw a shadow. The steps of the shadow picture are so coarse that the coarsest level of CAD parts is enough.
+pub fn shade_runs(s: Scene) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    s.runs(Vec.filled(s.casts.len(), 2u64), mut runs)
+    move runs
+}
+
+/// Right and up in the shadow picture.
+pub fn shade_ways() -> (math.Vec3, math.Vec3) {
+    let x = math.Vec3.new(0.0, 0.0, 1.0).cross(KEY).normalize_or_zero()
+    (x, KEY.cross(x))
+}
+
+/// Where the shadow picture starts and how many points it has on a side, for what lies between two corners; 0 for none.
+pub fn shade_place(lo: (f32, f32), hi: (f32, f32)) -> (f32, f32, u64) {
+    if hi.0 < lo.0 { return (0.0, 0.0, 0) }
+    let left = (lo.0 / SHADOW_STEP).floor() * SHADOW_STEP - 2.0 * SHADOW_STEP
+    let low = (lo.1 / SHADOW_STEP).floor() * SHADOW_STEP - 2.0 * SHADOW_STEP
+    // A part can stand further away than a whole number can say.
+    let reach = (hi.0 - left).max(hi.1 - low) / SHADOW_STEP
+    if !(reach >= 0.0 && reach < 1e12) { return (left, low, 0) }
+    (left, low, least(reach.to_u64() + 4, 1024))
+}
+
+/// Glass is laid over the picture, farthest first.
+pub fn farthest_first(mut list: Vec<Flat>) {
+    list.sort_by { a, b => let x = middle_w(a); let y = middle_w(b); if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal } }
+}
+
+/// The numbers of the light: towards the two lamps and their strength, the light from all sides, the colours of what is
+/// selected and of what overlaps, how much is left of pale parts, the step of the shadows, and the places of the four looks.
+pub fn rules() -> [f32; 32] {
+    [
+        KEY.x, KEY.y, KEY.z, FILL.x, FILL.y, FILL.z, KEY_LIGHT, FILL_LIGHT.x, FILL_LIGHT.y, FILL_LIGHT.z, AROUND.x, AROUND.y, AROUND.z,
+        ACCENT.x, ACCENT.y, ACCENT.z, CLASH.x, CLASH.y, CLASH.z, PALE, SHADOW_STEP, TONE_LOW, TONE_SIDE.to_f32(), 0.0,
+        LOOK_X[0], LOOK_X[1], LOOK_X[2], LOOK_X[3], LOOK_Y[0], LOOK_Y[1], LOOK_Y[2], LOOK_Y[3],
+    ]
+}
+
+/// The outlines: of the part under the pointer and of the marked parts, how wide they are and their colour from 0 to 255.
+pub const HOT_LINE: (f32, (f32, f32, f32)) = (1.0, (140.0, 179.0, 230.0))
+pub const MARK_LINE: (f32, (f32, f32, f32)) = (2.0, (255.0, 158.0, 26.0))

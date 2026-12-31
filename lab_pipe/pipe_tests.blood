@@ -1,0 +1,117 @@
+namespace lab_pipe
+
+test "a line goes through the pipe and its answer comes back" {
+    provide { Os, std.sys.Host, std.tasks.PoolTasks } {
+        assert clean_name("Ann B. ü-1_x") == "Ann_B.__-1_x"
+        if std.os.target() is .Windows { assert user_name() != "" && pipe_name(7).starts_with("\\\\.\\pipe\\labsetup-blood-") && pipe_name(7).ends_with("-7") } else { assert pipe_name(7).starts_with("/") && pipe_name(7).ends_with("/7.sock") }
+        let pid = std.sys.Process.pid().to_u64()
+        let name = pipe_name(pid)
+        let s = open_server(name)?
+        // The name is taken now, so a second window with it is refused.
+        assert (try open_server(name)).ok().is_none()
+        assert windows().any({ w => w.0 == pid && w.1 == name })
+        scope {
+            let asker = fork {
+                provide { Os, std.sys.Host, std.tasks.PoolTasks } {
+                    let first = (try ask(name, "hello é", 2000, 5000)).ok() ?? "?"
+                    let long = std.text.repeat("a", 200000)
+                    let second = (try ask(name, long, 2000, 5000)).ok() ?? "?"
+                    let huge = (try ask(name, std.text.repeat("b", 1048700), 2000, 5000)).ok() ?? "?"
+                    let after = (try ask(name, "after", 2000, 5000)).ok() ?? "?"
+                    (move first, second.len(), move huge, move after)
+                }
+            }
+            let seen: u64 = 0
+            let turns: u64 = 0
+            while seen < 4 && turns < 6000 {
+                for l in s.poll() { seen += 1; s.answer(l.0, if l.1 == "" { "too long\n" } else { "${l.1}!\n" }) }
+                std.sys.Clock.sleep(std.time.millis(1))
+                turns += 1
+            }
+            for i in 0..50 { let _ = s.poll(); std.sys.Clock.sleep(std.time.millis(1)) }
+            let .Ok(got) = asker.join() else { assert false; return }
+            assert got.0 == "hello é!" && got.1 == 200001 && got.2 == "too long" && got.3 == "after!"
+        }
+        s.close()
+        assert !s.is_open() && !windows().any({ w => w.0 == pid })
+        assert (try ask(name, "x", 100, 100)).ok().is_none()
+    }
+}
+
+test "clients that say nothing do not keep the others out for ever" {
+    provide { Os, std.sys.Host, std.tasks.PoolTasks } {
+        let name = "${pipe_name(std.sys.Process.pid().to_u64())}9"
+        let s = open_server(name)?
+        let quiet: Vec<u64> = []
+        for i in 0..4 {
+            let h = if std.os.target() is .Windows { Os.open(wide(name), 0xC0000000, 0, 0, 3, 0x110000, 0) } else { (try dial(name)).ok() ?? NOBODY }
+            assert h != NOBODY
+            quiet.push(h)
+            let _ = s.poll()
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        assert s.lanes.all({ l => l.step == .Read })
+        // In their first seconds they keep their places.
+        s.make_room(now_ms(), SILENT_MS)
+        assert s.lanes.all({ l => l.step == .Read })
+        assert (try ask(name, "x", 20, 20)).is_err()
+        // After that the one that was silent the longest leaves, and only that one.
+        s.make_room(now_ms() + SILENT_MS, SILENT_MS)
+        assert s.lanes[0].step == .Listen && s.lanes[1..4].all({ l => l.step == .Read })
+        s.make_room(now_ms() + SILENT_MS, SILENT_MS)
+        assert s.lanes[1].step == .Read
+        // A client that has something to say comes in now.
+        scope {
+            let asker = fork { provide { Os, std.sys.Host, std.tasks.PoolTasks } { (try ask(name, "hello", 2000, 5000)).ok() ?? "?" } }
+            let turns: u64 = 0
+            let seen = false
+            while !seen && turns < 3000 {
+                for l in s.poll() { seen = true; s.answer(l.0, "${l.1}!\n") }
+                std.sys.Clock.sleep(std.time.millis(1))
+                turns += 1
+            }
+            for i in 0..50 { let _ = s.poll(); std.sys.Clock.sleep(std.time.millis(1)) }
+            let .Ok(got) = asker.join() else { assert false; return }
+            assert got == "hello!"
+        }
+        for h in quiet { if std.os.target() is .Windows { let _ = Os.close(h) } else { hang_up(h) } }
+        s.close()
+    }
+}
+
+test "the folder of the sockets fits each system, and a long path is not used" {
+    assert socket_folder(.Linux, "/run/user/1000", "/x", 1000) == "/run/user/1000/labsetup-blood" && socket_folder(.Linux, "", "", 7) == "/tmp/labsetup-blood-7" && socket_folder(.Linux, "here", "", 7) == "/tmp/labsetup-blood-7"
+    let temp = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/"
+    assert socket_folder(.MacOs, "/run/user/1000", temp, 501) == "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/labsetup-blood" && socket_folder(.MacOs, "", "", 501) == "/tmp/labsetup-blood-501"
+    let long = socket_folder(.MacOs, "", "/${std.text.repeat("a", 90)}", 501)
+    assert long == "/tmp/labsetup-blood-501"
+}
+
+test "a socket that a killed window left is taken over, and one in a foreign folder is not used" {
+    if std.os.target() is .Windows { return }
+    provide { Os, std.sys.Host } {
+        let dir = "/tmp/labsetup-blood-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let name = "$dir/7.sock"
+        // The listener goes away without a word, as when its window is killed: the file stays.
+        hang_up(std.os.into_raw(std.sys.Unix.listen_with_mode(name, 1, 384)?).to_u64())
+        assert std.sys.Fs.exists(name)? && (try ask(name, "x", 10, 10)).ok().is_none()
+        let s = open_server(name)?
+        assert std.sys.Fs.stat(name)?.mode & 511 == 384
+        // While it is open nobody else gets the name.
+        assert (try open_server(name)).ok().is_none()
+        // What a client asked that is gone again is not done any more.
+        let h = dial(name)?
+        assert send_some(h, std.bytes.of_str("late\n")) == .Some(5)
+        hang_up(h)
+        assert s.poll().len() == 0
+        s.close()
+        assert !std.sys.Fs.exists(name)?
+        // Others may enter this one.
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.create_dir_mode(dir, 493)?
+        assert (try open_server(name)).ok().is_none()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

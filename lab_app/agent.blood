@@ -1,0 +1,516 @@
+/// The window for an AI agent: it answers the lines that come through the pipe, makes the agent's edits as one undo
+/// step each, asks before it touches a file, and shows in a panel what the agent asked for.
+namespace lab_app
+
+/// Time between two edits of an agent, so that the user can follow them.
+const PACE_NS: u64 = 300000000
+/// How long the badge stays after a request, and how long a question about a file waits.
+const BADGE_NS: u64 = 10000000000
+const CONFIRM_NS: u64 = 120000000000
+/// Requests that the panel keeps.
+const MOST_LOGGED: u64 = 200
+
+/// One request in the panel. `result` is empty while it waits, "ok", or the code of the error.
+@derive(Eq)
+pub struct Asked { ticket: u64, time: str, tool: str, args: str, result: str = "" }
+
+/// What an agent asked to do with a file. `state` is asking, running, done, failed, denied, timed_out, stopped or cancelled.
+@derive(Eq)
+pub struct FileWish { id: u64, action: str, state: str, token: u64 = 0, since: u64 = 0 }
+
+pub struct Agents {
+    /// Agents are let in: the pipe is open.
+    on: bool = false
+    stopped: bool = false
+    /// Edits that wait for their turn, and when the last one was made.
+    queue: Vec<(u64, lab_agent.Request)> = []
+    last: u64 = 0
+    log: Vec<Asked> = []
+    panel: bool = false
+    /// When the last request came, and the last edit.
+    seen: u64 = 0
+    label: str = ""
+    /// Lines that `main` sends back.
+    replies: Vec<(u64, str)> = []
+    file: Option<FileWish> = .None
+    pictures: u64 = 0
+    /// How many edits in a row changed nothing, and in which state of the project: they made no undo step.
+    idle: u64 = 0
+    idle_at: u64 = 0
+    /// Where the panel is in the picture; none for its usual place.
+    at: Option<(f32, f32)> = .None
+    grip: Option<(f32, f32)> = .None
+}
+
+/// Agent action, File menu action, and what the question says.
+const FILE_WISHES: [(str, str, str); 5] = [("new", "file.new", "start a new project"), ("open", "file.open", "open another project"), ("save", "file.save", "save"), ("save_as", "file.save_as", "save a copy of"), ("export_svg", "file.export_svg", "export the top view as SVG of")]
+
+priv fn say_error(code: lab_agent.ErrorCode, text: str) -> lab_agent.LiveError { lab_agent.live_error(code, text) }
+priv fn stopped_error() -> lab_agent.LiveError { say_error(.Refused, "stopped by user: the user pressed Stop in OptoTable's AI agent panel; ask them to press Resume") }
+priv fn switched_off() -> lab_agent.LiveError { say_error(.Disabled, "AI agent control is switched off in OptoTable's Settings") }
+
+/// The mark of the open project. It changes with every project that is opened or begun.
+pub fn State.mark(s: State) -> str { "${s.token}" }
+
+/// The one way an answer leaves: the panel shows how it ended.
+priv fn State.reply(mut s: State, ticket: u64, move line: str) {
+    let v = (try std.json.Value.parse(line)).ok() ?? std.json.Value.Null
+    let good = if v.get_view("ok") is .Some(o) && o is .Bool(b) { b } else { false }
+    let code = "error"
+    if v.get_view("error") is .Some(e) && e.get_view("code") is .Some(c) && c is .Str(w) { code = w.clone() }
+    if s.agents.log.find_index({ e => e.ticket == ticket }) is .Some(i) { s.agents.log[i].result = if good { "ok" } else { code } }
+    s.agents.replies.push((ticket, move line))
+}
+priv fn State.refuse(mut s: State, ticket: u64, e: lab_agent.LiveError) { let mark = s.mark(); s.reply(ticket, lab_agent.error_line(mark, e)) }
+
+/// The user is in the middle of something: a sheet or the Start page is open, or something is dragged or waits.
+pub fn State.is_busy(s: State) -> bool {
+    s.layer != .None || s.start.is_some() || s.filing_now() || s.grip.is_some() || s.taken.is_some() || s.carried.is_some() || s.walling.is_some() || s.zoning.drag.is_some() || s.joining.is_some() || s.wizard.is_some() || s.placing != ""
+}
+
+/// Whether the request may go on now: reading always, edits only of the project that the agent read.
+priv fn State.admit(s: State, r: lab_agent.Request) fails { lab_agent.LiveError } {
+    match r.group {
+        .Read => {}
+        // The catalog is not the project: its window and the Start page are no hindrance.
+        .App => { let busy = s.importing.stage == .Working || s.filing_now() || (s.layer != .None && s.layer != .Catalog) || s.grip.is_some() || s.joining.is_some() || s.wizard.is_some(); if busy && !(["book", "book_list", "file_status", "check"].any({ x => x == r.cmd })) { fail say_error(.Busy, "OptoTable is in the middle of an edit; retry shortly") } }
+        .View => if s.is_busy() { fail say_error(.Busy, "the user is in the middle of something; retry shortly") }
+        .Write => {
+            if r.doc != "" && r.doc != s.mark() { fail say_error(.DocChanged, "another project was opened; read it again") }
+            if s.is_busy() { fail say_error(.Busy, "OptoTable is in the middle of an edit; retry shortly") }
+        }
+    }
+}
+
+/// Takes one line from the pipe. The answer comes in `Agents.replies`, for an edit when its turn has come.
+pub fn State.agent_line(mut s: State, ticket: u64, line: str, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let v = (try std.json.Value.parse(line)).ok() ?? std.json.Value.Null
+    let args = if v.get_view("args") is .Some(a) { lab_agent.sorted_text(a) } else { "" }
+    if args.char_count() > 80 { args = "${lab_draw.first_chars(args, 79)}…" }
+    let time = date_time((std.sys.Clock.wall().ns / 1000000).to_u64())
+    s.agents.log.push(Asked { ticket, time: time[11..].clone(), tool: if v.get_view("cmd") is .Some(c) && c is .Str(w) { w.clone() } else { "?" }, args: move args })
+    if s.agents.log.len() > MOST_LOGGED { let _ = try s.agents.log.remove(0) }
+    if !s.agents.on { s.refuse(ticket, switched_off()); return }
+    if s.agents.stopped { s.refuse(ticket, stopped_error()); return }
+    let r = try { lab_agent.parse_request(line)? } catch { e => { s.refuse(ticket, e); return } }
+    s.agents.seen = now
+    try { s.admit(r)? } catch { e => { s.refuse(ticket, e); return } }
+    if r.group == .Write { s.agents.queue.push((ticket, move r)); s.agent_tick(now); return }
+    let got = try {
+        match r.group {
+            .Read => s.agent_read(r)?
+            .App => s.agent_app(r, now)?
+            _ => s.agent_view(r)?
+        }
+    } catch { e => { s.refuse(ticket, e); return } }
+    let mark = s.mark()
+    s.reply(ticket, lab_agent.ok_line(mark, got))
+}
+
+/// Called often: makes the next edit when its time has come, and ends a question that nobody answers.
+pub fn State.agent_tick(mut s: State, now: u64) {
+    if s.agents.file is .Some(f) && f.state == "asking" && now >= f.since + CONFIRM_NS { s.end_question("timed_out") }
+    if s.agents.queue.len() == 0 || (s.agents.last != 0 && now < s.agents.last + PACE_NS) { return }
+    let .Some(next) = (try s.agents.queue.remove(0)).ok() else { return }
+    s.agents.last = now
+    s.agents.seen = now
+    let done = try { s.admit(next.1)?; s.agent_write(next.1)? } catch { e => { s.refuse(next.0, e); return } }
+    let mark = s.mark()
+    s.reply(next.0, lab_agent.ok_line(mark, done))
+}
+
+/// Opens or shuts the door. Whoever waits is told.
+pub fn State.let_agents_in(mut s: State, on: bool) {
+    if on { s.agents.on = true; return }
+    if !s.agents.on { return }
+    s.agents.on = false
+    s.agents.stopped = false
+    s.agents.seen = 0
+    s.end_question("stopped")
+    for q in std.mem.replace(mut s.agents.queue, []) { let t = q.0; s.refuse(t, if s.quit { say_error(.Disabled, "OptoTable is closing") } else { switched_off() }) }
+}
+
+/// The buttons of the panel and of the question about a file.
+fn State.agent_button(mut s: State, id: str) {
+    match id {
+        "agent.panel" => s.agents.panel = !s.agents.panel
+        "agent.stop" => {
+            if !s.agents.on { return }
+            s.agents.stopped = true
+            for q in std.mem.replace(mut s.agents.queue, []) { let t = q.0; s.refuse(t, stopped_error()) }
+            s.end_question("stopped")
+        }
+        "agent.resume" => s.agents.stopped = false
+        "agent.allow" | "agent.deny" => {
+            let .Some(f) = s.agents.file else { return }
+            if f.state != "asking" { return }
+            if id == "agent.deny" { s.wish_state("denied"); return }
+            // The export sheet opens and the user goes on there; the others end with a file.
+            let what = FILE_WISHES.find_index({ w => w.0 == f.action }) ?? 0
+            s.agents.file = .Some(FileWish { id: f.id, action: f.action.clone(), state: if f.action == "export_svg" { "done" } else { "running" }, token: s.token })
+            s.filing.follow = FILE_WISHES[what].1.clone()
+        }
+        _ => {}
+    }
+}
+
+/// The words of the badge in the Scene panel; empty for no badge.
+pub fn State.badge(s: State, now: u64) -> str {
+    if !s.agents.on { return "" }
+    if s.agents.stopped { return "Agent stopped" }
+    if s.agents.seen == 0 || now >= s.agents.seen + BADGE_NS { return "" }
+    if s.agents.label == "" { "Agent connected" } else if s.agents.label.starts_with("Agent: ") { s.agents.label.clone() } else { "Agent: ${s.agents.label}" }
+}
+
+// ---- reading ----
+
+/// "3d", "top", "split" or "2d".
+pub fn State.view_name(s: State) -> str { if s.shown == .Diagram { "2d" } else if s.halves() { "split" } else if s.camera.flat { "top" } else { "3d" } }
+
+priv fn State.picked_json(s: State) -> str {
+    let first = if s.picked.first is .Some(t) { match t { .Node(id) => "{\"node\":$id}", .Platform(id) => "{\"platform\":$id}", .Room => "\"room\"" } } else { "null" }
+    "{\"extra\":[${std.text.join(["$i" for i in s.picked.extra], ",")}],\"primary\":$first}"
+}
+
+/// Finds the faces and axes on the shapes of these parts. A part that tells its own needs no search.
+priv fn State.faces_of(mut s: State, ids: Vec<u64>) -> Vec<(u64, Vec<lab_core.Feature>)> {
+    let out: Vec<(u64, Vec<lab_core.Feature>)> = []
+    for id in ids {
+        let .Some(n) = s.project.doc.node(id) else { continue }
+        let .Some(def) = s.parts.get(n.part) else { continue }
+        if def.features.len() > 0 { out.push((id, def.features.clone())); continue }
+        let part = n.part.clone()
+        let params = n.params.clone()
+        out.push((id, s.found_faces(part, params)))
+    }
+    move out
+}
+
+/// Everything a command can look at. An edit that is worked out from a beam uses beams of this moment.
+priv fn State.desk(s: State, faces: Vec<(u64, Vec<lab_core.Feature>)>, trace: view lab_optics.Trace, stale: Vec<u64>) -> lab_agent.Desk from { s, trace } {
+    lab_agent.Desk {
+        doc: s.project.doc, catalog: s.catalog, trace, stale: stale.clone(), bundles: s.own.bundles.clone(), found: faces.clone()
+        status: lab_agent.Status { version: lab_system.VERSION, title: project_name(s), path: lab_system.shown(s.project.path), dirty: s.is_changed(), undo_label: s.history.undo_label(), view: s.view_name(), selection: s.picked_json() }
+    }
+}
+
+priv fn State.agent_read(mut s: State, r: lab_agent.Request) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { lab_agent.LiveError } {
+    if r.cmd == "snapshot" { return s.snapshot(r)? }
+    if r.cmd == "problems" { return s.agent_problems(r)? }
+    let faces = s.faces_of(r.shapes())
+    lab_agent.read(s.desk(faces, s.trace, s.stale), r)?
+}
+
+priv fn State.agent_problems(s: State, r: lab_agent.Request) -> str fails { lab_agent.LiveError } { lab_agent.list_problems(s.project.doc, s.issues, problems_note(s), r.text("kind"), r.id("node"))? }
+
+/// A picture may take the place of a picture, and of nothing else: nobody was asked about the other file.
+priv fn may_be_picture(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).is_err() { return true }
+    let .Some(b) = (try std.sys.Fs.read(path)).ok() else { return false }
+    std.text.lower(path).ends_with(".png") && b.len() >= 8 && b[0..8] == [137u8, 80, 78, 71, 13, 10, 26, 10]
+}
+
+/// A picture of the 3D view as the user has it, without the tools.
+priv fn State.snapshot(mut s: State, r: lab_agent.Request) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { lab_agent.LiveError } {
+    let path = r.words("path")
+    if path == "" {
+        s.agents.pictures += 1
+        path = lab_system.shown("${lab_system.scratch(s.folders.cache)}/labsetup-agent-${s.pid}-${s.agents.pictures}.png")
+        if s.folders.cache != "" { let _ = try std.sys.Fs.make_dir_all(s.folders.cache) }
+    }
+    if !may_be_picture(path) { fail say_error(.Refused, "$path is there and is not a PNG picture; give a new file name") }
+    let size = (std.num.min(std.num.max(r.id("width") ?? 1280, 16u64), 8192u64), std.num.min(std.num.max(r.id("height") ?? 800, 16u64), 8192u64))
+    let pic = s.png_picture(size.0, size.1, false)
+    s.rev += 1
+    if pic is .Some(p) && (try image.png_encode(p)).ok() is .Some(png) && (try lab_file.write_whole(path, png)).is_ok() { return "{\"path\":${std.json.encode(path)}}" }
+    fail say_error(.Refused, "the view could not be rendered")
+}
+
+// ---- edits ----
+
+priv fn State.agent_write(mut s: State, r: lab_agent.Request) -> str fails { lab_agent.LiveError } {
+    let before = s.project.doc.clone()
+    let state = s.history.state_id()
+    // An agent takes back its own edits. One that changed nothing must not cost the user a step.
+    if r.cmd == "undo" && s.agents.idle > 0 && s.agents.idle_at == state { s.agents.idle -= 1; s.agents.label = "Agent: undo"; return s.changes_json(before) }
+    if r.cmd == "undo" || r.cmd == "redo" {
+        let again = r.cmd == "redo"
+        if !(if again { s.history.can_redo() } else { s.history.can_undo() }) { fail say_error(.Refused, if again { "nothing to redo" } else { "nothing to undo" }) }
+        run_action(mut s, if again { "edit.redo" } else { "edit.undo" })
+        s.agents.label = if again { "Agent: redo" } else { "Agent: undo" }
+    } else {
+        let faces = s.faces_of(r.shapes())
+        let e = if s.stale.len() == 0 { lab_agent.resolve(s.desk(faces, s.trace, []), r)? } else { let fresh = lab_optics.trace_document(s.project.doc, s.parts); lab_agent.resolve(s.desk(faces, fresh, []), r)? }
+        s.history.end_gesture()
+        let was = s.message.clone()
+        if !s.edit_as(e.command.clone(), e.label) { let why = s.message.clone(); s.message = was; fail say_error(.Refused, if why == "" { "OptoTable could not apply this change" } else { why }) }
+        s.history.end_gesture()
+        if e.select is .Some(t) { s.picked = lab_core.Selection.of(t).kept(s.project.doc) }
+        s.agents.label = e.label.clone()
+        if s.history.state_id() == state { s.agents.idle = if s.agents.idle_at == state { s.agents.idle + 1 } else { 1 }; s.agents.idle_at = state }
+    }
+    s.changes_json(before)
+}
+
+/// What an edit changed, by comparing the project before and after it.
+priv fn State.changes_json(s: State, before: lab_core.Document) -> str {
+    let d = s.project.doc
+    let ids: Vec<str> = []
+    let poses: Vec<str> = []
+    for n in d.nodes {
+        if before.node(n.id) is .Some(o) && o == n { continue }
+        ids.push("${n.id}")
+        let t = lab_draw.turns_of(n.rotation)
+        poses.push("{\"id\":${n.id},\"position\":${place_json(n.position)},\"rotation\":${place_json(math.DVec3.new(t.0, t.1, t.2))}}")
+    }
+    let undo = s.history.undo_label()
+    let more = ""
+    let last = ""
+    let tables: Vec<str> = ["${p.id}" for p in d.platforms if !(before.platforms.any({ o => o == p }))]
+    if d.beam_pins != before.beam_pins {
+        let all: Vec<str> = ["{\"at\":${place_json(d.beam_pins[i].at)},\"name\":${std.json.encode(d.beam_pins[i].name)},\"pin\":${i + 1}}" for i in 0..d.beam_pins.len()]
+        more.push(",\"pins\":[${std.text.join(all, ",")}]")
+    }
+    if tables.len() > 0 { more.push(",\"platforms\":[${std.text.join(tables, ",")}]") }
+    if d.room != before.room { last = ",\"room\":true" }
+    // The keys are in the order of the alphabet, as in every answer.
+    "{\"changed\":[${std.text.join(ids, ",")}]$more,\"poses\":[${std.text.join(poses, ",")}]$last,\"undo\":${if undo == "" { "null" } else { std.json.encode(undo) }}}"
+}
+
+priv fn place_json(p: math.DVec3) -> str { "[${lab_core.json_number(p.x)},${lab_core.json_number(p.y)},${lab_core.json_number(p.z)}]" }
+
+// ---- the catalog, the library and files ----
+
+priv fn State.agent_app(mut s: State, r: lab_agent.Request, now: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { lab_agent.LiveError } {
+    if s.shelves.ticket != 0 && !(["book", "book_list", "file_status", "check"].any({ x => x == r.cmd })) { fail say_error(.Busy, "the catalog is updating; retry when it is done") }
+    if r.cmd.starts_with("book") && !s.shelves.ready { s.shelves.asked = true; let b = lab_catalog.load_books(s.folders); s.books = move b.0; s.shelves.ready = true; s.find_items() }
+    match r.cmd {
+        "book" => {
+            let got = s.books.search(r.words("search"), "", r.id("limit") ?? 50)
+            let rows: Vec<str> = [{ let i = s.books.items[k]; "{\"has_step\":${i.step != ""},\"in_library\":${s.has_item(i)},\"listed\":${s.own.picks.contains(i.part)},\"name\":${std.json.encode(i.name)},\"part\":${std.json.encode(i.part)},\"vendor\":${std.json.encode(i.vendor)}}" } for k in got.0]
+            "[${std.text.join(rows, ",")}]"
+        }
+        "book_list" => {
+            let n: (u64, u64, u64) = if s.importing.batch is .Some(b) { (b.at, b.tasks.len(), b.failed.len()) } else { (0, 0, 0) }
+            "{\"done\":${n.0},\"failed\":${n.2},\"last_summary\":${if s.importing.summary == "" { "null" } else { std.json.encode(s.importing.summary) }},\"list\":${s.picks_json()},\"running\":${s.importing.batch.is_some()},\"total\":${n.1}}"
+        }
+        "book_add" | "book_remove" => {
+            let all = r.texts("parts")
+            if all.len() == 0 { fail say_error(.BadRequest, "'parts' needs at least one part number") }
+            if r.cmd == "book_remove" { s.own.picks.retain({ p => !all.contains(p) }) } else {
+                // All or nothing.
+                for p in all { let .Some(i) = s.books.find(p) else { fail say_error(.NotFound, "no part '$p' in the catalog") }; if i.step == "" { fail say_error(.Refused, "'$p' has no STEP file to download") } }
+                for p in all { if !s.own.picks.contains(p) { s.own.picks.push(p.clone()) } }
+            }
+            s.save_lists()
+            "{\"list\":${s.picks_json()}}"
+        }
+        "book_import" => {
+            if s.importing.batch.is_some() { fail say_error(.Busy, "a Download & import is running; retry when it is done") }
+            let want: Vec<lab_catalog.BookItem> = [i.clone() for i in s.picked_items() if !s.has_item(i)]
+            let n = want.len()
+            if n > 0 { s.import_items(want) } else { let done: Vec<str> = [i.part.clone() for i in s.picked_items()]; s.own.picks.retain({ p => !done.contains(p) }); s.save_lists() }
+            "{\"count\":$n,\"started\":${n > 0}}"
+        }
+        "reload" => {
+            if s.importing.batch.is_some() { fail say_error(.Busy, "a Download & import is running; retry when it is done") }
+            s.reload_library()
+        }
+        "check" => { run_action(mut s, "view.preflight"); s.agent_problems(r)? }
+        "file" => s.file_wish(r.words("action"), now)?
+        "file_status" => s.wish_status()?
+        _ => fail say_error(.BadRequest, "${r.cmd} is not known here")
+    }
+}
+
+priv fn State.picks_json(s: State) -> str { "[${std.text.join([std.json.encode(p) for p in s.own.picks], ",")}]" }
+
+/// Reads the catalogs and the part library again.
+priv fn State.reload_library(mut s: State) -> str needs { std.sys.Fs, std.sys.Env } {
+    let b = lab_catalog.load_books(s.folders)
+    s.books = move b.0
+    s.shelves.asked = true
+    s.shelves.ready = true
+    s.find_items()
+    let all = lab_catalog.load_all(s.folders)
+    s.base = [(d.clone(), all.catalog.origin(d.id) ?? lab_catalog.Origin.BuiltIn) for d in all.catalog.parts.defs]
+    if (try lab_catalog.load_own(s.folders.library)).ok() is .Some(own) { s.own = own.0.clone() }
+    s.unpack()
+    s.beams_old()
+    s.refresh()
+    let skipped: Vec<str> = ["{\"error\":${std.json.encode(w.message)},\"file\":${std.json.encode(w.path)}}" for w in b.1]
+    let warned: Vec<str> = [std.json.encode("${w.path}: ${w.message}") for w in all.warnings]
+    "{\"parts\":${s.catalog.len()},\"skipped\":[${std.text.join(skipped, ",")}],\"warnings\":[${std.text.join(warned, ",")}]}"
+}
+
+/// Asks the user whether the agent may do it. The File menu's own action runs only when they allow it.
+priv fn State.file_wish(mut s: State, action: str, now: u64) -> str fails { lab_agent.LiveError } {
+    if action == "export_pdf" { fail say_error(.Refused, "OptoTable has no PDF export; use export_svg") }
+    let .Some(k) = FILE_WISHES.find_index({ w => w.0 == action }) else { fail say_error(.BadRequest, "action must be new, open, save, save_as or export_svg") }
+    let was: (u64, bool) = if s.agents.file is .Some(f) { (f.id, f.state == "asking") } else { (0, false) }
+    if was.1 || s.is_busy() { fail say_error(.Busy, "the user is busy or still answering a request; retry shortly") }
+    let what = FILE_WISHES[k].2.clone()
+    if action != "new" && action != "open" { what = "$what “${project_name(s)}”" }
+    s.layer = .Note(Notice { title: "An AI agent wants to $what", text: "Nothing happens unless you allow it. You still choose the file in the next window.", buttons: [("Allow", "agent.allow"), ("Deny", "agent.deny")], usual: 1, esc: "agent.deny" })
+    s.agents.file = .Some(FileWish { id: was.0 + 1, action: action.clone(), state: "asking", since: now })
+    "{\"id\":${was.0 + 1},\"state\":\"asking\"}"
+}
+
+priv fn State.wish_state(mut s: State, state: str) { if s.agents.file is .Some(f) { s.agents.file = .Some(FileWish { id: f.id, action: f.action.clone(), state: state.clone(), token: f.token, since: f.since }) } }
+
+/// Takes the question away without an answer.
+priv fn State.end_question(mut s: State, state: str) {
+    let asking = if s.agents.file is .Some(f) { f.state == "asking" } else { false }
+    if !asking { return }
+    s.wish_state(state)
+    let ours = if s.layer is .Note(n) { n.esc == "agent.deny" } else { false }
+    if ours { s.layer = .None }
+}
+
+/// The save or load that an agent asked for has ended: done, failed or cancelled.
+fn State.wish_ended(mut s: State, state: str) { let runs = if s.agents.file is .Some(f) { f.state == "running" } else { false }; if runs { s.wish_state(state) } }
+
+priv fn State.wish_status(mut s: State) -> str fails { lab_agent.LiveError } {
+    let swapped = if s.agents.file is .Some(f) { f.state == "running" && (f.action == "new" || f.action == "open") && f.token != s.token } else { fail say_error(.NotFound, "no file request yet") }
+    if swapped { s.wish_state("done") }
+    let .Some(f) = s.agents.file else { fail say_error(.NotFound, "no file request yet") }
+    let why = match f.state { "denied" => "the user denied it", "timed_out" => "the user did not answer in 2 minutes", "stopped" => "the user stopped AI control", "cancelled" => "the user cancelled it", _ => "" }
+    if why != "" { fail say_error(.Refused, "file request ${f.id}: $why") }
+    let note = if f.state == "running" { "waiting for the user in the file window" } else if f.state != "done" { "" } else if f.action == "export_svg" { "the SVG export panel is open; the user picks where to save" } else if f.action == "new" || f.action == "open" { "another project is open: read status again for its doc token" } else { "" }
+    "{\"action\":\"${f.action}\",\"dirty\":${s.is_changed()},\"id\":${f.id},\"note\":\"$note\",\"state\":\"${f.state}\",\"title\":${std.json.encode(project_name(s))}}"
+}
+
+// ---- what the user sees ----
+
+priv fn State.agent_view(mut s: State, r: lab_agent.Request) -> str fails { lab_agent.LiveError } {
+    match r.cmd {
+        "set_view" => {
+            let to = match r.words("mode") { "3d" => "view.3d", "top" => "view.top", "split" => "view.split", "2d" => "workspace.diagram", _ => fail say_error(.BadRequest, "mode must be 3d, top, split or 2d") }
+            if to != "workspace.diagram" { run_action(mut s, "workspace.layout") }
+            // Split View is a switch; here it is only switched on.
+            if !(to == "view.split" && s.halves()) { run_action(mut s, to) }
+            "{\"view\":\"${s.view_name()}\"}"
+        }
+        "frame" => s.agent_frame(r)?
+        "select" => s.agent_select(r)?
+        "show_path" => {
+            let key = r.words("path")
+            let way = lab_agent.find_path(s.desk([], s.trace, s.stale), .Some(key.clone()), .None)?
+            let title = lab_agent.view_path(s.desk([], s.trace, s.stale), way)?.title.clone()
+            run_action(mut s, "view.beam_profile")
+            s.profile_action("profile.pick.$key")
+            if r.flag("overlay") is .Some(o) && o != s.profile.overlay { s.profile_action("profile.overlay") }
+            s.plot()
+            "{\"overlay\":${s.profile.overlay},\"path\":${std.json.encode(key)},\"title\":${std.json.encode(title)}}"
+        }
+        _ => {
+            let lasers = s.agent_lasers(r)?
+            s.recalculate(lasers.clone())
+            let did = lasers ?? s.lasers_on()
+            "{\"out_of_date\":[${std.text.join(["$i" for i in s.stale], ",")}],\"recalculated\":[${std.text.join(["$i" for i in did], ",")}]}"
+        }
+    }
+}
+
+priv fn how_many(all: [bool]) -> u64 { let n: u64 = 0; for x in all { if x { n += 1 } }; n }
+
+priv fn State.agent_frame(mut s: State, r: lab_agent.Request) -> str fails { lab_agent.LiveError } {
+    let node = r.id("node")
+    let table = r.id("platform")
+    let all = r.flag("all") ?? false
+    if how_many([node.is_some(), table.is_some(), all]) != 1 { fail say_error(.BadRequest, "frame needs one of node, platform or all: true") }
+    if node is .Some(n) && s.project.doc.node(n).is_none() { fail say_error(.NotFound, "no node $n") }
+    if table is .Some(p) && s.project.doc.platform(p).is_none() { fail say_error(.NotFound, "no platform $p") }
+    if s.shown == .Diagram { fail say_error(.Refused, "frame works in the 3D layout; set_view 3d or top first") }
+    let b = if node is .Some(n) { s.scene.view.bounds_of([n]) } else if table is .Some(p) { s.table_box(p) } else { s.whole_box() }
+    s.frame(b.0, b.1)
+    "{\"view\":\"${s.view_name()}\"}"
+}
+
+priv fn State.agent_select(mut s: State, r: lab_agent.Request) -> str fails { lab_agent.LiveError } {
+    let ids = r.ids("nodes")
+    let table = r.id("platform")
+    let clear = r.flag("clear") ?? false
+    if how_many([ids.len() > 0, table.is_some(), clear]) != 1 { fail say_error(.BadRequest, "select needs nodes, platform, or clear: true") }
+    if table is .Some(p) {
+        if s.project.doc.platform(p).is_none() { fail say_error(.NotFound, "no platform $p") }
+        select_table(mut s, p)
+    } else if clear { s.picked = lab_core.Selection {} } else {
+        for n in ids { if s.project.doc.node(n).is_none() { fail say_error(.NotFound, "no node $n") } }
+        if r.flag("stack") ?? false {
+            if ids.len() != 1 { fail say_error(.BadRequest, "stack selects the stack of one node") }
+            s.picked = lab_core.Selection.stack(s.project.doc, ids[0])
+        } else { s.picked = lab_core.Selection.of_nodes(ids) }
+    }
+    s.rev += 1
+    "{\"selection\":${s.picked_json()}}"
+}
+
+/// The lasers that have to be calculated; none for all.
+priv fn State.agent_lasers(s: State, r: lab_agent.Request) -> Option<Vec<u64>> fails { lab_agent.LiveError } {
+    let laser = r.id("laser")
+    let node = r.id("node")
+    if laser.is_some() && node.is_some() { fail say_error(.BadRequest, "give laser or node, not both") }
+    let .Some(id) = (if laser.is_some() { laser } else { node }) else { return .None }
+    let .Some(n) = s.project.doc.node(id) else { fail say_error(.NotFound, "no node $id") }
+    if laser.is_none() {
+        let through = s.lasers_through_stack(id)
+        if through.len() == 0 { fail say_error(.Refused, "no beam reaches node $id; give the laser") }
+        return .Some(through)
+    }
+    let source = if s.parts.get(n.part) is .Some(def) { def.optical_ports.any { p => lab_optics.PortKind.of(p.kind, def) == .Source } } else { false }
+    if !source { fail say_error(.Refused, "node $id is not a laser") }
+    if !s.laser_on(id) { fail say_error(.Refused, "laser $id is switched off") }
+    .Some([id])
+}
+
+// ---- drawing ----
+
+/// The badge under the list of the scene. A click opens the panel.
+pub fn agent_badge(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32) {
+    let words = s.badge(std.perf.now_ns())
+    if words == "" { return }
+    v.row("agent badge", ui.Box { style: v.style(ui.Style { bg: .Some(t.thumb), hover_bg: .Some(t.control_hover), radius: 10.0 }), w: .Fixed(w), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, words, ui.Font.sized(10.0, lab_widgets.SEMIBOLD), w - 16.0), 10.0, lab_widgets.SEMIBOLD, t.soft) }
+    v.describe_label(words)
+    v.on_click(.Run("agent.panel"))
+}
+
+const PANEL_W: f32 = 380.0
+const AGENT_H: f32 = 300.0
+
+/// "AI agent activity": what was asked for, newest first, with Stop and Resume.
+pub fn agent_panel(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    if !s.agents.panel || s.focus || s.start.is_some() { return }
+    let p = s.picture_place()
+    let at = s.agents.at ?? ((p.0 + p.2 - PANEL_W - 150.0).max(p.0), p.1 + 120.0)
+    let x = at.0.min(s.window_w - PANEL_W).max(0.0)
+    let y = at.1.min(s.window_h - AGENT_H).max(0.0)
+    v.col("agent place", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.panel), radius: 10.0, border_w: t.line, border: .Some(t.panel_border), shadow_blur: 12.0, shadow_dy: 2.0, shadow_alpha: 0.25 })
+        v.col("agent panel", ui.Box { style: st, w: .Fixed(PANEL_W), h: .Fixed(AGENT_H), gap: 6.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 8.0 } }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+                v.row("grip", ui.Box { w: .Fixed(200.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "title", "AI agent activity", 11.0, lab_widgets.SEMIBOLD, t.text) }
+                v.describe_label("Move the activity panel")
+                v.on_drag { ev => match ev.kind { .Start => .Some(.AgentGrip(ev.x - x, ev.y - y)), .Move => .Some(.AgentPull(ev.x, ev.y)), _ => .None } }
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.pill(mut v, "stop", if s.agents.stopped { "Resume" } else { "Stop" }, t, s.agents.on, 0, .Run(if s.agents.stopped { "agent.resume" } else { "agent.stop" }))
+                lab_widgets.pill(mut v, "settings", "Settings", t, true, 0, .Run("app.settings"))
+                lab_widgets.round_button(mut v, "close", "x", "Close the activity panel", t, 22.0, 11.0, true, .Run("agent.panel"))
+            }
+            lab_widgets.wrapped(mut v, "note", if !s.agents.on { "AI agents are off in Settings." } else if s.agents.stopped { "Stopped: every agent request is refused until you press Resume." } else { "Each request an AI agent sends, newest first." }, PANEL_W - 16.0, if s.agents.stopped { t.danger } else { t.soft })
+            v.scroll("requests", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                let n = s.agents.log.len()
+                if n == 0 { lab_widgets.ink_text(mut v, "none", "No requests yet.", 11.0, lab_widgets.REGULAR, t.faint) }
+                for i in 0..n {
+                    let e = s.agents.log[n - 1 - i]
+                    v.row("r${e.ticket}", ui.Box { w: .Fixed(PANEL_W - 24.0), h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+                        for c in [("time", e.time.clone(), 40.0f32, t.faint), ("tool", e.tool.clone(), 104.0, t.text), ("args", e.args.clone(), 118.0, t.soft), ("result", if e.result == "" { "waiting" } else { e.result.clone() }, 76.0, if e.result == "" || e.result == "ok" { t.ok } else { t.danger })] {
+                            let face = if c.0 == "tool" { lab_widgets.SEMIBOLD } else { lab_widgets.REGULAR }
+                            v.row(c.0, ui.Box { w: .Fixed(c.2), h: .Fill, align: .Center, justify: if c.0 == "result" { .End } else { .Start } }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, c.1, ui.Font.sized(11.0, face), c.2), 11.0, face, c.3) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

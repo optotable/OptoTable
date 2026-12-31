@@ -1,0 +1,204 @@
+/// The two painters of the 3D view side by side. What needs an NVIDIA card is left out on a PC without one, and says so.
+namespace lab_app
+
+/// Draws with both and tells how the pictures differ, "" for not at all.
+priv fn both_draw(mut p: lab_render.Painter, mut c: lab_cuda.Card, s: State, camera: lab_render.Camera, shot: lab_render.Shot) -> str needs { std.tasks.Tasks, lab_cuda.Driver } {
+    p.draw(s.scene.view, camera, shot, s.rev, s.picked.nodes(), s.marked())
+    let done = try c.draw(s.scene.view, camera, shot, s.rev, s.picked.nodes(), s.marked())
+    if done is .Err(e) { return e.text.clone() }
+    let d = apart(p.pixels, c.pixels)
+    if d.0 == 0 { "" } else { "largest difference ${d.0}, ${d.1} pixels over 2" }
+}
+
+priv fn no_card(e: lab_cuda.CardError) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("LEFT OUT, this test needs an NVIDIA card: ${e.text}") }
+
+test "the card draws the picture of the processor" {
+    provide { std.Unsafe } { provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks, lab_cuda.Dll, lab_cuda.Cuda, lab_cuda.Driver.Live } {
+        let opened = try lab_cuda.open()
+        let .Ok(c) = opened else { if opened is .Err(e) { no_card(e) }; return }
+        let p = lab_render.Painter {}
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let bad: Vec<str> = []
+        // The whole window once, and sizes down to one pixel.
+        for size in [(1439u64, 861u64), (1, 1), (2, 700), (37, 211), (640, 400)] { for quick in [true, false] {
+            let d = both_draw(mut p, mut c, s, s.camera, lab_render.Shot { quick, ..shot(s, size.0, size.1) })
+            if d != "" { bad.push("${size.0} by ${size.1}: $d") }
+        } }
+        let dice: u64 = 5
+        for i in 0..90u64 {
+            dice = (dice * 1103515245 + 12345) % 2147483648
+            let r = dice / 65536
+            let ids = [n.id for n in s.project.doc.nodes]
+            // From all sides, near and far, also from inside a part, behind a wall and under the table.
+            let middle = s.camera.target
+            s.camera.orbit(0.7, 0.4 * ((r % 7).to_f64() - 3.0), middle)
+            s.camera.zoom([0.2f64, 0.7, 1.5, 4.0, 0.5][r % 5], 0.1, -0.1)
+            s.camera.distance = s.camera.distance.clamp(30.0, 20000.0)
+            if i % 9 == 0 { s.camera = lab_render.Camera.orbit_view() }
+            if i % 11 == 0 { s.camera = lab_render.Camera.top_view() }
+            s.camera.flat = i % 4 == 1
+            s.hover = if i % 3 == 0 { ids[r % ids.len()] } else { 0 }
+            s.picked = if i % 5 < 2 { lab_core.Selection.of_nodes([ids[r % ids.len()], ids[r / 3 % ids.len()]]) } else { lab_core.Selection {} }
+            s.beams = i % 6 != 0
+            s.mode = [lab_widgets.Mode.Dark, .Light, .Contrast][i % 3]
+            s.veil.walls = [lab_view.WallDisplay.Auto, .Always, .Hidden][i / 2 % 3]
+            s.tool = if i % 8 == 1 { .Move } else if i % 8 == 2 { .Rotate } else { .Select }
+            if i % 7 == 3 { s.drag_round(i); if i % 2 == 0 { s.put_down() } else { s.drop_back() } }
+            if i % 10 == 9 { s.wall_round(i); s.walling = .None; s.build() }
+            s.show_tools()
+            s.rev += 1
+            let look = lab_render.Shot { quick: i % 2 == 0, clear: i % 13 == 4, zoned: if i % 6 == 5 { s.table() } else { 0 }, shadows: i % 8 != 6, ..shot(s, 200 + r % 77, 120 + r % 31) }
+            let d = both_draw(mut p, mut c, s, s.camera, look)
+            if d != "" { bad.push("picture $i: $d") }
+        }
+        assert bad == []
+        // Other projects: overlaps, round and square zones, many parts, and an empty room.
+        for name in ["crowded", "beams", "mixed", "page27", "new"] {
+            open_path(mut s, "testdata/$name.labsetup")
+            if s.project.doc.platforms.len() > 0 && s.project.doc.platforms[0].hole_grid is .Some(old) {
+                let g = old.clone()
+                g.exclusions = [lab_core.ExclusionZone { name: "a", shape: .Rect { center: math.DVec2.new(50.0, 20.0), size: math.DVec2.new(300.0, 200.0) } }, lab_core.ExclusionZone { name: "b", shape: .Circle { center: math.DVec2.new(-200.0, 60.0), radius: 90.0 } }]
+                s.project.doc.platforms[0].hole_grid = .Some(move g)
+                s.refresh()
+            }
+            for i in 0..8u64 {
+                let around = s.camera.target
+                s.camera.orbit(0.9, if i % 2 == 0 { 0.5 } else { -0.4 }, around)
+                s.camera.zoom(if i == 4 { 0.1 } else { 1.7 }, 0.0, 0.0)
+                let d = both_draw(mut p, mut c, s, s.camera, lab_render.Shot { quick: i % 3 == 0, zoned: if i % 4 == 3 { s.table() } else { 0 }, ..shot(s, 320, 200) })
+                if d != "" { bad.push("$name $i: $d") }
+            }
+        }
+        let big = State.new(lab_view.big_room(s.parts, 400), s.parts.clone())
+        run_action(mut big, "view.home")
+        let d = both_draw(mut p, mut c, big, big.camera, shot(big, 500, 300))
+        if d != "" { bad.push("big room: $d") }
+        assert bad == []
+        c.close()
+    } }
+}
+
+/// The faces as a painter knows them that takes only the stretches of the log, as `lab_cuda.Card` does.
+struct Mirror { birth: u64 = 0, known: u64 = 0, faces: Vec<lab_render.Face> = [] }
+
+fn Mirror.follows(mut m: Mirror, v: lab_render.Scene) -> bool {
+    if m.birth != v.birth || m.known == v.log.len() { m.faces = v.faces.clone() } else {
+        while m.faces.len() < v.faces.len() { m.faces.push(lab_render.like(0)) }
+        while m.faces.len() > v.faces.len() { let _ = try m.faces.pop() }
+        for i in m.known..v.log.len() { for k in v.log[i].0..std.num.min(v.log[i].1, v.faces.len()) { m.faces[k] = v.faces[k] } }
+    }
+    m.birth = v.birth
+    m.known = v.log.len()
+    for i in 0..v.faces.len() { let a = m.faces[i]; let b = v.faces[i]; if a.a != b.a || a.b != b.b || a.c != b.c || a.na != b.na || a.flat != b.flat || a.stuff != b.stuff || a.node != b.node || a.table != b.table || a.wall != b.wall || a.dark != b.dark { return false } }
+    true
+}
+
+test "a drag tells which faces it changed" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        let m = Mirror {}
+        assert m.follows(s.scene.view)
+        let birth = m.birth
+        let from = m.known
+        s.drag_round(0)
+        assert m.follows(s.scene.view)
+        let start = s.scene.view.log.len()
+        for i in 1..6u64 { s.drag_round(i); s.show_tools(); assert m.follows(s.scene.view) }
+        assert m.birth == birth && start > from
+        // Much less than the whole scene is told.
+        let told: u64 = 0
+        for i in start..s.scene.view.log.len() { told += s.scene.view.log[i].1 - s.scene.view.log[i].0 }
+        assert told > 0 && told / 5 < s.scene.view.faces.len() / 2
+        s.drop_back()
+        assert m.follows(s.scene.view)
+    }
+}
+
+/// A PC without NVIDIA.
+layer Driver.Nothing: lab_cuda.Driver needs { lab_cuda.Driver } { fn find() -> Option<lab_cuda.Calls> { .None } .. }
+
+/// One round of the main loop, until the card that was asked for has come or not.
+priv fn settle(mut p: Painters, mut s: State, asks: std.sync.Channel<u64>, got: std.sync.Channel<CardNews>, now: u64) needs { lab_cuda.Driver } {
+    let _ = p.tend(mut s, asks, got, now)
+    // The worker of `main`, here in the same thread.
+    while (asks.try_recv()).ok().is_some() { try { got.try_send(CardNews { card: .Some(lab_cuda.open()?) }) } catch { lab_cuda.CardError { text, .. } => got.try_send(CardNews { why: text.clone() }) } }
+    let _ = p.tend(mut s, asks, got, now)
+}
+
+test "without a card the processor draws, and the choice stays" {
+    provide { std.Unsafe } { provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks, lab_cuda.Dll, lab_cuda.Cuda, lab_cuda.Driver.Live, Driver.Nothing } {
+        let asks: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        let got: std.sync.Channel<CardNews> = std.sync.Channel.new(0)
+        let s = demo()
+        let p = Painters {}
+        assert s.in_use() == "In use: the processor, until the NVIDIA card has started."
+        settle(mut p, mut s, asks, got, 1)
+        // Automatic says nothing; only the settings tell why.
+        assert p.card.is_none() && s.message == "" && s.in_use() == "In use: the processor. The NVIDIA card can't be used: no NVIDIA driver with CUDA on this PC."
+        s.settings.painter = .Cuda
+        s.ask_again()
+        settle(mut p, mut s, asks, got, 2)
+        assert s.message == "The processor draws the 3D view. The NVIDIA card can't be used: no NVIDIA driver with CUDA on this PC." && s.settings.painter == .Cuda
+        p.view(mut s, 90, 60)
+        assert p.pixels.len() == 4 * 90 * 60 && p.pixels.any({ x => x != p.pixels[0] })
+        // It is not asked again and again.
+        assert !p.tend(mut s, asks, got, 3) && s.drawing.quick
+        s.settings.painter = .Processor
+        settle(mut p, mut s, asks, got, 4)
+        assert s.in_use() == "In use: the processor."
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move got)
+    } }
+}
+
+test "the card is taken, rests, comes back and is given back" {
+    provide { std.Unsafe } { provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks, lab_cuda.Dll, lab_cuda.Cuda, lab_cuda.Driver.Live } {
+        let asks: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        let got: std.sync.Channel<CardNews> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move asks)
+        defer std.sync.Channel.release(move got)
+        let s = demo()
+        let p = Painters {}
+        settle(mut p, mut s, asks, got, std.perf.now_ns())
+        if p.card.is_none() { no_card(lab_cuda.CardError { text: s.drawing.why.clone() }); return }
+        assert s.drawing.card != "" && s.in_use() == "In use: ${s.drawing.card}."
+        let alone = Painters {}
+        for split in [false, true, false] {
+            split_view(mut s, split, false)
+            p.view(mut s, 301, 160)
+            alone.view(mut s, 301, 160)
+            assert apart(p.pixels, alone.pixels) == (0, 0)
+        }
+        // After a minute without a picture the card may sleep; the next picture is there at once and asks for it.
+        let name = s.drawing.card.clone()
+        settle(mut p, mut s, asks, got, p.last + REST_NS + 1)
+        assert p.card.is_none() && s.drawing.resting && s.drawing.card == name && !p.tend(mut s, asks, got, p.last + REST_NS + 9)
+        p.view(mut s, 90, 60)
+        assert p.pixels.len() == 4 * 90 * 60
+        settle(mut p, mut s, asks, got, p.last)
+        assert p.card.is_some() && !s.drawing.resting
+        s.settings.painter = .Processor
+        settle(mut p, mut s, asks, got, p.last)
+        assert p.card.is_none() && s.drawing.card == "" && s.in_use() == "In use: the processor."
+    } }
+}
+
+test "a card that is too slow gets fewer looks and then fewer pixels" {
+    let p = Painters {}
+    let d = Drawing { quick: false }
+    p.took(mut d, 5000000)
+    p.took(mut d, 9000000)
+    p.took(mut d, 5000000)
+    p.took(mut d, 9000000)
+    assert !d.quick && p.fine == 1.0f32
+    p.took(mut d, 9000000)
+    assert d.quick && p.fine == 1.0f32
+    p.took(mut d, 9000000)
+    assert p.fine == 1.0f32
+    p.took(mut d, 20000000)
+    assert p.fine < 1.0f32
+    for _ in 0..9u64 { p.took(mut d, 2000000) }
+    assert p.fine == 1.0f32 && d.quick
+}

@@ -1,0 +1,143 @@
+/// What the window shows and what it does. Everything here can be tested without a window.
+namespace step_viewer
+
+/// The height of the bar over the picture, in points.
+pub const BAR: f32 = 44.0
+/// The place for the picture; `main` fills it.
+pub const PICTURE: u32 = 1
+
+pub enum Msg {
+    Down { x: f64, y: f64, slides: bool }
+    Move { x: f64, y: f64 }
+    Up
+    Wheel { up: f64, x: f64, y: f64 }
+    Cube(lab_widgets.CubeEvent)
+    Theme(str)
+    Home
+    Save
+    Point { text: str, x: f32, y: f32 }
+    Unpoint
+}
+
+impl lab_widgets.Tips for Msg {
+    fn point(text: str, x: f32, y: f32) -> Msg { .Point { text: text.clone(), x, y } }
+    fn unpoint() -> Msg { .Unpoint }
+}
+
+pub struct State {
+    made: lab_step.Made
+    scene: lab_render.Scene
+    camera: lab_render.Camera
+    mode: lab_widgets.Mode = .Dark
+    /// The picture's size in points.
+    size: lab_render.PageSize = lab_render.PageSize { width: 1000.0, height: 700.0 }
+    /// Where the pointer took hold of the picture, and whether it slides the picture in place of turning it.
+    grip: Option<(f64, f64, bool)> = .None
+    cube: Option<(f64, f64)> = .None
+    /// The same for the cube, and whether it was dragged.
+    cube_grip: Option<(f64, f64, bool)> = .None
+    tip: Option<(str, f32, f32)> = .None
+    note: str = ""
+    save_wanted: bool = false
+}
+
+/// Reads a STEP file: lab_step makes the triangles, and lab_render a scene of them.
+pub fn State.open(bytes: [u8], y_up: bool) -> State fails { lab_step.StepError } {
+    let made = lab_step.convert(bytes, lab_step.Wish { y_up })?
+    let looks: Vec<lab_render.Stuff> = [lab_render.stuff_of(c.color, c.metal, c.rough) for c in made.coats]
+    let scene = lab_render.Scene {}
+    scene.add_model(lab_render.Model { levels: [[(looks[p.0], p.1.clone()) for p in made.parts]] }, math.DVec3.ZERO, math.DQuat.IDENTITY, 1)
+    let camera = scene.portrait()
+    State { made: move made, scene: move scene, camera }
+}
+
+/// The middle of the part, around which the picture turns.
+fn State.middle(s: State) -> math.DVec3 { s.scene.lo.lerp(s.scene.hi, 0.5) }
+
+fn State.sides(s: State) -> Vec<lab_widgets.CubeFace> { lab_widgets.cube_faces(s.camera.turn, s.camera.tilt, lab_widgets.CUBE.to_f64()) }
+
+pub fn on(mut s: State, move m: Msg) {
+    match m {
+        .Down { x, y, slides } => s.grip = .Some((x, y, slides))
+        .Move { x, y } => if s.grip is .Some(g) {
+            if g.2 { s.camera.pan((x - g.0) / s.size.height, (g.1 - y) / s.size.height) } else { let around = s.middle(); s.camera.orbit((g.0 - x) * 0.006, (y - g.1) * 0.006, around) }
+            s.grip = .Some((x, y, g.2))
+        }
+        .Up => s.grip = .None
+        .Wheel { up, x, y } => s.camera.zoom(std.f64.exp(up.clamp(-400.0, 400.0) * 0.0025), (x - s.size.width / 2.0) / s.size.height, (s.size.height / 2.0 - y) / s.size.height)
+        .Cube(e) => match e {
+            .Down { x, y } => s.cube_grip = .Some((x, y, false))
+            .Move { x, y } => {
+                s.cube = .Some((x, y))
+                let .Some(g) = s.cube_grip else { return }
+                if !g.2 && (x - g.0).abs() + (y - g.1).abs() < 4.0 { return }
+                let around = s.middle()
+                s.camera.orbit((g.0 - x) * 0.03, (y - g.1) * 0.03, around)
+                s.cube_grip = .Some((x, y, true))
+            }
+            .Up { x, y } => {
+                // A click on a side looks from there.
+                if s.cube_grip is .Some(g) && !g.2 && lab_widgets.cube_hit(s.sides(), x, y) is .Some(d) { s.camera.turn = d.0; s.camera.tilt = d.1; s.camera.target = s.middle() }
+                s.cube_grip = .None
+            }
+            .Leave => { s.cube = .None; s.cube_grip = .None }
+        }
+        .Theme(id) => s.mode = match id { "light" => .Light, "contrast" => .Contrast, _ => .Dark }
+        .Home => s.camera = s.scene.portrait()
+        .Save => s.save_wanted = true
+        .Point { text, x, y } => s.tip = .Some((move text, x, y))
+        .Unpoint => s.tip = .None
+    }
+}
+
+/// What `main` draws into the slot, for a picture of so many pixels.
+pub fn State.shot(s: State, wide: u64, high: u64) -> lab_render.Shot { lab_render.Shot { wide, high, sky: lab_widgets.sky_of(s.mode), quick: s.grip.is_some() || s.cube_grip.is_some() } }
+
+/// How large the part is, and what is missing.
+fn State.words(s: State) -> str {
+    let b = s.made.bounds()
+    let size = b.1.sub(b.0)
+    let lost = if s.made.skipped.len() == 0 { "" } else { "  ·  ${s.made.skipped.len()} faces could not be read" }
+    "${tenth(size.x)} × ${tenth(size.y)} × ${tenth(size.z)} mm  ·  ${s.made.triangles()} triangles$lost"
+}
+priv fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = lab_widgets.look(s.mode)
+    let w = v.width()
+    let h = (v.height() - BAR).max(1.0)
+    v.stack("root", ui.Box { style: v.style(ui.Style { color: .Some(t.text) }), w: .Fill, h: .Fill }) { mut v =>
+        v.col("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("bar", ui.Box { style: v.style(ui.Style { bg: .Some(t.chrome) }), w: .Fill, h: .Fixed(BAR), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, s.made.name, lab_widgets.body(), 200.0), 13.0, lab_widgets.SEMIBOLD, t.text)
+                let words = if s.note != "" { s.note.clone() } else { s.words() }
+                lab_widgets.ink_text(mut v, "size", lab_widgets.cut(mut v, words, lab_widgets.caption(), (w - 640.0).max(60.0)), 11.0, lab_widgets.REGULAR, t.soft)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                lab_widgets.choice(mut v, "theme", t, [("dark", "Dark"), ("light", "Light"), ("contrast", "Contrast")], match s.mode { .Dark => "dark", .Light => "light", .Contrast => "contrast" }, 64.0) { x => .Theme(x.clone()) }
+                lab_widgets.round_button(mut v, "home", "home", "Look at the whole part", t, 28.0, 16.0, true, .Home)
+                lab_widgets.pill(mut v, "save", "Save GLB", t, true, 1, .Save)
+            }
+            v.stack("picture", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.stack("under", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => lab_widgets.slot_image(mut v, "pixels", w, h, PICTURE) }
+                v.describe_label("3D view")
+                v.on_input { move e =>
+                    let x = e.x.to_f64()
+                    let y = e.y.to_f64()
+                    match e.kind {
+                        .Down { button, clicks: _ } => .Send(.Down { x, y, slides: button != .Left || e.mods.shift })
+                        .Move => if s.grip.is_some() { .Send(.Move { x, y }) } else { .Pass }
+                        .Up { button: _ } | .Cancel => .Send(.Up)
+                        .Wheel { dx: _, dy, precise: _ } => .Send(.Wheel { up: -dy.to_f64(), x, y })
+                        _ => .Pass
+                    }
+                }
+                v.col("cube place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (w - 16.0 - lab_widgets.CUBE).max(0.0), top: 12.0 } }) { mut v =>
+                    let faces = s.sides()
+                    let lit: Option<(f64, f64)> = if s.cube is .Some(p) { lab_widgets.cube_hit(faces, p.0, p.1) } else { .None }
+                    lab_widgets.view_cube(mut v, t, faces, lit) { e => .Cube(e) }
+                }
+            }
+        }
+        if s.tip is .Some(p) { lab_widgets.tip_bubble(mut v, t, p.0, p.1, p.2, w, h + BAR) }
+    }
+}

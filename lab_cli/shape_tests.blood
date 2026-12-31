@@ -1,0 +1,15 @@
+namespace lab_cli
+
+test "every part of the library has a shape" {
+    provide { std.sys.Host } {
+        let parts = lab_catalog.load_builtin().catalog.parts
+        assert parts.defs.len() == 80
+        for d in parts.defs {
+            let l = lab_parts.build(d, lab_core.Params {})?
+            let b = l.bounds()
+            assert l.pieces.len() > 0 && b.1.x > b.0.x && b.1.y > b.0.y && b.1.z > b.0.z
+            // Every port lies on or near its part, so the beams meet the shapes.
+            for p in d.optical_ports { assert p.frame.origin.x >= b.0.x - 6.0 && p.frame.origin.x <= b.1.x + 6.0 && p.frame.origin.y >= b.0.y - 6.0 && p.frame.origin.y <= b.1.y + 6.0 && p.frame.origin.z >= b.0.z - 6.0 && p.frame.origin.z <= b.1.z + 6.0 }
+        }
+    }
+}

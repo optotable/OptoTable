@@ -1,0 +1,181 @@
+/// The beams that were calculated last. An edit does not change them: they stay as they were, and are out of date
+/// until the user calculates them again.
+namespace lab_app
+
+pub struct BeamStore {
+    /// The last result of each laser, also of those that are off or gone now.
+    kept: lab_optics.Trace = lab_optics.Trace {}
+    /// The lasers whose result belongs to the setup as it is now.
+    fresh: Vec<u64> = []
+    /// The beams of this project were calculated at least once.
+    asked: bool = false
+    /// What decides about the beams, as it was when they were looked at last.
+    nodes: Vec<lab_core.Node> = []
+    tables: Vec<lab_core.Platform> = []
+    /// Grows with every change of what is shown.
+    rev: u64 = 0
+}
+
+/// The parts without what no beam notices: names, notes, locks, colours and their symbols on the page.
+priv fn plain_nodes(d: lab_core.Document) -> Vec<lab_core.Node> {
+    let out: Vec<lab_core.Node> = d.nodes.clone()
+    for i in 0..out.len() {
+        out[i].name = ""
+        out[i].note = ""
+        out[i].symbol_2d = .None
+        out[i].locked = false
+        out[i].select_lock = false
+        out[i].pickable = true
+        out[i].finish = .AnodizedBlack
+    }
+    move out
+}
+
+priv fn plain_tables(d: lab_core.Document) -> Vec<lab_core.Platform> {
+    let out: Vec<lab_core.Platform> = d.platforms.clone()
+    for i in 0..out.len() { out[i].name = ""; out[i].select_lock = false; out[i].hole_grid = .None }
+    move out
+}
+
+pub fn State.is_laser(s: State, id: u64) -> bool {
+    let .Some(n) = s.project.doc.node(id) else { return false }
+    let .Some(def) = s.parts.get(n.part) else { return false }
+    def.optical_ports.any { p => lab_optics.PortKind.of(p.kind, def) == .Source }
+}
+
+/// Whether a part sends out light: it is a laser and it is switched on.
+pub fn State.laser_on(s: State, id: u64) -> bool { if s.is_laser(id) && s.project.doc.node(id) is .Some(n) { !n.params.flag_is("beam_on", false) } else { false } }
+
+pub fn State.lasers_on(s: State) -> Vec<u64> { [n.id for n in s.project.doc.nodes if s.laser_on(n.id)] }
+
+/// Finds out which parts overlap and what an edit means for the beams. A project's beams are calculated the
+/// first time that something shows them.
+fn State.follow(mut s: State) {
+    s.near.update(s.project.doc, s.parts, s.shelf)
+    let nodes = plain_nodes(s.project.doc)
+    let tables = plain_tables(s.project.doc)
+    if nodes != s.store.nodes || tables != s.store.tables { s.store.fresh = [] }
+    s.store.nodes = move nodes
+    s.store.tables = move tables
+    if !s.store.asked && (s.beams || s.shown == .Diagram) { s.calculate(.None) } else { s.show_kept() }
+}
+
+/// Follows the beams of these lasers, or of all, until a part stops them.
+fn State.calculate(mut s: State, lasers: Option<Vec<u64>>) {
+    let all = s.lasers_on()
+    let some: Vec<u64> = if lasers is .Some(l) { [x for x in l if all.contains(x)] } else { all.clone() }
+    let new = lab_view.trace_lasers(s.project.doc, s.parts, s.near, .Some(some.clone()))
+    s.store.kept.replace(some, new)
+    s.store.asked = true
+    for x in some { if !s.store.fresh.contains(x) { s.store.fresh.push(x) } }
+    s.show_kept()
+}
+
+/// What every view and panel shows: the kept beams of the lasers that are there and switched on.
+fn State.show_kept(mut s: State) {
+    let on = s.lasers_on()
+    s.trace = lab_optics.Trace { segments: [g.clone() for g in s.store.kept.segments if on.contains(g.source)] }
+    s.stale = [x for x in on if !s.store.fresh.contains(x)]
+    s.store.rev += 1
+}
+
+/// Every laser is out of date: a shape or a part of the library changed.
+fn State.beams_old(mut s: State) { s.store.fresh = [] }
+
+/// Calculates and draws everything new that shows beams.
+pub fn State.recalculate(mut s: State, lasers: Option<Vec<u64>>) {
+    let from = std.perf.now_ns()
+    s.calculate(lasers)
+    let ms = (std.perf.now_ns() - from + 500000) / 1000000
+    s.redraw_beams()
+    s.say("Beams recalculated ($ms ms)")
+}
+
+fn State.redraw_beams(mut s: State) {
+    s.edited = true
+    s.build()
+    s.page_due = s.page_waits()
+    if !s.page_due { s.sheet = s.page_sheet() }
+    s.check()
+    s.list_parts()
+    s.repage()
+}
+
+fn State.page_sheet(s: State) -> lab_draw.Diagram {
+    let g = lab_draw.diagram_after(s.sheet, s.project.doc, s.parts, s.trace, s.all)
+    g.old = s.stale.clone()
+    move g
+}
+
+/// "" while every beam is up to date, else the words over the 3D view and the page.
+pub fn State.beams_note(s: State) -> str {
+    let all = s.lasers_on().len()
+    if s.stale.len() == 0 { return "" }
+    if s.stale.len() == 1 && all > 1 { return "Beams out of date: ${s.name_of(s.stale[0])}" }
+    if s.stale.len() < all { return "Beams out of date: ${s.stale.len()} of $all lasers" }
+    "Beams out of date"
+}
+
+/// The lasers whose shown beam ends on a part or comes from it.
+pub fn State.lasers_through(s: State, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in s.trace.segments {
+        if (g.source == id || g.blocked == id || (g.hit is .Some(h) && h.node == id)) && !out.contains(g.source) { out.push(g.source) }
+    }
+    if out.len() == 0 && s.laser_on(id) { out.push(id) }
+    move out
+}
+
+/// The same; a base, post or mount without a beam of its own stands for the parts it stands together with.
+pub fn State.lasers_through_stack(s: State, id: u64) -> Vec<u64> {
+    let out = s.lasers_through(id)
+    if out.len() > 0 { return move out }
+    let base = s.project.doc.chain_root(id)
+    let all: Vec<u64> = [base]
+    for x in s.project.doc.descendants(base) { all.push(x) }
+    for part in all { for l in s.lasers_through(part) { if !out.contains(l) { out.push(l) } } }
+    move out
+}
+
+/// The lasers that "Recalculate path" begins at: that of the picked way in the open Beam profile, else those through
+/// the selected part or its stack, else that of the way that the Beam profile shows.
+pub fn State.path_lasers(s: State) -> Vec<u64> {
+    let open = s.profile_open()
+    if open && s.profile.picked != "" {
+        for p in lab_draw.beam_paths(s.trace) { if lab_draw.path_key_of(s.trace, p) == s.profile.picked { return [s.trace.segments[p[0]].source] } }
+    }
+    let out: Vec<u64> = if s.selected() != 0 { s.lasers_through_stack(s.selected()) } else { [] }
+    if out.len() == 0 && open && s.profile.views.len() > 0 { out.push(s.profile.views[0].source) }
+    move out
+}
+
+/// What the button "Recalc. path" does now.
+pub fn State.path_tip(s: State) -> str {
+    let l = s.path_lasers()
+    if l.len() == 0 { "Recalculate path: select a part the beam reaches, or select the laser and use Calculate this laser" }
+    else if l.len() == 1 { "Recalculate path: every beam of ${s.name_of(l[0])}" }
+    else { "Recalculate path: ${l.len()} lasers pass through this part" }
+}
+
+/// `path`: the lasers of the selected part or the picked way; `laser`: the selected one; else a laser by its number.
+fn State.recalc_action(mut s: State, what: str) {
+    let want: Vec<u64> = if what == "path" { s.path_lasers() } else if what == "laser" { [s.selected()] } else { [(try std.num.parse_u64(what)).ok() ?? 0] }
+    let lasers: Vec<u64> = [x for x in want if s.laser_on(x)]
+    if lasers.len() == 0 { s.trouble(if what == "path" { "No beam reaches the selected part. Select its laser and use Calculate this laser." } else { "Select a laser that is switched on." }); return }
+    s.recalculate(.Some(move lasers))
+}
+
+/// The words over the picture that the beams are out of date, with the button that calculates them.
+pub fn beams_note(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, y: f32) {
+    let text = s.beams_note()
+    if text == "" { return }
+    let wide = std.f32.ceil(v.measure_text(text, lab_widgets.body())) + std.f32.ceil(v.measure_text("Recalculate", ui.Font.sized(12.0, lab_widgets.SEMIBOLD))) + 28.0 + 14.0 + 10.0 + 3.0
+    v.col("beams note place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ((w - wide) / 2.0).max(0.0), top: y } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(t.sheet), radius: 16.0, border_w: t.line, border: .Some(t.warning), blocks_input: true, overlay: true })
+        v.row("beams note", ui.Box { style: st, w: .Hug, h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 2.0 } }) { mut v =>
+            lab_widgets.ink_text(mut v, "text", text, 13.0, lab_widgets.REGULAR, t.text)
+            v.spacer("free", .Fill, .Fixed(1.0))
+            lab_widgets.pill(mut v, "again", "Recalculate", t, true, 0, .Run("view.beams_recalc"))
+        }
+    }
+}

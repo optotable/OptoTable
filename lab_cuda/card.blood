@@ -1,0 +1,408 @@
+/// A painter with the memory and the kernels of an NVIDIA card. What it draws is what `lab_render.Painter` draws.
+namespace lab_cuda
+
+/// Why the card cannot be used, in words for the user, and the driver's number.
+pub struct CardError { text: str, code: i32 = 0 }
+
+/// The driver's numbers that a user can meet; the names are those of its documentation.
+priv fn said(code: i32) -> str {
+    match code {
+        2 => "out of memory"
+        46 => "the card is busy or not available"
+        100 => "no NVIDIA card found"
+        218 => "the driver could not translate the code for the card"
+        221 => "a part of the driver is missing"
+        222 => "the driver is too old"
+        700 => "wrong address"
+        702 => "Windows stopped the card because it took too long"
+        709 => "the card was reset"
+        719 => "a program on the card failed"
+        803 => "the driver was changed; Windows has to be started again"
+        _ => "error"
+    }
+}
+
+priv fn need(code: i32, doing: str) fails { CardError } { if code != 0 { fail CardError { text: "$doing: ${said(code)} (CUDA $code)", code } } }
+
+/// Memory on the card that grows when more is needed.
+@derive(Copy)
+priv struct Room { at: u64 = 0, bytes: u64 = 0 }
+
+/// Makes a room large enough. True when it is a new one, so that its content is gone.
+priv fn fit(c: Calls, mut r: Room, bytes: u64) -> bool needs { Driver } fails { CardError } {
+    if r.bytes >= bytes && r.at != 0 { return false }
+    // Asked for in steps, or a window that is pulled larger would ask for each size.
+    let size = (bytes + bytes / 4 + 0x10000) / 0x10000 * 0x10000
+    if r.at != 0 { need(Driver.free(c, r.at), "Giving memory back")? }
+    r = Room {}
+    let at: u64 = 0
+    need(Driver.room(c, mut at, size), "Asking for memory on the card")?
+    r = Room { at, bytes: size }
+    true
+}
+
+/// The kernels, in the order of `KERNELS`.
+@derive(Copy)
+priv struct Kernels { gather: u64 = 0, small: u64 = 0, large: u64 = 0, dark_ends: u64 = 0, dark: u64 = 0, dark_large: u64 = 0, paint: u64 = 0, mark: u64 = 0, outline: u64 = 0, hide_small: u64 = 0, hide_large: u64 = 0, hide_clear: u64 = 0, hide_line: u64 = 0 }
+
+pub struct Card {
+    calls: Calls, device: i32, context: u64 = 0, module: u64 = 0, job: u64 = 0, kernels: Kernels = Kernels {}, turn: u64 = 0
+    /// What the maker calls the card.
+    pub name: str
+    faces: Room = Room {}, stuffs: Room = Room {}, grids: Room = Room {}, exists: Room = Room {}, zones: Room = Room {}, lists: Room = Room {}, darks: Room = Room {}, tables: Room = Room {}
+    flats: Room = Room {}, clears: Room = Room {}, blocks: Room = Room {}, glass: Room = Room {}, tiles: Room = Room {}
+    seen: Room = Room {}, out: Room = Room {}, shade: Room = Room {}, bits: Room = Room {}, near: Room = Room {}, counts: Room = Room {}
+    page: u64 = 0, page_bytes: u64 = 0
+    /// Which scene lies on the card, how much of its log is known, and its number of the last picture.
+    birth: u64 = 0, known: u64 = 0, rev: u64 = 0, shade_of: u64 = 0, shade_birth: u64 = 0
+    /// Where the shadow picture starts, and its points on a side.
+    left: f32 = 0.0, below: f32 = 0.0, side: u64 = 0
+    /// Where the tables of the tone curve begin.
+    at: [u64; 5] = [0; 5]
+    /// How many faces were sent for the last picture, and how many triangles it was made of.
+    pub sent: u64 = 0
+    pub drawn: u64 = 0
+    /// The finished picture: red, green, blue, alpha.
+    pub pixels: Vec<u8> = []
+}
+
+/// Groups of threads are this large in all kernels.
+priv const GROUP: u64 = 256
+priv const TILE: u64 = 32
+priv const BLOCK_ROWS: u64 = 16
+/// Room for the blocks of large faces in the shadow picture; more are drawn without blocks.
+priv const DARK_BLOCKS: u64 = 65536
+
+/// Takes the first NVIDIA card of this PC.
+pub fn open() -> Card needs { Driver } fails { CardError } {
+    let .Some(calls) = Driver.find() else { fail CardError { text: "no NVIDIA driver with CUDA on this PC" } }
+    need(Driver.init(calls), "Starting the driver")?
+    let n: i32 = 0
+    need(Driver.count(calls, mut n), "Looking for a card")?
+    if n < 1 { fail CardError { text: "no NVIDIA card found", code: 100 } }
+    let device: i32 = 0
+    need(Driver.device(calls, mut device, 0), "Looking for a card")?
+    let letters: [u8; 128] = [0; 128]
+    need(Driver.name(calls, mut letters, device), "Asking for the name")?
+    let long: u64 = 0
+    while long < 127 && letters[long] != 0 { long += 1 }
+    let c = Card { calls, device, name: (try std.text.from_utf8_slice(letters[0..long])).ok() ?? "NVIDIA card" }
+    let started = try c.start()
+    if started is .Err(e) { let why = CardError { text: e.text.clone(), code: e.code }; c.close(); fail why }
+    move c
+}
+
+priv fn Card.start(mut c: Card) needs { Driver } fails { CardError } {
+    let k = c.calls
+    need(Driver.retain(k, mut c.context, c.device), "Starting the card")?
+    need(Driver.enter(k, c.context), "Starting the card")?
+    // The driver looks for a zero at the end.
+    let code: Vec<u8> = []
+    code.push_bytes(PTX)
+    code.push(0)
+    need(Driver.load(k, mut c.module, code), "Loading the painter")?
+    let bytes: u64 = 0
+    need(Driver.global(k, mut c.job, mut bytes, c.module, c"J"), "Loading the painter")?
+    if bytes != 4 * JOB_WORDS { fail CardError { text: "the painter for the card does not fit this program" } }
+    need(Driver.function(k, mut c.kernels.gather, c.module, c"gather"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.small, c.module, c"small"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.large, c.module, c"large"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.dark_ends, c.module, c"dark_ends"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.dark, c.module, c"dark"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.dark_large, c.module, c"dark_large"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.paint, c.module, c"paint"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.mark, c.module, c"mark"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.outline, c.module, c"outline"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.hide_small, c.module, c"hide_small"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.hide_large, c.module, c"hide_large"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.hide_clear, c.module, c"hide_clear"), "Loading the painter")?
+    need(Driver.function(k, mut c.kernels.hide_line, c.module, c"hide_line"), "Loading the painter")?
+    // The tables stay for good.
+    let t = lab_render.Tables.new()
+    let all: Vec<f32> = []
+    let lists = [t.tone.view_of(), t.step.view_of(), t.fade.view_of(), t.store.view_of(), t.open.view_of()]
+    for i in 0..5u64 { c.at[i] = 4 * all.len(); for x in lists[i] { all.push(x) } }
+    let _ = fit(k, mut c.tables, 4 * all.len())?
+    need(Driver.send_numbers(k, c.tables.at, all), "Sending to the card")?
+    let _ = fit(k, mut c.counts, 4 * COUNT_WORDS)?
+    let _ = fit(k, mut c.blocks, 12 * DARK_BLOCKS)?
+}
+
+/// Gives everything back. Errors do not matter any more; the card may be gone.
+pub fn Card.close(mut c: Card) needs { Driver } {
+    if c.context == 0 { return }
+    let _ = Driver.enter(c.calls, c.context)
+    let _ = Driver.wait(c.calls)
+    for r in [c.faces, c.stuffs, c.grids, c.exists, c.zones, c.lists, c.darks, c.tables, c.flats, c.clears, c.blocks, c.glass, c.tiles, c.seen, c.out, c.shade, c.bits, c.near, c.counts] { if r.at != 0 { let _ = Driver.free(c.calls, r.at) } }
+    if c.page != 0 { let _ = Driver.host_free(c.calls, c.page) }
+    if c.module != 0 { let _ = Driver.unload(c.calls, c.module) }
+    // The last one that lets go of the context ends it, and with it all that it still holds.
+    let _ = Driver.enter(c.calls, 0)
+    let _ = Driver.release(c.calls, c.device)
+    c = Card { calls: c.calls, device: c.device, name: c.name.clone() }
+}
+
+/// What the kernels count, in words: see `Counts` in kernels.c.
+priv const COUNT_WORDS: u64 = 20
+
+/// The words of `order` in kernels.c, and back.
+priv fn order(x: f32) -> u32 { let b = x.to_bits(); if b & 0x80000000 != 0 { b ^ 0xFFFFFFFF } else { b | 0x80000000 } }
+priv fn unorder(x: u32) -> f32 { std.f32.from_bits(if x & 0x80000000 != 0 { x & 0x7FFFFFFF } else { x ^ 0xFFFFFFFF }) }
+
+priv fn Card.run(mut c: Card, kernel: u64, groups: u64, a: u32, b: u32) needs { Driver } fails { CardError } {
+    if groups == 0 { return }
+    c.turn += 1
+    need(Driver.launch(c.calls, kernel, groups, c.turn, [a, b]), "Drawing")?
+}
+priv fn groups(threads: u64) -> u64 { (threads + GROUP - 1) / GROUP }
+
+priv fn on(b: bool) -> u32 { if b { 1 } else { 0 } }
+/// A place on the page as a whole number that is not outside, and the tile that it is in.
+priv fn end(v: f32, most: u64) -> u64 { if v <= 0.0 { 0 } else if v >= most.to_f32() { most } else { v.to_u64() } }
+priv fn tile(v: f32, most: u64) -> u32 { let t = end(v, most * TILE) / TILE; (if t >= most { most - 1 } else { t }).to_u32() }
+
+/// A number of the project as the card knows it.
+priv fn low(x: u64) -> u32 { if x > 0xFFFFFFFE { 0xFFFFFFFE } else { x.to_u32() } }
+priv fn sorted(list: [u64]) -> Vec<u32> {
+    let all: Vec<u64> = list.to_vec()
+    all.sort_u64()
+    [low(x) for x in all]
+}
+
+/// Brings the scene on the card up to date: only what changed since the last picture is sent.
+priv fn Card.take_scene(mut c: Card, s: lab_render.Scene, rev: u64) needs { Driver } fails { CardError } {
+    c.sent = 0
+    let k = c.calls
+    let n = s.faces.len()
+    let new = fit(k, mut c.faces, FACE_BYTES * n)?
+    let same = c.birth == s.birth && !new && c.known <= s.log.len()
+    if same && c.rev == rev && c.known == s.log.len() { return }
+    if same && c.known < s.log.len() {
+        for i in c.known..s.log.len() {
+            let r = s.log[i]
+            let to = if r.1 < n { r.1 } else { n }
+            if to <= r.0 { continue }
+            need(Driver.send_faces(k, c.faces.at + FACE_BYTES * r.0, s.faces[r.0..to]), "Sending to the card")?
+            c.sent += to - r.0
+        }
+    } else if n > 0 { need(Driver.send_faces(k, c.faces.at, s.faces), "Sending to the card")?; c.sent = n }
+    let looks: Vec<u32> = []
+    for m in s.stuffs { for x in [m.color.x, m.color.y, m.color.z, m.metal, m.rough, m.shine, m.alpha] { looks.push(x.to_bits()) }; looks.push((if m.lit { 1u32 } else { 0 }) + (if m.tool { 256u32 } else { 0 })) }
+    let grids: Vec<u32> = []
+    let exists: Vec<u8> = []
+    let zones: Vec<f32> = []
+    for g in s.grids {
+        for x in [g.at.x, g.at.y, g.at.z, g.sin, g.cos, g.first.0, g.first.1, g.pitch.0, g.pitch.1, g.radius] { grids.push(x.to_bits()) }
+        for x in [low(g.cols), low(g.rows), exists.len().to_u32(), (zones.len() / 4).to_u32(), g.zones.len().to_u32()] { grids.push(x) }
+        for e in g.exists { exists.push(if e { 1 } else { 0 }) }
+        for z in g.zones { for x in [z.mid.0, z.mid.1, z.half.0, z.half.1] { zones.push(x) } }
+    }
+    let _ = fit(k, mut c.stuffs, 4 * looks.len())?
+    let _ = fit(k, mut c.grids, 4 * grids.len())?
+    let _ = fit(k, mut c.exists, exists.len())?
+    let _ = fit(k, mut c.zones, 4 * zones.len())?
+    if looks.len() > 0 { need(Driver.send_words(k, c.stuffs.at, looks), "Sending to the card")? }
+    if grids.len() > 0 { need(Driver.send_words(k, c.grids.at, grids), "Sending to the card")?; need(Driver.send_bytes(k, c.exists.at, exists), "Sending to the card")? }
+    if zones.len() > 0 { need(Driver.send_numbers(k, c.zones.at, zones), "Sending to the card")? }
+    c.birth = s.birth
+    c.known = s.log.len()
+    c.rev = rev
+}
+
+/// The part of `Job` in kernels.c that changes while a picture is made.
+priv struct Late { glasses: u64 = 0, across: u64 = 0, tiles: u64 = 0, lines: [u32; 16] = [0; 16] }
+
+priv const JOB_WORDS: u64 = 162
+
+/// Writes `Job` of kernels.c, field by field in its order.
+priv fn Card.tell(mut c: Card, s: lab_render.Scene, shot: lab_render.Shot, e: lab_render.Eye, lists: [u64; 6], sizes: [u64; 3], ways: (math.Vec3, math.Vec3), late: Late) needs { Driver } fails { CardError } {
+    let j: Vec<u32> = []
+    let looks: u64 = if shot.quick { 1 } else { 4 }
+    let l = c.lists.at
+    let t = c.tables.at
+    let places: [u64; 28] = [
+        c.faces.at, c.stuffs.at, c.grids.at, c.exists.at, c.zones.at, l + lists[1], l + lists[0], c.darks.at, l + lists[2], l + lists[3], l + lists[4]
+        c.flats.at, c.clears.at, c.blocks.at, c.glass.at, c.tiles.at, c.tiles.at + 4 * (late.tiles + 1), c.seen.at, c.out.at, c.shade.at, c.bits.at, c.near.at
+        t + c.at[0], t + c.at[1], t + c.at[2], t + c.at[3], t + c.at[4], c.counts.at
+    ]
+    for p in places { j.push((p & 0xFFFFFFFF).to_u32()); j.push((p >> 32).to_u32()) }
+    let words: [u32; 24] = [
+        shot.wide.to_u32(), shot.high.to_u32(), looks.to_u32(), on(shot.quick), on(shot.beams), on(shot.clear), on(e.flat), s.stuffs.len().to_u32(), low(shot.table), low(shot.zoned), low(shot.hover), lists[5].to_u32()
+        sizes[0].to_u32(), sizes[1].to_u32(), sizes[2].to_u32(), (c.flats.bytes / FLAT_BYTES).to_u32(), (c.clears.bytes / FLAT_BYTES).to_u32(), (c.blocks.bytes / 12).to_u32(), late.glasses.to_u32(), TILE.to_u32(), late.across.to_u32(), c.side.to_u32(), DARK_BLOCKS.to_u32(), 0
+    ]
+    for w in words { j.push(w) }
+    for v in [e.at, e.x, e.y, e.z] { for x in [v.x, v.y, v.z] { j.push(x.to_bits()) } }
+    for x in [e.k, e.half_w, e.half_h, e.near, ways.0.x, ways.0.y, ways.0.z, ways.1.x, ways.1.y, ways.1.z, c.left, c.below] { j.push(x.to_bits()) }
+    for v in shot.sky { for x in [v.x, v.y, v.z] { j.push(x.to_bits()) } }
+    for x in lab_render.rules() { j.push(x.to_bits()) }
+    for w in late.lines { j.push(w) }
+    while j.len() < JOB_WORDS { j.push(0) }
+    need(Driver.send_words(c.calls, c.job, j), "Sending to the card")?
+}
+
+/// Draws the scene, as `lab_render.Painter.draw` does. After an error the card must be closed; the picture is then not finished.
+pub fn Card.draw(mut c: Card, s: lab_render.Scene, camera: lab_render.Camera, shot: lab_render.Shot, rev: u64, selected: [u64], marked: [u64]) needs { Driver } fails { CardError } {
+    if shot.wide == 0 || shot.high == 0 { return }
+    let k = c.calls
+    need(Driver.enter(k, c.context), "Drawing")?
+    c.take_scene(s, rev)?
+    let plan = lab_render.plan(s, camera, shot, GROUP)
+    let e = plan.eye
+    let looks: u64 = if shot.quick { 1 } else { 4 }
+    let points = shot.wide * shot.high
+
+    // The short lists of this picture lie one after the other.
+    let lists: Vec<u32> = []
+    let faces: u64 = 0
+    for r in plan.runs { lists.push(r.0.to_u32()); lists.push((r.1 - r.0).to_u32()); faces += r.1 - r.0 }
+    let starts: [u64; 6] = [0; 6]
+    starts[1] = 4 * lists.len()
+    for h in plan.hidden { lists.push(if h { 1 } else { 0 }) }
+    let tint = sorted(selected)
+    let marks = sorted(marked)
+    starts[2] = 4 * lists.len()
+    for x in tint { lists.push(x) }
+    starts[3] = 4 * lists.len()
+    for x in s.clash { lists.push(low(x)) }
+    starts[4] = 4 * lists.len()
+    for x in marks { lists.push(x) }
+    let hot = shot.hover != 0 && !(selected.any { x => x == shot.hover })
+    starts[5] = if hot { 1 } else { 0 }
+    let sizes: [u64; 3] = [tint.len(), s.clash.len(), marks.len()]
+    let _ = fit(k, mut c.lists, 4 * lists.len())?
+    if lists.len() > 0 { need(Driver.send_words(k, c.lists.at, lists), "Sending to the card")? }
+
+    let _ = fit(k, mut c.seen, 8 * looks * points)?
+    let _ = fit(k, mut c.out, 4 * points)?
+    let _ = fit(k, mut c.flats, FLAT_BYTES * (faces + 1024))?
+    let _ = fit(k, mut c.clears, FLAT_BYTES * 4096)?
+    let _ = fit(k, mut c.blocks, 12 * (DARK_BLOCKS + points / 16))?
+    if hot || marks.len() > 0 { let _ = fit(k, mut c.bits, 4 * points)?; let _ = fit(k, mut c.near, 4 * points)? }
+    let ways = lab_render.shade_ways()
+    let zero: Vec<u32> = Vec.filled(COUNT_WORDS, 0u32)
+    for i in 0..3u64 {
+        let far = if i == 2 { (1e9f32, 1e9f32, -1e9f32) } else { (shot.wide.to_f32(), shot.high.to_f32(), 0.0f32) }
+        zero[8 + 4 * i] = order(far.0)
+        zero[9 + 4 * i] = order(far.1)
+        zero[10 + 4 * i] = order(far.2)
+        zero[11 + 4 * i] = order(far.2)
+    }
+    let found: Vec<u32> = Vec.filled(COUNT_WORDS, 0u32)
+
+    // The shadow picture is made again when the scene changed, by the rule of the other painter.
+    if !shot.shadows { c.side = 0 } else if c.shade_of != rev || c.shade_birth != s.birth || c.side == 0 {
+        c.side = 0
+        let dark: Vec<u32> = []
+        for r in lab_render.pieces(lab_render.shade_runs(s), GROUP) { dark.push(r.0.to_u32()); dark.push((r.1 - r.0).to_u32()) }
+        let n = dark.len() / 2
+        if n > 0 {
+            let _ = fit(k, mut c.darks, 4 * dark.len())?
+            need(Driver.send_words(k, c.darks.at, dark), "Sending to the card")?
+            need(Driver.send_words(k, c.counts.at, zero), "Sending to the card")?
+            c.tell(s, shot, e, starts, sizes, ways, Late {})?
+            c.run(c.kernels.dark_ends, n, n.to_u32(), 0)?
+            need(Driver.bring_words(k, mut found, c.counts.at), "Drawing the shadows")?
+            let place = lab_render.shade_place((unorder(found[16]), unorder(found[17])), (unorder(found[18]), unorder(found[19])))
+            if place.2 > 0 {
+                let side = place.2
+                c.left = place.0
+                c.below = place.1
+                c.side = side
+                let _ = fit(k, mut c.shade, 4 * side * side)?
+                need(Driver.fill(k, c.shade.at, order(-1e9), side * side), "Drawing the shadows")?
+                c.tell(s, shot, e, starts, sizes, ways, Late {})?
+                c.run(c.kernels.dark, n, n.to_u32(), 0)?
+                c.run(c.kernels.dark_large, groups(DARK_BLOCKS), 0, 0)?
+            }
+        }
+        c.shade_of = rev
+        c.shade_birth = s.birth
+    }
+
+    // The faces go on the page; when a list was too short it is made longer and filled again.
+    let n = plan.runs.len()
+    for _ in 0..4u64 {
+        need(Driver.send_words(k, c.counts.at, zero), "Sending to the card")?
+        c.tell(s, shot, e, starts, sizes, ways, Late {})?
+        c.run(c.kernels.gather, n, n.to_u32(), 0)?
+        need(Driver.bring_words(k, mut found, c.counts.at), "Drawing")?
+        let more = fit(k, mut c.flats, FLAT_BYTES * found[0].to_u64())?
+        if fit(k, mut c.blocks, 12 * found[1].to_u64())? { more = true }
+        if fit(k, mut c.clears, FLAT_BYTES * found[2].to_u64())? { more = true }
+        if !more { break }
+    }
+    c.drawn = found[0].to_u64()
+    let late = Late { across: (shot.wide + TILE - 1) / TILE }
+    if found[2] > 0 { c.sort_glass(shot, found[2].to_u64(), mut late)? }
+    let lines: [bool; 2] = [false, false]
+    for i in 0..2u64 {
+        let lo = (unorder(found[8 + 4 * i]), unorder(found[9 + 4 * i]))
+        let hi = (unorder(found[10 + 4 * i]), unorder(found[11 + 4 * i]))
+        if i == 0 && !hot || i == 1 && marks.len() == 0 || hi.0 <= lo.0 { continue }
+        let x0 = end(lo.0 - 4.0, shot.wide)
+        let y0 = end(lo.1 - 4.0, shot.high)
+        let x1 = end(hi.0 + 5.0, shot.wide)
+        let y1 = end(hi.1 + 5.0, shot.high)
+        if x1 <= x0 || y1 <= y0 { continue }
+        lines[i] = true
+        let look = if i == 0 { lab_render.HOT_LINE } else { lab_render.MARK_LINE }
+        for q in 0..4u64 { late.lines[8 * i + q] = [x0, y0, x1, y1][q].to_u32() }
+        for q in 0..4u64 { late.lines[8 * i + 4 + q] = [look.0, look.1.0, look.1.1, look.1.2][q].to_bits() }
+    }
+    c.tell(s, shot, e, starts, sizes, ways, late)?
+    need(Driver.fill(k, c.seen.at, 0, 2 * looks * points), "Drawing")?
+    c.run(c.kernels.small, groups(found[0].to_u64()), found[0], 0)?
+    c.run(c.kernels.large, groups(found[1].to_u64() * BLOCK_ROWS * looks), found[1], 0)?
+    c.run(c.kernels.paint, groups(points), 0, 0)?
+    for i in 0..2u64 {
+        if !lines[i] { continue }
+        let line = i.to_u32()
+        let all = groups((late.lines[8 * i + 2] - late.lines[8 * i]).to_u64() * (late.lines[8 * i + 3] - late.lines[8 * i + 1]).to_u64())
+        c.run(c.kernels.mark, all, line, 0)?
+        c.run(c.kernels.outline, all, line, 0)?
+        c.run(c.kernels.hide_small, groups(found[0].to_u64()), line, found[0])?
+        c.run(c.kernels.hide_large, groups(found[1].to_u64() * BLOCK_ROWS), line, found[1])?
+        if late.glasses > 0 { c.run(c.kernels.hide_clear, all, line, 0)? }
+        c.run(c.kernels.hide_line, all, line, 0)?
+    }
+    if c.page_bytes < 4 * points {
+        if c.page != 0 { let old = c.page; c.page = 0; c.page_bytes = 0; need(Driver.host_free(k, old), "Giving memory back")? }
+        let size = 4 * points + points
+        need(Driver.host_room(k, mut c.page, size), "Asking for memory")?
+        c.page_bytes = size
+    }
+    need(Driver.bring(k, c.page, c.out.at, 4 * points), "Drawing")?
+    if c.pixels.len() != 4 * points { c.pixels = Vec.filled(4 * points, 0u8) }
+    Driver.take(mut c.pixels.view_of_mut(), c.page)
+}
+
+/// Sorts what is see-through, farthest first, and lists it for each tile of the page.
+priv fn Card.sort_glass(mut c: Card, shot: lab_render.Shot, n: u64, mut late: Late) needs { Driver } fails { CardError } {
+    let k = c.calls
+    let none = lab_render.Flat { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, w: 0.0, wx: 0.0, wy: 0.0, face: 0 }
+    let all: Vec<lab_render.Flat> = Vec.filled(n, none)
+    need(Driver.bring_flats(k, mut all.view_of_mut(), c.clears.at), "Drawing")?
+    // The card writes them down in any order. The other painter has them in the order of the scene before it sorts them.
+    all.sort_by { a, b => if a.face < b.face { std.Ordering.Less } else if a.face > b.face { std.Ordering.Greater } else { std.Ordering.Equal } }
+    lab_render.farthest_first(mut all)
+    let down = (shot.high + TILE - 1) / TILE
+    let tiles = late.across * down
+    let ends: Vec<(u32, u32, u32, u32)> = []
+    let lists: Vec<u32> = Vec.filled(tiles + 1, 0u32)
+    for t in all {
+        let r = (tile(t.x0.min(t.x1).min(t.x2) - 1.0, late.across), tile(t.y0.min(t.y1).min(t.y2) - 1.0, down), tile(t.x0.max(t.x1).max(t.x2) + 1.0, late.across), tile(t.y0.max(t.y1).max(t.y2) + 1.0, down))
+        ends.push(r)
+        for y in r.1..r.3 + 1 { for x in r.0..r.2 + 1 { lists[y.to_u64() * late.across + x.to_u64() + 1] += 1 } }
+    }
+    for i in 0..tiles { lists[i + 1] += lists[i] }
+    let next: Vec<u32> = lists.clone()
+    let from = lists.len()
+    for i in 0..lists[tiles] { lists.push(0) }
+    for i in 0..n { let r = ends[i]; for y in r.1..r.3 + 1 { for x in r.0..r.2 + 1 { let q = y.to_u64() * late.across + x.to_u64(); lists[from + next[q].to_u64()] = i.to_u32(); next[q] += 1 } } }
+    let _ = fit(k, mut c.glass, FLAT_BYTES * n)?
+    let _ = fit(k, mut c.tiles, 4 * lists.len())?
+    need(Driver.send_flats(k, c.glass.at, all), "Sending to the card")?
+    need(Driver.send_words(k, c.tiles.at, lists), "Sending to the card")?
+    late.glasses = n
+    late.tiles = tiles
+}

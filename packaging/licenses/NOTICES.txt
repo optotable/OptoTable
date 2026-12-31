@@ -1,0 +1,30 @@
+What OptoTable is made of
+=========================
+
+Each licence text named here lies in this folder.
+
+OptoTable itself
+  Copyright (C) 2026 narongrit1053. GNU Affero General Public License, version 3. OptoTable-LICENSE.txt.
+  It comes without any warranty. Source: https://github.com/narongrit1053/OptoTable
+
+Blood: its library, its window toolkit, and lab_dialogs, a changed copy of a part of it
+  MIT. Blood-LICENSE.txt. https://github.com/anomalyco/blood
+  Blood holds work of others. Blood-THIRD-PARTY-NOTICES.md is Blood's own list of all of it, with
+  the licence texts, and UNICODE-LICENSE.txt belongs to it. Not everything in that list is in OptoTable.
+
+Inter, the typeface (library/fonts)
+  SIL Open Font License 1.1. Inter-OFL.txt. https://rsms.me/inter
+
+Tony McMapface by Tomasz Stachowiak: the tone curve of the 3D view, as a small sample
+  MIT or Apache 2.0; used under MIT. TonyMcMapface-LICENSE-MIT.txt.
+  https://github.com/h3r2tic/tony-mc-mapface
+
+wgpu-native (only in the program for Linux)
+  MIT or Apache 2.0; used under MIT. wgpu-native-LICENSE-MIT.txt.
+  https://github.com/gfx-rs/wgpu-native
+  It holds Rust libraries of other authors. Their list is not complete here: see the sources of wgpu-native.
+
+vcruntime140.dll (only in the packages for Windows)
+  A part of the Microsoft Visual C++ runtime, unchanged, as Microsoft allows for programs built with Visual Studio.
+
+The icons and the symbols of the 2D page were drawn for OptoTable.

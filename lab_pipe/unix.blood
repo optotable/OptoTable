@@ -1,0 +1,132 @@
+/// The connection on Linux and macOS: a Unix socket `PID.sock` in a folder that only its user can enter. Both ends also
+/// ask the system who is at the other end, and talk only with the same user.
+namespace lab_pipe
+
+/// A place without a client.
+const NOBODY: u64 = 0xFFFFFFFFFFFFFFFF
+/// So many clients can wait for a place.
+const QUEUE: i32 = 32
+/// Room for the name of a socket after its folder: a line, a process number and `.sock`.
+const NAME_ROOM: u64 = 16
+
+/// The folder of the sockets: in the folder that the system gives each user for such things, or else a folder of ours
+/// in /tmp. A socket has little room for its path (103 letters on macOS), so a long one is not used.
+pub fn socket_folder(s: lab_system.System, runtime: str, temp: str, user: u32) -> str {
+    let given = if s == .MacOs { temp.clone() } else { runtime.clone() }
+    while given.len() > 1 && given.ends_with("/") { given = given[0..given.len() - 1].clone() }
+    if given.starts_with("/") && given.len() + 15 + NAME_ROOM <= 103 { "$given/labsetup-blood" } else { "/tmp/labsetup-blood-$user" }
+}
+
+priv fn socket_dir() -> str needs { Os, std.sys.Env } {
+    socket_folder(lab_system.here(), std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "", std.sys.Env.var_non_empty("TMPDIR") ?? "", Os.user_number())
+}
+
+/// Runs `f` with an open socket that is kept as a number.
+priv fn over<R>(raw: u64, f: |std.os.Fd| -> R) -> R {
+    let fd = std.os.from_raw(raw.to_i32())
+    let r = f(fd)
+    let _ = std.os.into_raw(move fd)
+    r
+}
+
+priv fn hang_up(raw: u64) needs { std.sys.Net } { if raw != NOBODY { let _ = try std.sys.Net.close(std.os.from_raw(raw.to_i32())) } }
+
+priv fn is_ours_socket(raw: u64) -> bool needs { Os, std.sys.Unix } {
+    let me = Os.user_number()
+    over(raw, { fd => if (try std.sys.Unix.peer(fd)).ok() is .Some(p) { p.uid() == me } else { false } })
+}
+
+/// Connects, and fails with the reason of the system.
+priv fn dial(name: str) -> u64 needs { std.sys.Unix } fails { std.sys.IoError } { std.os.into_raw(std.sys.Unix.connect(name)?).to_u64() }
+
+priv fn nobody_listens(e: std.sys.IoError) -> bool { match e.kind { .NotFound => true, .Other { code } => code == std.os.ECONNREFUSED, _ => false } }
+
+priv fn open_socket(name: str) -> Server needs { Os, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PipeError } {
+    let dir = std.path.parent(name) ?? "/"
+    let _ = try std.sys.Fs.create_dir_mode(dir, 448)
+    // A folder that somebody else made there is not ours, whatever is in it.
+    let safe = if (try std.sys.Fs.stat(dir)).ok() is .Some(i) { i.kind == .Dir && i.mode & 63 == 0 } else { false }
+    if !safe { fail PipeError { text: "$dir is not a folder of this user alone" } }
+    if (try std.sys.Fs.exists(name)).ok() ?? false {
+        // Left over from a window that was killed, unless somebody answers there.
+        let trouble = try { hang_up(dial(name)?); "$name is in use" } catch { e => if nobody_listens(e) { "" } else { "$name: $e" } }
+        if trouble != "" { fail PipeError { text: move trouble } }
+        let _ = try std.sys.Fs.remove(name)
+    }
+    let raw = try { std.os.into_raw(std.sys.Unix.listen_with_mode(name, QUEUE, 384)?).to_u64() } catch { e => fail PipeError { text: "$name: $e" } }
+    let _ = over(raw, { fd => (try std.sys.Net.set_nonblocking(fd, true)).is_ok() })
+    let s = Server { name: name.clone(), listener: raw }
+    for _ in 0..LANES { s.lanes.push(Lane { pipe: NOBODY }) }
+    move s
+}
+
+/// The next client that waits, or `NOBODY`. One of another user is sent away.
+priv fn next_client(listener: u64) -> u64 needs { Os, std.sys.Unix, std.sys.Net } {
+    let who = over(listener, { fd => try { std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?).to_u64() } catch { _ => NOBODY } })
+    if who == NOBODY { return who }
+    if !is_ours_socket(who) { hang_up(who); return NOBODY }
+    let _ = over(who, { fd => (try std.sys.Net.set_nonblocking(fd, true)).is_ok() })
+    who
+}
+
+/// What the other end has sent by now; none when it has left.
+priv fn receive(raw: u64, mut buf: [u8]) -> Option<u64> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let most = buf.len()
+    let n: Option<u64> = over(raw, { fd => try { let k = std.sys.Net.recv_upto(fd, mut got, most)?; if k == 0 { .None } else { .Some(k) } } catch { e => if e.kind == .WouldBlock { .Some(0) } else { .None } } })
+    if n is .Some(k) { let all = got.view_of(); for i in 0..k { buf[i] = all[i] } }
+    n
+}
+
+/// How much of `bytes` was taken; none when the other end has left.
+priv fn send_some(raw: u64, bytes: [u8]) -> Option<u64> needs { std.sys.Net } {
+    let all = std.bytes.Bytes.with_capacity(bytes.len())
+    all.push_bytes(bytes)
+    over(raw, { fd => try { .Some(std.sys.Net.send_from(fd, all, 0)?) } catch { e => if e.kind == .WouldBlock { .Some(0) } else { .None } } })
+}
+
+/// The sockets of this user's windows. One where nobody listens any more was left by a window that was killed; it goes away.
+priv fn sockets() -> Vec<(u64, str)> needs { Os, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env } {
+    let dir = socket_dir()
+    let out: Vec<(u64, str)> = []
+    let .Some(items) = (try std.sys.Fs.list(dir)).ok() else { return move out }
+    for i in items {
+        if !i.name.ends_with(".sock") { continue }
+        let .Some(pid) = (try std.text.parse_u64(i.name[0..i.name.len() - 5])).ok() else { continue }
+        let name = "$dir/${i.name}"
+        let dead = try { hang_up(dial(name)?); false } catch { e => nobody_listens(e) }
+        if dead { let _ = try std.sys.Fs.remove(name) } else { out.push((pid, move name)) }
+    }
+    move out
+}
+
+priv fn ask_socket(name: str, line: str, reply_ms: u64) -> str needs { Os, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { PipeError } {
+    let s = try { dial(name)? } catch { e => fail PipeError { text: if nobody_listens(e) { "" } else if e.kind == .Denied { "access was denied" } else { "$e" } } }
+    defer hang_up(s)
+    if !is_ours_socket(s) { fail PipeError { text: "pipe is not owned by the current user" } }
+    let _ = over(s, { fd => (try std.sys.Net.set_nonblocking(fd, true)).is_ok() })
+    let deadline = now_ms() + reply_ms
+    let msg: Vec<u8> = []
+    msg.append_copy(std.bytes.of_str(line))
+    msg.push('\n')
+    let sent: u64 = 0
+    while sent < msg.len() {
+        let .Some(n) = send_some(s, msg[sent..sent + std.num.min(msg.len() - sent, 16384u64)]) else { fail PipeError { text: "pipe closed before a reply" } }
+        sent += n
+        if n == 0 { wait_for(deadline)? }
+    }
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(ROOM, 0u8)
+    loop {
+        let .Some(n) = receive(s, mut buf) else { fail PipeError { text: "pipe closed before a reply" } }
+        if n == 0 { wait_for(deadline)?; continue }
+        out.push_bytes(buf[0..n])
+        if out.find_index({ b => b == '\n' }) is .Some(at) { return std.text.from_utf8_lossy(out[0..at]) }
+        if out.len() > 16 * MAX_LINE { fail PipeError { text: "reply too long" } }
+    }
+}
+
+priv fn wait_for(deadline: u64) needs { std.sys.Clock } fails { PipeError } {
+    if now_ms() >= deadline { fail PipeError { text: "no reply from OptoTable in time" } }
+    std.sys.Clock.sleep(std.time.millis(3))
+}

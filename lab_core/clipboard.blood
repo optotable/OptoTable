@@ -1,0 +1,112 @@
+/// Copy, cut, paste, duplicate, and groups, for whole stacks.
+namespace lab_core
+
+/// How far a pasted part moves where there are no holes.
+const FREE_STEP: f64 = 25.0
+
+/// The stacks of these parts, from the bottom up.
+pub fn copy_nodes(d: Document, ids: Vec<u64>) -> Vec<Node> {
+    let seen: Vec<u64> = []
+    let out: Vec<Node> = []
+    for id in ids {
+        let root = d.chain_root(id)
+        if seen.contains(root) { continue }
+        let all: Vec<u64> = [root]
+        for x in d.descendants(root) { all.push(x) }
+        for x in all {
+            if seen.contains(x) { continue }
+            seen.push(x)
+            if d.node(x) is .Some(n) { out.push(n.to_owned()) }
+        }
+    }
+    move out
+}
+
+/// Takes the stacks of these parts away. Copy them first.
+pub fn cut_nodes(d: Document, ids: Vec<u64>) -> Command { remove_nodes_command(d, d.chain_roots(ids)) }
+
+/// Adds copied parts, one hole to the right of where they were, or 25 mm. A part whose next hole does not
+/// exist stands free. Gives the edit and the new bottom parts; none when nothing can be added.
+pub fn paste_nodes(d: Document, clip: Vec<Node>) -> Option<(Command, Vec<u64>)> {
+    let next = d.next_id
+    let map: Vec<(u64, u64)> = []
+    let out: Vec<Node> = []
+    let roots: Vec<u64> = []
+    for n in clip {
+        let node = n.clone()
+        let inside = n.parent is .Node(p) && clip.any({ m => m.id == p })
+        if inside {
+            let up: u64 = 0
+            for m in map { if n.parent == .Node(m.0) { up = m.1 } }
+            if up == 0 { continue }
+            node.parent = .Node(up)
+        } else {
+            let step: f64 = FREE_STEP
+            if n.parent is .Node(p) && d.node_index(p).is_none() { continue }
+            if n.parent is .Platform(p) {
+                let .Some(table) = d.platform(p) else { return .None }
+                let holes = (try compute_holes(table)).ok()
+                if holes is .Some(h) && h.pitch.x > 0.0 { step = h.pitch.x }
+                if node.attach is .Hole { hole } {
+                    let to = LatticeIndex { i: hole.i + 1, j: hole.j }
+                    let there = if holes is .Some(h) { h.contains(to) } else { false }
+                    node.attach = if there { .Hole { hole: to } } else { .Free }
+                }
+            }
+            node.position.x += step
+            // A copy beside the first part cannot keep what holds that one in its place.
+            if node.attach is .Constrained { constraints } {
+                let kept = [c.clone() for c in constraints if c.allows_along_x()]
+                node.attach = if kept.len() > 0 { .Constrained { constraints: move kept } } else { .Free }
+            }
+            roots.push(next)
+        }
+        node.id = next
+        map.push((n.id, next))
+        next += 1
+        out.push(move node)
+    }
+    if out.len() == 0 { return .None }
+    .Some((.PlaceAssembly { nodes: move out }, move roots))
+}
+
+/// Whether a part can move along the x of its parent and still meet the constraint.
+priv fn Constraint.allows_along_x(c: Constraint) -> bool {
+    let way = match c.parent { .Plane { normal, .. } => normal, .Axis { dir, .. } => dir }.normalize_or_zero()
+    match c.kind { .Mate | .Flush => way.x.abs() < 1e-9, .Concentric => way.x.abs() > 1.0 - 1e-9, .Angle => true }
+}
+
+/// How many constraints of the copied parts a copy of them had to give up.
+pub fn given_up(from: [Node], to: [Node]) -> u64 {
+    let count = [0u64, 0]
+    for n in from { if n.attach is .Constrained { constraints } { count[0] += constraints.len() } }
+    for n in to { if n.attach is .Constrained { constraints } { count[1] += constraints.len() } }
+    count[0] - count[1]
+}
+
+pub fn duplicate_nodes(d: Document, ids: Vec<u64>) -> Option<(Command, Vec<u64>)> { paste_nodes(d, copy_nodes(d, ids)) }
+
+/// "Group 1", or the first number that is free.
+pub fn next_group_name(d: Document) -> str {
+    let n: u64 = 1
+    while d.groups.any({ g => g.name == "Group $n" }) { n += 1 }
+    "Group $n"
+}
+
+/// Makes one group of the stacks of these parts.
+pub fn group_nodes(d: Document, ids: Vec<u64>) -> Command {
+    .AddGroup { group: Group { id: d.next_id, name: next_group_name(d), members: d.chain_roots(ids) }, index: .None }
+}
+
+/// Why these parts cannot be grouped, in plain words; empty when they can.
+pub fn why_not_grouped(d: Document, ids: Vec<u64>) -> str {
+    let roots = d.chain_roots(ids)
+    if roots.len() < 2 { return "Select two or more parts to group." }
+    for r in roots {
+        if d.group_of(r).is_some() { return "A selected part is already in a group." }
+        if d.top_parent(r) != d.top_parent(roots[0]) { return "Parts on different tables cannot be grouped." }
+    }
+    ""
+}
+
+pub fn ungroup(group: u64) -> Command { .RemoveGroup { id: group } }

@@ -1,0 +1,17 @@
+namespace lab_draw
+
+test "dashed lines are drawn in pieces, and what they enclose stays filled" {
+    assert with_dashes("<svg><path d=\"M0 0 L5 5\"/></svg>") == "<svg><path d=\"M0 0 L5 5\"/></svg>"
+    // Along a line: 4 on, 3 off, 3 on.
+    assert dashed_path([math.DVec2.new(0.0, 0.0), math.DVec2.new(10.0, 0.0)], [4.0, 3.0]) == "M0.000 0.000L4.000 0.000M7.000 0.000L10.000 0.000"
+    // Around a corner the pattern goes on.
+    assert dashed_path([math.DVec2.new(0.0, 0.0), math.DVec2.new(3.0, 0.0), math.DVec2.new(3.0, 9.0)], [4.0, 3.0]) == "M0.000 0.000L3.000 0.000L3.000 1.000M3.000 4.000L3.000 8.000"
+    let group = with_dashes("<g stroke-dasharray=\"4.0 3.0\"><line x1=\"0.0\" y1=\"0.0\" x2=\"10.0\" y2=\"0.0\"/></g><text>a</text>")
+    assert group == "<g><path d=\"M0.000 0.000L4.000 0.000M7.000 0.000L10.000 0.000\" fill=\"none\"/></g><text>a</text>"
+    let box = with_dashes("<rect x=\"0.0\" y=\"0.0\" width=\"5.0\" height=\"5.0\" fill=\"#e03131\" fill-opacity=\"0.15\" stroke-dasharray=\"4.0 3.0\"/>")
+    assert box.starts_with("<rect x=\"0.0\" y=\"0.0\" width=\"5.0\" height=\"5.0\" fill=\"#e03131\" fill-opacity=\"0.15\" stroke=\"none\"/><path d=\"M0.000 0.000L4.000 0.000M5.000 2.000")
+    assert !with_dashes("<circle class=\"detail\" cx=\"0\" cy=\"0\" r=\"10\" stroke-dasharray=\"1.5 2.5\"/>").contains("dasharray")
+    // A pattern far too fine stays a whole line, and a path with curves stays as it is.
+    assert dashed_path([math.DVec2.new(0.0, 0.0), math.DVec2.new(9000.0, 0.0)], [0.1, 0.1]) == "M0.000 0.000L9000.000 0.000"
+    assert with_dashes("<path d=\"M0 0 C1 1 2 2 3 3\" stroke-dasharray=\"1 1\"/>").contains("C1 1")
+}

@@ -1,0 +1,104 @@
+/// The window paints nothing under its picture, and still leaves no gap.
+namespace lab_app
+
+/// Whether a point lies in a place, at least `inside` from its edges.
+priv fn lies(x: f32, y: f32, p: (f32, f32, f32, f32), inside: f32) -> bool {
+    // At the left and the top edge of the window an area begins at 0: nothing can be missing there.
+    let l = if p.0 <= 0.0 { 0.0 } else { inside }
+    let t = if p.1 <= 0.0 { 0.0 } else { inside }
+    x >= p.0 + l && x <= p.0 + p.2 - inside && y >= p.1 + t && y <= p.1 + p.3 - inside
+}
+
+/// The first point of the window that shows no colour, also when each area ends one point too early.
+priv fn first_gap(s: State) -> str {
+    let a = s.areas()
+    let w = s.window_w
+    let bars: Vec<(f32, f32, f32, f32)> = [s.picture_place(), (a.left, a.top, a.wide, BAR_H)]
+    if !s.focus { bars.push((0.0, 0.0, w, MENU_H)); bars.push((0.0, MENU_H, w, a.top - MENU_H)); bars.push((0.0, a.bottom, w, s.window_h - a.bottom)) }
+    if a.left > 0.0 { bars.push((0.0, a.top, a.left, a.bottom - a.top)) }
+    if a.right > 0.0 { bars.push((a.left + a.wide, a.top, a.right, a.bottom - a.top)) }
+    if a.dock > 0.0 { bars.push((a.left, a.bottom - a.dock, a.wide, a.dock)) }
+    let backs = s.backs()
+    let y: f32 = 0.25
+    while y < s.window_h {
+        let x: f32 = 0.25
+        while x < w {
+            if !backs.any({ p => lies(x, y, p, 0.0) }) && !bars.any({ p => lies(x, y, p, 1.0) }) { return "$x $y" }
+            x += if x < 8.0 || (x - a.left).abs() < 24.0 || (x - a.left - a.wide).abs() < 24.0 || w - x < 8.0 { 0.5 } else { 7.5 }
+        }
+        y += 0.5
+    }
+    ""
+}
+
+test "nothing shines through where two areas meet" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        for size in [(1100.0f32, 700.0f32), (1536.8, 825.6)] {
+            s.resized(size.0, size.1)
+            // Before the first picture the whole window has its colour.
+            s.painted = false
+            assert s.backs() == [(0.0, 0.0, size.0, size.1)]
+            s.painted = true
+            for what in 0..8u64 {
+                show(mut s, if what & 1 == 0 { .Space } else { .Diagram })
+                s.dock_open = what & 2 == 0
+                focus_mode(mut s, what & 4 != 0)
+                assert first_gap(s) == ""
+            }
+            focus_mode(mut s, false)
+        }
+    }
+}
+
+/// How often the window is painted over, counted in windows.
+priv fn layers(s: State) -> f32 {
+    let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+    let sh = ui.Window.headless(.Dark)
+    w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sum: f32 = 0.0
+    for q in sh.core.fb.quads { let r = std.simd.f32x4.to_array(q.rect); sum += r[2] * r[3] }
+    sum / (s.window_w * s.window_h)
+}
+
+test "nothing large is painted under the picture" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1920.0, 1032.0)
+        assert layers(s) > 1.5
+        s.painted = true
+        assert layers(s) < 0.8
+        split_view(mut s, true, false)
+        // The Top view has names on it, which need a solid ground to be sharp.
+        assert s.words_on(1) && !s.words_on(0) && layers(s) < 1.05
+        show(mut s, .Diagram)
+        assert layers(s) < 0.8
+    }
+}
+
+test "the shadow of the paper is darkest at its edge and lies on the page only" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        s.resized(1440.0, 860.0)
+        assert shadow_stamp(s, 1.0) == 0
+        show(mut s, .Diagram)
+        let stamp = shadow_stamp(s, 1.0)
+        assert stamp != 0 && stamp != shadow_stamp(s, 1.25)
+        for scale in [1.0f32, 1.25] {
+            let all = shadow_pictures(s, scale)
+            assert all.len() == 4
+            for p in all { assert p.pixels.len() == 4 * p.wide * p.high }
+            // Down the middle of the upper strip it only gets darker, to half of the full shadow at the edge of the paper.
+            let up = all[0].clone()
+            let before: u8 = 0
+            for y in 0..up.high { let a = up.pixels[4 * (y * up.wide + up.wide / 2) + 3]; assert a >= before; before = a }
+            assert before >= 60 && before <= 80
+            // Left and right, and over and under, are mirror images. At 1.25 the strips end half a pixel off, so not there.
+            if scale == 1.0 { for y in 0..up.high { for x in 0..up.wide { let a = up.pixels[4 * (y * up.wide + x) + 3].to_i32(); assert (a - up.pixels[4 * (y * up.wide + up.wide - 1 - x) + 3].to_i32()).abs() <= 1 && (a - all[1].pixels[4 * ((up.high - 1 - y) * up.wide + x) + 3].to_i32()).abs() <= 1 } } }
+        }
+        let dark = shadow_pictures(s, 1.0)[2].pixels[4 * 15 + 3]
+        set_theme(mut s, .Light)
+        assert shadow_stamp(s, 1.0) != stamp && shadow_pictures(s, 1.0)[2].pixels[4 * 15 + 3] < dark
+        assert dark > 50
+    }
+}

@@ -1,0 +1,290 @@
+[
+  {
+    "id": 2,
+    "name": "Laser A",
+    "parent": "platform Table",
+    "part": "generic:laser-head",
+    "part_number": "",
+    "position_mm": [
+      -550.0,
+      0.0,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 3,
+    "name": "HWP1",
+    "parent": "platform Table",
+    "part": "generic:hwp-1in",
+    "part_number": "",
+    "position_mm": [
+      -300.0,
+      0.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 4,
+    "name": "PBS1",
+    "parent": "platform Table",
+    "part": "generic:pbs-cube-1in",
+    "part_number": "",
+    "position_mm": [
+      -200.0,
+      0.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 5,
+    "name": "QWP1",
+    "parent": "platform Table",
+    "part": "generic:qwp-1in",
+    "part_number": "",
+    "position_mm": [
+      -120.0,
+      0.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 6,
+    "name": "BS1",
+    "parent": "platform Table",
+    "part": "generic:bs-cube-1in",
+    "part_number": "",
+    "position_mm": [
+      -40.0,
+      0.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 7,
+    "name": "L1",
+    "parent": "platform Table",
+    "part": "generic:lens-1in",
+    "part_number": "",
+    "position_mm": [
+      60.0,
+      0.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 8,
+    "name": "Coupler",
+    "parent": "platform Table",
+    "part": "thorlabs:PAF2/M",
+    "part_number": "PAF2/M",
+    "position_mm": [
+      250.0,
+      0.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 9,
+    "name": "Fiber out",
+    "parent": "platform Table",
+    "part": "generic:fiber-output",
+    "part_number": "",
+    "position_mm": [
+      300.0,
+      -200.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      90.00000000000001,
+      -0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 10,
+    "name": "D fiber",
+    "parent": "platform Table",
+    "part": "thorlabs:PDA36A/M",
+    "part_number": "PDA36A/M",
+    "position_mm": [
+      0.0,
+      -200.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      90.00000000000001,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 11,
+    "name": "D side",
+    "parent": "platform Table",
+    "part": "thorlabs:PDA36A/M",
+    "part_number": "PDA36A/M",
+    "position_mm": [
+      -40.0,
+      250.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      0.0,
+      -0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 12,
+    "name": "M1",
+    "parent": "platform Table",
+    "part": "generic:mirror-1in",
+    "part_number": "",
+    "position_mm": [
+      -200.0,
+      150.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -135.0,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 13,
+    "name": "HWP2",
+    "parent": "platform Table",
+    "part": "generic:hwp-1in",
+    "part_number": "",
+    "position_mm": [
+      40.0,
+      150.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 14,
+    "name": "D top",
+    "parent": "platform Table",
+    "part": "thorlabs:PDA36A/M",
+    "part_number": "PDA36A/M",
+    "position_mm": [
+      200.0,
+      150.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  },
+  {
+    "id": 15,
+    "name": "Laser B",
+    "parent": "platform Table",
+    "part": "generic:laser-head",
+    "part_number": "",
+    "position_mm": [
+      -550.0,
+      -350.0,
+      0.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 16,
+    "name": "L2",
+    "parent": "platform Table",
+    "part": "generic:lens-1in",
+    "part_number": "",
+    "position_mm": [
+      -250.0,
+      -350.0,
+      75.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": ""
+  },
+  {
+    "id": 17,
+    "name": "Coupler B",
+    "parent": "platform Table",
+    "part": "thorlabs:PAF2/M",
+    "part_number": "PAF2/M",
+    "position_mm": [
+      100.0,
+      -350.0,
+      50.0
+    ],
+    "rotation_zyx_deg": [
+      -90.00000000000001,
+      0.0,
+      0.0
+    ],
+    "vendor": "Thorlabs"
+  }
+]

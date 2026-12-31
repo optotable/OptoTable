@@ -1,0 +1,230 @@
+/// The optical modes of a setup for quantum circuits: paths, elements in the order of the beams and, when no light
+/// is lost, the matrix from the lasers to the ends. LabSetup's docs/MODES-FORMAT.md describes the file.
+///
+/// A path is a beam between two elements; beams that leave one element the same way towards the same element are one
+/// path, so arms that meet can interfere. Each path has two modes, H (level) and V.
+namespace lab_draw
+
+/// What the file says about a part besides its optics.
+pub struct ModeInfo { name: str, part: str, kind: str = "", efficiency: f64 = 1.0 }
+
+/// Pieces of beam join when their ends are this close, in millimetres.
+const JOIN: f64 = 1e-6
+/// The columns of the matrix have length one and are square to each other within this.
+priv const TOL: f64 = 1e-5
+priv const FULL_TURN: f64 = 6.283185307179586
+
+priv const LEAVES: str = "some light leaves the traced paths (blocked, too weak, or it left the setup)"
+priv const DETECTOR: str = "a detector has an efficiency below 1"
+priv const ABSORBED: str = "light is lost or absorbed (polarizer, isolator, dichroic, or an unequal split between modes)"
+
+@derive(Eq)
+priv struct PathKey { from: u64, from_port: str, to: Option<lab_optics.Hit>, way: [i64; 3], wavelength_pm: u64 }
+
+priv struct ModePath { key: PathKey, goes_on: bool }
+
+fn seg_length(s: lab_optics.Segment) -> f64 { s.start.distance(s.end) }
+fn seg_dir(s: lab_optics.Segment) -> math.DVec3 { s.end.sub(s.start).normalize_or_zero() }
+
+/// Whether piece `a` ends on a fiber coupler that sends its light out where `b` begins.
+priv fn linked(ports: [lab_optics.Port], a: lab_optics.Segment, b: lab_optics.Segment) -> bool {
+    let .Some(h) = a.hit else { return false }
+    let .Some(i) = lab_optics.find_port(ports, h.node, h.port) else { return false }
+    let .Some(l) = ports[i].link else { return false }
+    ports.any { q => q.node == l.node && q.kind == .Stop && q.origin.distance(b.start) < JOIN }
+}
+
+/// For each piece the one that it goes on from.
+priv fn parents(t: lab_optics.Trace, ports: [lab_optics.Port]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for j in 0..t.segments.len() {
+        let found: Option<u64> = .None
+        let k = j
+        while k > 0 && found.is_none() {
+            k -= 1
+            if t.segments[k].source != t.segments[j].source || t.segments[k].hit.is_none() { continue }
+            if (t.path_length(k) - t.segments[j].path_start).abs() >= JOIN { continue }
+            if t.segments[k].end.distance(t.segments[j].start) < JOIN || linked(ports, t.segments[k], t.segments[j]) { found = .Some(k) }
+        }
+        out.push(found)
+    }
+    move out
+}
+
+priv fn wavelength_of(sources: [lab_optics.Source], node: u64) -> f64 { for s in sources { if s.node == node { return s.wavelength_nm } }; 0.0 }
+
+priv fn path_key(t: lab_optics.Trace, i: u64, parent: Option<u64>, nm: f64) -> PathKey {
+    let d = seg_dir(t.segments[i])
+    let k = PathKey {
+        from: t.segments[i].source, from_port: "", to: t.segments[i].hit.clone(), wavelength_pm: std.f64.round(nm * 1000.0).to_u64()
+        way: [std.f64.round(d.x * 1000.0).to_i64(), std.f64.round(d.y * 1000.0).to_i64(), std.f64.round(d.z * 1000.0).to_i64()]
+    }
+    if parent is .Some(p) && t.segments[p].hit is .Some(h) { k.from = h.node; k.from_port = h.port.clone() }
+    move k
+}
+
+/// The H and V parts of the light at the end of a piece, turned by the phase of the whole way.
+priv fn amplitude(s: lab_optics.Segment, nm: f64) -> [(f64, f64); 2] {
+    let d = seg_dir(s)
+    let h = lab_optics.horizontal(d, s.frame_x)
+    let v = d.cross(h)
+    let sc = std.f64.sin_cos(if nm > 0.0 { FULL_TURN * (s.path_start + seg_length(s)) * 1e6 / nm } else { 0.0 })
+    let out: [(f64, f64); 2] = [(0.0, 0.0), (0.0, 0.0)]
+    for i in 0..2u64 {
+        let axis = if i == 0 { h } else { v }
+        let re = s.field.re.dot(axis)
+        let im = s.field.im.dot(axis)
+        out[i] = (re * sc.1 - im * sc.0, re * sc.0 + im * sc.1)
+    }
+    out
+}
+
+priv fn element_kind(k: lab_optics.PortKind, info: ModeInfo) -> str {
+    match k {
+        .Source => "source", .Mirror => "mirror", .Lens => "lens", .Bs => "beam_splitter", .Pbs => "polarizing_beam_splitter", .Hwp => "half_wave_plate", .Qwp => "quarter_wave_plate"
+        .Isolator => "isolator", .Polarizer => "polarizer", .Dichroic => "dichroic_mirror", .Aom => "aom", .Pass | .Stop => info.kind.clone()
+    }
+}
+
+fn n(x: f64) -> str { lab_core.json_number(x) }
+fn q(s: str) -> str { lab_core.json_text(s) }
+fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn json_texts(items: Vec<str>) -> str { json_list([q(x) for x in items]) }
+
+priv fn element_params(p: lab_optics.Port, info: ModeInfo) -> str {
+    match p.kind {
+        .Bs => "{\"reflectance\":${n(p.ratio)},\"transmittance\":${n(1.0 - p.ratio)}}"
+        .Pbs => "{\"reflects\":\"component perpendicular to the plane of incidence\",\"transmits\":\"component in the plane of incidence\"}"
+        .Hwp => "{\"angle_deg\":${n(p.angle_deg)},\"retardance_deg\":180.0}"
+        .Qwp => "{\"angle_deg\":${n(p.angle_deg)},\"retardance_deg\":90.0}"
+        .Polarizer | .Isolator => "{\"angle_deg\":${n(p.angle_deg)}}"
+        .Lens => "{\"focal_length_mm\":${n(p.focal_length)}}"
+        .Dichroic => "{\"cutoff_nm\":${n(p.cutoff_nm)},\"reflects\":\"${if p.reflect_above { "above the cutoff" } else { "below the cutoff" }}\"}"
+        .Aom => "{\"deflection_deg\":${n(p.angle_deg)},\"efficiency\":${n(p.ratio)}}"
+        _ => if p.kind == .Stop && info.kind == "detector" { "{\"efficiency\":${n(info.efficiency)}}" } else { "{}" }
+    }
+}
+
+priv fn mode_ids(paths: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { out.push("p$p:H"); out.push("p$p:V") }
+    move out
+}
+
+/// The same lasers with light of one polarization.
+priv fn lit(sources: [lab_optics.Source], azimuth: f64, only: Option<u64>) -> Vec<lab_optics.Source> {
+    let out: Vec<lab_optics.Source> = []
+    for s in sources {
+        if only is .Some(id) && id != s.node { continue }
+        let x = s.clone()
+        x.pol = lab_optics.Polarization { azimuth_deg: azimuth }
+        out.push(move x)
+    }
+    move out
+}
+
+priv fn columns_are_square(columns: Vec<Vec<(f64, f64)>>) -> bool {
+    for i in 0..columns.len() {
+        for j in 0..columns.len() {
+            let re: f64 = if i == j { -1.0 } else { 0.0 }
+            let im: f64 = 0.0
+            for r in 0..columns[i].len() {
+                let x = columns[i][r]
+                let y = columns[j][r]
+                re += x.0 * y.0 + x.1 * y.1
+                im += x.0 * y.1 - x.1 * y.0
+            }
+            if !(re.abs() < TOL && im.abs() < TOL) { return false }
+        }
+    }
+    true
+}
+
+/// The file for these lasers and optics; `info` tells about a part by its id.
+pub fn modes_of_scene(title: str, sources: [lab_optics.Source], ports: [lab_optics.Port], info: |u64| -> ModeInfo) -> str {
+    let paths: Vec<ModePath> = []
+    let path_json: Vec<str> = []
+    // The parts in the order of the beams, and the port that the first beam met.
+    let order: Vec<(u64, Option<u64>)> = [(s.node, .None) for s in sources]
+    // Both polarizations, so that no plate or splitter hides an arm.
+    for azimuth in [0.0f64, 90.0] {
+        let t = lab_optics.trace(lit(sources, azimuth, .None), ports)
+        let up = parents(t, ports)
+        for i in 0..t.segments.len() {
+            let s = t.segments[i].clone()
+            let nm = wavelength_of(sources, s.source)
+            let key = path_key(t, i, up[i], nm)
+            let goes_on = up.contains(.Some(i))
+            if paths.find_index({ p => p.key == key }) is .Some(k) { if goes_on { paths[k].goes_on = true } } else {
+                let k = paths.len()
+                let d = seg_dir(s)
+                let far = seg_length(s)
+                let to = if key.to is .Some(h) { q(info(h.node).name) } else { "null" }
+                path_json.push("{\"direction\":[${n(d.x)},${n(d.y)},${n(d.z)}],\"from\":${q(info(key.from).name)},\"id\":\"p$k\",\"length_mm\":${n(far)},\"modes\":${json_texts(mode_ids([k]))},\"path_length_before_mm\":${n(s.path_start)},\"phase_rad\":${n(if nm > 0.0 { (FULL_TURN * far * 1e6 / nm).rem_euclid(FULL_TURN) } else { 0.0 })},\"source\":${q(info(s.source).name)},\"start_mm\":[${n(s.start.x)},${n(s.start.y)},${n(s.start.z)}],\"to\":$to,\"wavelength_nm\":${n(nm)}}")
+                paths.push(ModePath { key: move key, goes_on })
+            }
+            if s.hit is .Some(h) && order.find_index({ o => o.0 == h.node }).is_none() { order.push((h.node, lab_optics.find_port(ports, h.node, h.port))) }
+        }
+    }
+    let modes: Vec<str> = []
+    for k in 0..paths.len() { for pol in ["H", "V"] { modes.push("{\"id\":\"p$k:$pol\",\"path\":\"p$k\",\"polarization\":\"$pol\"}") } }
+    let elements: Vec<str> = []
+    let efficient = true
+    for o in order {
+        let i = info(o.0)
+        let ins: Vec<u64> = [k for k in 0..paths.len() if paths[k].key.to is .Some(h) && h.node == o.0]
+        let outs: Vec<u64> = [k for k in 0..paths.len() if paths[k].key.from == o.0]
+        let kind = if o.1 is .Some(p) { element_kind(ports[p].kind, i) } else { "source" }
+        let params = if o.1 is .Some(p) { element_params(ports[p], i) } else { "{}" }
+        if kind == "detector" && o.1 is .Some(p) && ports[p].kind == .Stop && i.efficiency < 1.0 - TOL { efficient = false }
+        elements.push("{\"inputs\":${json_texts(mode_ids(ins))},\"kind\":${q(kind)},\"name\":${q(i.name)},\"node\":${o.0},\"outputs\":${json_texts(mode_ids(outs))},\"params\":$params,\"part\":${q(i.part)}}")
+    }
+    // The light goes in where a laser's first path begins, and comes out where nothing goes on.
+    let ways_in: Vec<u64> = [k for k in 0..paths.len() if paths[k].key.from_port == ""]
+    let ways_out: Vec<u64> = [k for k in 0..paths.len() if !paths[k].goes_on]
+    let inputs = json_texts(mode_ids(ways_in))
+    let outputs = json_texts(mode_ids(ways_out))
+    let columns: Vec<Vec<(f64, f64)>> = []
+    let lost: f64 = 0.0
+    for w in ways_in {
+        let laser = paths[w].key.from
+        let nm = wavelength_of(sources, laser)
+        for azimuth in [0.0f64, 90.0] {
+            let t = lab_optics.trace(lit(sources, azimuth, .Some(laser)), ports)
+            let up = parents(t, ports)
+            let column: Vec<(f64, f64)> = Vec.filled(2 * ways_out.len(), (0.0, 0.0))
+            for i in 0..t.segments.len() {
+                if up.contains(.Some(i)) { continue }
+                let key = path_key(t, i, up[i], nm)
+                let .Some(r) = ways_out.find_index({ k => paths[k].key == key }) else { lost += t.segments[i].power; continue }
+                let a = amplitude(t.segments[i], nm)
+                for pol in 0..2u64 { let was = column[2 * r + pol]; column[2 * r + pol] = (was.0 + a[pol].0, was.1 + a[pol].1) }
+            }
+            columns.push(move column)
+        }
+    }
+    let why = if lost > TOL { LEAVES } else if !efficient { DETECTOR } else if !columns_are_square(columns) { ABSORBED } else if columns.len() == 0 { "the setup has no beam" } else { "" }
+    let matrix = "null"
+    if why == "" {
+        let real: Vec<str> = []
+        let imag: Vec<str> = []
+        for r in 0..2 * ways_out.len() {
+            real.push(json_list([n(c[r].0) for c in columns]))
+            imag.push(json_list([n(c[r].1) for c in columns]))
+        }
+        matrix = "{\"columns\":$inputs,\"imag\":${json_list(imag)},\"real\":${json_list(real)},\"rows\":$outputs,\"square\":${ways_in.len() == ways_out.len()}}"
+    }
+    let conventions = "{\"matrix\":\"output = U * input; rows are output modes, columns are input modes; element [r][c] = real[r][c] + i*imag[r][c]\",\"phase\":\"time dependence exp(-i w t); a beam of optical path L gains exp(+i 2 pi L / wavelength)\",\"polarization\":\"H is the lab horizontal for the beam direction, V = direction x H\"}"
+    let raw = "{\"conventions\":$conventions,\"elements\":${json_list(elements)},\"format\":\"labsetup-modes\",\"inputs\":$inputs,\"linear\":true,\"lossless\":${why == ""},\"lossless_note\":${if why == "" { "null" } else { q(why) }},\"modes\":${json_list(modes)},\"outputs\":$outputs,\"paths\":${json_list(path_json)},\"title\":${q(title)},\"unitary\":$matrix,\"version\":1}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// The file for a project. Parts that stand in a beam are not looked at, as in LabSetup.
+pub fn export_modes(d: lab_core.Document, parts: lab_core.Parts) -> str {
+    let s = lab_optics.scene(d, parts)
+    modes_of_scene(d.name, s.sources, s.ports, { id =>
+        let .Some(x) = d.node(id) else { return ModeInfo { name: "$id", part: "" } }
+        let kind = if parts.get(x.part) is .Some(def) && def.optical_ports.len() > 0 { def.optical_ports[0].kind.clone() } else { "" }
+        ModeInfo { name: x.name.clone(), part: x.part.clone(), kind, efficiency: (x.params.number("detector_efficiency") ?? 1.0).clamp(0.0, 1.0) }
+    })
+}

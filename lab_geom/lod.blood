@@ -1,0 +1,276 @@
+/// Coarser copies of a mesh, for parts that are small on the screen. LabSetup's rules (lod.rs): the edge
+/// whose loss changes the shape least goes first, corners only move onto other corners, so a flat face
+/// stays flat, and rims and sharp edges are held by planes that stand on them.
+namespace lab_geom
+
+/// Corners nearer than this are one.
+priv const WELD: f64 = 0.001
+/// Two faces that turn by more than 30 degrees have a sharp edge.
+pub const CREASE: f64 = 0.866025404
+/// How strongly rims and sharp edges are held, for each square millimetre of their length.
+priv const HOLD: f64 = 1000.0
+/// A face may turn by about 78 degrees; more counts as turned over.
+priv const LEAST_TURN: f64 = 0.2
+
+/// Moving corner `from` onto `to` costs `cost`. Out of date when one of the stamps has changed.
+@derive(Copy)
+priv struct Move { cost: f64, from: u32, to: u32, stamp: u32, other: u32 }
+
+/// The cheapest move on top. Equal costs go by the numbers of the corners, so every run gives the same mesh.
+@inline
+priv fn sooner(a: Move, b: Move) -> bool {
+    if a.cost != b.cost { return a.cost < b.cost }
+    if a.from != b.from { a.from < b.from } else { a.to < b.to }
+}
+priv fn put_move(mut h: Vec<Move>, m: Move) {
+    let i = h.len()
+    h.push(m)
+    while i > 0 && sooner(m, h[(i - 1) / 2]) { h[i] = h[(i - 1) / 2]; i = (i - 1) / 2 }
+    h[i] = m
+}
+priv fn take_move(mut h: Vec<Move>) -> Option<Move> {
+    if h.len() == 0 { return .None }
+    let out = h[0]
+    let m = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    let n = h.len()
+    if n == 0 { return .Some(out) }
+    let i: u64 = 0
+    while 2 * i + 1 < n {
+        let k = 2 * i + 1
+        if k + 1 < n && sooner(h[k + 1], h[k]) { k += 1 }
+        if !sooner(h[k], m) { break }
+        h[i] = h[k]
+        i = k
+    }
+    h[i] = m
+    .Some(out)
+}
+
+/// The sum of squared distances to some planes, as the ten numbers of a symmetric matrix.
+@derive(Copy)
+priv struct Planes { q: [f64; 10] }
+
+priv fn plane(n: math.DVec3, p: math.DVec3, w: f64) -> Planes {
+    let d = -n.dot(p)
+    Planes { q: [n.x * n.x * w, n.x * n.y * w, n.x * n.z * w, n.x * d * w, n.y * n.y * w, n.y * n.z * w, n.y * d * w, n.z * n.z * w, n.z * d * w, d * d * w] }
+}
+@inline
+priv fn Planes.add(mut a: Planes, b: Planes) { for i in 0..10u64 { a.q[i] += b.q[i] } }
+@inline
+priv fn Planes.at(a: Planes, p: math.DVec3) -> f64 {
+    let q = a.q
+    q[0] * p.x * p.x + 2.0 * q[1] * p.x * p.y + 2.0 * q[2] * p.x * p.z + 2.0 * q[3] * p.x + q[4] * p.y * p.y + 2.0 * q[5] * p.y * p.z + 2.0 * q[6] * p.y + q[7] * p.z * p.z + 2.0 * q[8] * p.z + q[9]
+}
+
+/// Triangles that share their corners.
+pub struct Net { points: Vec<math.DVec3> = [], corners: Vec<u32> = [] }
+
+fn Net.count(n: Net) -> u64 { n.corners.len() / 3 }
+/// The direction of a face, as long as twice its area.
+@inline
+fn Net.cross(n: Net, f: u64) -> math.DVec3 {
+    let a = n.points[n.corners[3 * f].to_u64()]
+    n.points[n.corners[3 * f + 1].to_u64()].sub(a).cross(n.points[n.corners[3 * f + 2].to_u64()].sub(a))
+}
+@inline
+priv fn Net.has(n: Net, f: u32, v: u32) -> bool { let k = 3 * f.to_u64(); n.corners[k] == v || n.corners[k + 1] == v || n.corners[k + 2] == v }
+
+/// The mesh with equal places as one corner, without triangles that lose their area by it.
+pub fn weld(m: Mesh) -> Net {
+    let out = Net {}
+    let known: std.Map<(i64, i64, i64), u32> = std.Map.with_capacity(m.points.len())
+    let now: Vec<u32> = Vec.with_capacity(m.points.len())
+    for p in m.points {
+        let key = ((p.x / WELD).round().to_i64(), (p.y / WELD).round().to_i64(), (p.z / WELD).round().to_i64())
+        let id = known.get_cloned(key) ?? 4294967295
+        if id == 4294967295 { id = out.points.len().to_u32(); out.points.push(p); known.insert(key, id) }
+        now.push(id)
+    }
+    for f in 0..m.triangle_count() {
+        let a = now[m.corners[3 * f].to_u64()]
+        let b = now[m.corners[3 * f + 1].to_u64()]
+        let c = now[m.corners[3 * f + 2].to_u64()]
+        if a != b && b != c && a != c { out.corners.push(a); out.corners.push(b); out.corners.push(c) }
+    }
+    move out
+}
+
+/// The faces at each corner.
+fn Net.around(n: Net) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(n.points.len())
+    for p in n.points { out.push([]) }
+    for i in 0..n.corners.len() { out[n.corners[i].to_u64()].push((i / 3).to_u32()) }
+    move out
+}
+
+/// The edges in order, each as its two corners and its face.
+fn Net.edges(n: Net) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = Vec.with_capacity(n.corners.len())
+    for i in 0..n.corners.len() {
+        let a = n.corners[i].to_u64()
+        let b = n.corners[if i % 3 == 2 { i - 2 } else { i + 1 }].to_u64()
+        out.push((if a < b { a << 32 | b } else { b << 32 | a }, (i / 3).to_u32()))
+    }
+    out.sort_unstable_by { x, y => if x.0 < y.0 || (x.0 == y.0 && x.1 < y.1) { std.Ordering.Less } else if x.0 == y.0 && x.1 == y.1 { std.Ordering.Equal } else { std.Ordering.Greater } }
+    move out
+}
+
+/// The corners of some faces, each once and in order.
+priv fn Net.ring(n: Net, faces: [u32], mut out: Vec<u32>) {
+    out.clear()
+    for f in faces { for k in 0..3u64 { out.push(n.corners[3 * f.to_u64() + k]) } }
+    // Short lists: putting each in its place is quickest.
+    for i in 1..out.len() {
+        let x = out[i]
+        let j = i
+        while j > 0 && out[j - 1] > x { out[j] = out[j - 1]; j -= 1 }
+        out[j] = x
+    }
+    out.dedup()
+}
+
+priv fn offer(mut heap: Vec<Move>, n: Net, q: [Planes], stamp: [u32], a: u32, b: u32) {
+    let sum = q[a.to_u64()]
+    sum.add(q[b.to_u64()])
+    let there = sum.at(n.points[b.to_u64()])
+    let here = sum.at(n.points[a.to_u64()])
+    let m = if there <= here { Move { cost: there, from: a, to: b, stamp: 0, other: 0 } } else { Move { cost: here, from: b, to: a, stamp: 0, other: 0 } }
+    m.stamp = stamp[m.from.to_u64()]
+    m.other = stamp[m.to.to_u64()]
+    put_move(mut heap, m)
+}
+
+/// Takes edges away until `target` triangles are left, or none can go.
+priv fn Net.shrink(mut n: Net, target: u64) {
+    let faces = n.around()
+    let q: Vec<Planes> = Vec.filled(n.points.len(), Planes { q: [0.0; 10] })
+    for f in 0..n.count() {
+        let c = n.cross(f)
+        let p = plane(c.normalize_or_zero(), n.points[n.corners[3 * f].to_u64()], 0.5 * c.length())
+        for k in 0..3u64 { q[n.corners[3 * f + k].to_u64()].add(p) }
+    }
+    let edges = n.edges()
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j].0 == edges[i].0 { j += 1 }
+        if j - i != 2 || n.cross(edges[i].1.to_u64()).normalize_or_zero().dot(n.cross(edges[i + 1].1.to_u64()).normalize_or_zero()) < CREASE {
+            let a = edges[i].0 >> 32
+            let b = edges[i].0 & 4294967295
+            let e = n.points[b].sub(n.points[a])
+            for k in i..j {
+                let p = plane(e.cross(n.cross(edges[k].1.to_u64())).normalize_or_zero(), n.points[a], HOLD * e.length_sq())
+                q[a].add(p)
+                q[b].add(p)
+            }
+        }
+        i = j
+    }
+    let stamp: Vec<u32> = Vec.filled(n.points.len(), 0u32)
+    let gone: Vec<bool> = Vec.filled(n.points.len(), false)
+    let dead: Vec<bool> = Vec.filled(n.count(), false)
+    let heap: Vec<Move> = Vec.with_capacity(edges.len())
+    for k in 0..edges.len() { if k == 0 || edges[k].0 != edges[k - 1].0 { offer(mut heap, n, q, stamp, (edges[k].0 >> 32).to_u32(), (edges[k].0 & 4294967295).to_u32()) } }
+    let alive = n.count()
+    let ra: Vec<u32> = []
+    let rb: Vec<u32> = []
+    let shared: Vec<u32> = []
+    while alive > target {
+        let .Some(c) = take_move(mut heap) else { break }
+        let from = c.from.to_u64()
+        let to = c.to.to_u64()
+        if gone[from] || gone[to] || c.stamp != stamp[from] || c.other != stamp[to] { continue }
+        // The faces at the edge have to be the only ones that both corners touch.
+        shared.clear()
+        for f in faces[from] { if n.has(f, c.to) { shared.push(f) } }
+        if shared.len() == 0 || shared.len() > 2 { continue }
+        n.ring(faces[from], mut ra)
+        n.ring(faces[to], mut rb)
+        let common: u64 = 0
+        let y: u64 = 0
+        for v in ra {
+            while y < rb.len() && rb[y] < v { y += 1 }
+            if y < rb.len() && rb[y] == v && v != c.from && v != c.to { common += 1 }
+        }
+        if common != shared.len() { continue }
+        let goal = n.points[to]
+        let turned = false
+        for f in faces[from] {
+            if n.has(f, c.to) { continue }
+            let k = 3 * f.to_u64()
+            let p = [n.points[n.corners[k].to_u64()], n.points[n.corners[k + 1].to_u64()], n.points[n.corners[k + 2].to_u64()]]
+            let was = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize_or_zero()
+            for j in 0..3u64 { if n.corners[k + j] == c.from { p[j] = goal } }
+            let now = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+            if now.length_sq() < 1e-18 || was.dot(now.normalize_or_zero()) < LEAST_TURN { turned = true; break }
+        }
+        if turned { continue }
+        let mine = std.mem.replace(mut faces[from], [])
+        for f in mine {
+            if n.has(f, c.to) { dead[f.to_u64()] = true; alive -= 1; continue }
+            for j in 0..3u64 { if n.corners[3 * f.to_u64() + j] == c.from { n.corners[3 * f.to_u64() + j] = c.to } }
+            faces[to].push(f)
+        }
+        gone[from] = true
+        stamp[to] += 1
+        q[to].add(q[from])
+        n.ring(faces[to], mut ra)
+        for v in ra { faces[v.to_u64()].retain { f => !dead[f.to_u64()] } }
+        for v in rb { if !gone[v.to_u64()] { faces[v.to_u64()].retain { f => !dead[f.to_u64()] } } }
+        n.ring(faces[to], mut ra)
+        for v in ra { if v != c.to { offer(mut heap, n, q, stamp, c.to, v) } }
+    }
+    let kept: Vec<u32> = Vec.with_capacity(3 * alive)
+    for f in 0..dead.len() { if !dead[f] { for k in 0..3u64 { kept.push(n.corners[3 * f + k]) } } }
+    n.corners = move kept
+}
+
+/// The mesh with a direction for each corner: the mean of the faces around it that are nearly level with its own.
+priv fn Net.shaded(n: Net) -> Mesh {
+    let out = Mesh {}
+    let faces = n.around()
+    let cross: Vec<math.DVec3> = [n.cross(f) for f in 0..n.count()]
+    let unit: Vec<math.DVec3> = [c.normalize_or_zero() for c in cross]
+    // The corners that are written already for each place.
+    let made: Vec<Vec<u32>> = Vec.with_capacity(n.points.len())
+    for p in n.points { made.push([]) }
+    for f in 0..n.count() {
+        for k in 0..3u64 {
+            let v = n.corners[3 * f + k].to_u64()
+            let sum = math.DVec3.ZERO
+            for g in faces[v] { if unit[g.to_u64()].dot(unit[f]) >= CREASE { sum = sum.add(cross[g.to_u64()]) } }
+            let dir = sum.normalize_or_zero()
+            if dir.length_sq() < 0.5 { dir = if unit[f].length_sq() < 0.5 { math.DVec3.Z } else { unit[f] } }
+            let id: u32 = 4294967295
+            for i in made[v] { if out.normals[i.to_u64()].dot(dir) > 0.99999999 { id = i } }
+            if id == 4294967295 {
+                id = out.points.len().to_u32()
+                out.points.push(n.points[v])
+                out.normals.push(dir)
+                made[v].push(id)
+            }
+            out.corners.push(id)
+        }
+    }
+    move out
+}
+
+/// The mesh with at most `triangles` triangles, as far as its shape allows it. Below 12, the triangles of a
+/// box, nothing is taken away: a small piece must not vanish from the coarse levels.
+pub fn reduce_mesh(mesh: Mesh, triangles: u64) -> Mesh {
+    let goal = if triangles > 12 { triangles } else { 12 }
+    if mesh.triangle_count() <= goal { return mesh.clone() }
+    let n = weld(mesh)
+    n.shrink(goal)
+    let out = n.shaded()
+    if out.triangle_count() == 0 { return mesh.clone() }
+    move out
+}
+
+/// The three levels of detail that LabSetup stores: all triangles, a quarter and a twentieth.
+pub fn levels_of(parts: [(u64, Mesh)]) -> Vec<Vec<(u64, Mesh)>> {
+    let out: Vec<Vec<(u64, Mesh)>> = [[(p.0, p.1.clone()) for p in parts]]
+    for share in [4u64, 20] { out.push([(p.0, reduce_mesh(p.1, p.1.triangle_count() / share)) for p in parts]) }
+    move out
+}

@@ -1,0 +1,44 @@
+namespace lab_geom
+
+/// Cuts a simple polygon into triangles by ear clipping. Returns corner numbers, three per
+/// triangle, always counter-clockwise. A shape that is not simple gives fewer triangles.
+pub fn triangulate(points: [math.DVec2]) -> Vec<u32> {
+    let n = points.len()
+    let left: Vec<u64> = [i for i in 0..n]
+    if signed_area(points) < 0.0 { left.reverse() }
+    let out: Vec<u32> = []
+    let stuck: u64 = 0
+    let i: u64 = 0
+    while left.len() > 3 && stuck < left.len() {
+        let m = left.len()
+        i = i % m
+        let a = left[(i + m - 1) % m]
+        let b = left[i]
+        let c = left[(i + 1) % m]
+        if is_ear(points, left, a, b, c) {
+            out.push(a.to_u32())
+            out.push(b.to_u32())
+            out.push(c.to_u32())
+            let _ = try left.remove(i)
+            stuck = 0
+        } else {
+            i += 1
+            stuck += 1
+        }
+    }
+    if left.len() == 3 { for k in left { out.push(k.to_u32()) } }
+    move out
+}
+
+priv fn is_ear(points: [math.DVec2], left: [u64], a: u64, b: u64, c: u64) -> bool {
+    let pa = points[a]
+    let pb = points[b]
+    let pc = points[c]
+    if orient(pa, pb, pc) <= 0.0 { return false }
+    for k in left {
+        if k == a || k == b || k == c { continue }
+        let p = points[k]
+        if orient(pa, pb, p) >= 0.0 && orient(pb, pc, p) >= 0.0 && orient(pc, pa, p) >= 0.0 { return false }
+    }
+    true
+}

@@ -1,0 +1,183 @@
+namespace lab_core
+
+@derive(Copy, Eq)
+pub enum GridStandard { Metric, Imperial, Custom }
+
+/// Which ready-made grid this is.
+pub fn HoleGrid.standard(g: HoleGrid) -> GridStandard {
+    if g.is_like(HoleGrid.metric()) { .Metric } else if g.is_like(HoleGrid.imperial()) { .Imperial } else { .Custom }
+}
+
+priv fn HoleGrid.is_like(a: HoleGrid, b: HoleGrid) -> bool {
+    (a.pitch.x - b.pitch.x).abs() <= 1e-9 && (a.pitch.y - b.pitch.y).abs() <= 1e-9 && a.thread == b.thread
+        && (a.margin - b.margin).abs() <= 1e-9 && a.origin == .Auto
+}
+
+/// A ready-made table or breadboard.
+pub struct Preset {
+    id: str
+    label: str
+    /// A maker's part number where one is known, or what it is.
+    hint: str
+    kind: PlatformKind
+    surface: Surface
+    size: math.DVec2
+    thickness: f64
+    grid: GridStandard
+    legs: bool = false
+}
+
+priv fn preset_size(w: f64, d: f64, grid: GridStandard) -> math.DVec2 { math.DVec2.new(w, d).scale(if grid == .Imperial { INCH } else { 1.0 }) }
+
+priv fn table_preset(id: str, label: str, w: f64, d: f64, thickness: f64, grid: GridStandard) -> Preset {
+    Preset { id: id.clone(), label: label.clone(), hint: "Nexus-class optical table", kind: .OpticalTable, surface: .Stainless, size: preset_size(w, d, grid), thickness, grid, legs: true }
+}
+
+priv fn board_preset(id: str, label: str, hint: str, w: f64, d: f64, grid: GridStandard) -> Preset {
+    Preset { id: id.clone(), label: label.clone(), hint: hint.clone(), kind: .Breadboard, surface: .BlackAnodized, size: preset_size(w, d, grid), thickness: 12.7, grid }
+}
+
+priv fn steel_preset(id: str, label: str, w: f64, d: f64, grid: GridStandard) -> Preset {
+    let thickness = if grid == .Imperial { 61.0 } else { 60.0 }
+    Preset { id: id.clone(), label: label.clone(), hint: "Steel honeycomb breadboard", kind: .Breadboard, surface: .Stainless, size: preset_size(w, d, grid), thickness, grid }
+}
+
+pub fn presets() -> Vec<Preset> {
+    [
+        table_preset("table-m-1200x900", "1200 × 900 mm", 1200.0, 900.0, 210.0, .Metric),
+        table_preset("table-m-1500x1200", "1500 × 1200 mm", 1500.0, 1200.0, 210.0, .Metric),
+        table_preset("table-m-1800x1200", "1800 × 1200 mm", 1800.0, 1200.0, 210.0, .Metric),
+        table_preset("table-m-2400x1200", "2400 × 1200 mm", 2400.0, 1200.0, 310.0, .Metric),
+        table_preset("table-m-2400x1500", "2400 × 1500 mm", 2400.0, 1500.0, 310.0, .Metric),
+        table_preset("table-m-3000x1500", "3000 × 1500 mm", 3000.0, 1500.0, 310.0, .Metric),
+        table_preset("table-m-3600x1500", "3600 × 1500 mm", 3600.0, 1500.0, 310.0, .Metric),
+        table_preset("table-i-48x36", "48 × 36 in", 48.0, 36.0, 210.0, .Imperial),
+        table_preset("table-i-60x48", "60 × 48 in", 60.0, 48.0, 210.0, .Imperial),
+        table_preset("table-i-72x48", "72 × 48 in", 72.0, 48.0, 210.0, .Imperial),
+        table_preset("table-i-96x48", "96 × 48 in", 96.0, 48.0, 310.0, .Imperial),
+        table_preset("table-i-96x60", "96 × 60 in", 96.0, 60.0, 310.0, .Imperial),
+        table_preset("table-i-120x60", "120 × 60 in", 120.0, 60.0, 310.0, .Imperial),
+        table_preset("table-i-144x60", "144 × 60 in", 144.0, 60.0, 310.0, .Imperial),
+        board_preset("bb-m-150x150", "150 × 150 mm", "Thorlabs MB1515/M", 150.0, 150.0, .Metric),
+        board_preset("bb-m-300x300", "300 × 300 mm", "Thorlabs MB3030/M", 300.0, 300.0, .Metric),
+        board_preset("bb-m-450x300", "450 × 300 mm", "Thorlabs MB3045/M", 450.0, 300.0, .Metric),
+        board_preset("bb-m-450x450", "450 × 450 mm", "Thorlabs MB4545/M", 450.0, 450.0, .Metric),
+        board_preset("bb-m-600x450", "600 × 450 mm", "Thorlabs MB4560/M", 600.0, 450.0, .Metric),
+        board_preset("bb-m-600x600", "600 × 600 mm", "Thorlabs MB6060/M", 600.0, 600.0, .Metric),
+        board_preset("bb-m-900x600", "900 × 600 mm", "Thorlabs MB6090/M", 900.0, 600.0, .Metric),
+        board_preset("bb-i-6x6", "6 × 6 in", "Thorlabs MB6", 6.0, 6.0, .Imperial),
+        board_preset("bb-i-12x6", "12 × 6 in", "", 12.0, 6.0, .Imperial),
+        board_preset("bb-i-12x12", "12 × 12 in", "Thorlabs MB12", 12.0, 12.0, .Imperial),
+        board_preset("bb-i-18x12", "18 × 12 in", "Thorlabs MB1218", 18.0, 12.0, .Imperial),
+        board_preset("bb-i-24x18", "24 × 18 in", "Thorlabs MB1824", 24.0, 18.0, .Imperial),
+        board_preset("bb-i-24x24", "24 × 24 in", "Thorlabs MB2424", 24.0, 24.0, .Imperial),
+        board_preset("bb-i-36x24", "36 × 24 in", "Thorlabs MB2436", 36.0, 24.0, .Imperial),
+        steel_preset("bbs-m-600x450", "600 × 450 mm", 600.0, 450.0, .Metric),
+        steel_preset("bbs-m-900x600", "900 × 600 mm", 900.0, 600.0, .Metric),
+        steel_preset("bbs-m-1200x900", "1200 × 900 mm", 1200.0, 900.0, .Metric),
+        steel_preset("bbs-i-24x18", "24 × 18 in", 24.0, 18.0, .Imperial),
+        steel_preset("bbs-i-36x24", "36 × 24 in", 36.0, 24.0, .Imperial),
+        steel_preset("bbs-i-48x36", "48 × 36 in", 48.0, 36.0, .Imperial),
+        Preset { id: "custom", label: "Custom", hint: "Edit the corners in the inspector", kind: .Custom, surface: .Stainless, size: math.DVec2.new(900.0, 600.0), thickness: 60.0, grid: .Metric },
+    ]
+}
+
+pub fn preset(id: str) -> Option<Preset> {
+    for p in move presets() { if p.id == id { return .Some(move p) } }
+    .None
+}
+
+priv fn Preset.outline(p: Preset) -> Outline {
+    let box: Outline = .Rectangle { size: p.size }
+    if p.kind == .Custom { .Polygon { corners: box.corners() } } else { move box }
+}
+
+priv fn Preset.support(p: Preset) -> Support { if p.legs { .Legs { size: 120.0, inset: 150.0 } } else { .Fixed } }
+priv fn Preset.hole_grid(p: Preset) -> HoleGrid { if p.grid == .Imperial { HoleGrid.imperial() } else { HoleGrid.metric() } }
+
+/// The platform's footprint in the room, from `origin` with turn `turn`.
+priv fn footprint(p: Platform, origin: math.DVec2, turn: f64) -> (math.DVec2, math.DVec2) {
+    lab_geom.bounds([origin.add(rotate2(c, turn)) for c in p.outline.points()])
+}
+
+pub fn Document.platform_footprint(d: Document, p: Platform) -> (math.DVec2, math.DVec2) {
+    if d.platform_pose(p.id) is .Some(pose) { return footprint(p, math.DVec2.new(pose.0.x, pose.0.y), pose.1) }
+    footprint(p, p.position, p.rotation_z)
+}
+
+/// Where a new platform goes: the middle of the room when that is 100 mm clear of the others,
+/// otherwise 100 mm to the right of the right-most one.
+pub fn free_position(d: Document, p: Platform) -> math.DVec2 {
+    let room = lab_geom.bounds(d.room.outline)
+    let centre = room.0.add(room.1).scale(0.5)
+    if !centre.x.is_finite() || !centre.y.is_finite() { centre = math.DVec2.ZERO }
+    let here = footprint(p, centre, p.rotation_z)
+    let clear = true
+    let right = -std.f64.INFINITY
+    for q in d.platforms {
+        let there = d.platform_footprint(q)
+        let dx = (there.0.x - here.1.x).max(here.0.x - there.1.x).max(0.0)
+        let dy = (there.0.y - here.1.y).max(here.0.y - there.1.y).max(0.0)
+        if math.DVec2.new(dx, dy).length() < 100.0 { clear = false }
+        right = right.max(there.1.x)
+    }
+    if clear { centre } else { math.DVec2.new(right + 100.0 - p.outline.bounds().0.x, 0.0) }
+}
+
+/// A new platform from a preset. A breadboard goes on top of the platform `on` when there is one.
+pub fn platform_from_preset(d: Document, preset: Preset, id: u64, on: Option<u64>) -> Platform {
+    let table = preset.kind == .OpticalTable
+    let p = Platform {
+        id, name: next_platform_name(d, preset.kind), kind: preset.kind, surface: preset.surface, outline: preset.outline(),
+        thickness: preset.thickness, top_height: if table { 800.0 } else { preset.thickness }, hole_grid: .Some(preset.hole_grid()), support: preset.support(),
+    }
+    if !table && on is .Some(base_id) && d.platform(base_id) is .Some(base) {
+        p.position = base.position
+        p.rotation_z = base.rotation_z
+        p.top_height = base.top_height + p.thickness
+    } else {
+        p.position = free_position(d, p)
+    }
+    move p
+}
+
+/// The platform changed into a preset; name, place and hole-free areas stay.
+pub fn apply_preset(p: Platform, preset: Preset) -> Platform {
+    let grid = preset.hole_grid()
+    if p.hole_grid is .Some(old) { grid.exclusions = old.exclusions.clone() }
+    let out = p.clone()
+    out.kind = preset.kind
+    out.surface = preset.surface
+    out.outline = preset.outline()
+    out.thickness = preset.thickness
+    out.hole_grid = .Some(move grid)
+    out.support = preset.support()
+    move out
+}
+
+/// The first unused name: Table A, Table B, ...; Breadboard 1, ...; Platform 1, ...
+pub fn next_platform_name(d: Document, kind: PlatformKind) -> str {
+    let k: u64 = 0
+    loop {
+        let name = match kind {
+            .OpticalTable => "Table ${letters(k)}"
+            .Breadboard => "Breadboard ${k + 1}"
+            .Custom => "Platform ${k + 1}"
+        }
+        if !d.platforms.any({ p => p.name.trim() == name }) { return move name }
+        k += 1
+    }
+}
+
+/// File > New: no room walls and one 1200 x 900 mm table.
+pub fn default_document() -> Document {
+    let d = Document.new("Untitled")
+    d.room.walls = false
+    if preset("table-m-1200x900") is .Some(p) {
+        let id = d.allocate_id()
+        let table = platform_from_preset(d, p, id, .None)
+        table.position = math.DVec2.ZERO
+        d.platforms.push(move table)
+    }
+    move d
+}

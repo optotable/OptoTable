@@ -1,0 +1,105 @@
+/// Faces and axes of parts under the pointer, for constraints, and the signs that show them.
+namespace lab_view
+
+/// How close a face or axis that was found at the import must be to the clicked surface: mm and radians.
+const SNAP_MM: f64 = 2.0
+const SNAP_ANGLE: f64 = 0.05235987755982988
+
+/// The surface under a point of the page: what it belongs to, and the point and its direction in the frame of
+/// that part, or of the top of that table.
+@derive(Copy)
+pub struct Touch { target: lab_core.SelectionTarget, point: math.DVec3, normal: math.DVec3 }
+
+/// Where a part or a table is in the room.
+pub fn target_pose(d: lab_core.Document, t: lab_core.SelectionTarget) -> Option<(math.DVec3, math.DQuat)> {
+    match t { .Node(id) => lab_mates.frame_of(d, .Node(id)), .Platform(id) => lab_mates.frame_of(d, .Platform(id)), .Room => .None }
+}
+
+/// The surface under a point of the page; walls and the floor do not count.
+pub fn pick_feature(s: Scene3, d: lab_core.Document, c: lab_render.Camera, size: lab_render.PageSize, at: math.DVec2) -> Option<Touch> {
+    let hit = lab_render.pick_face(s.view, c, size, at)
+    let .Some(i) = hit.0 else { return .None }
+    let f = s.view.faces[i]
+    let target: lab_core.SelectionTarget = if f.node != 0 { .Node(f.node.to_u64()) } else { .Platform(f.table.to_u64()) }
+    let .Some(pose) = target_pose(d, target) else { return .None }
+    let r = c.ray(at, size)
+    let back = pose.1.inverse()
+    let n = math.DVec3.new(f.flat.x.to_f64(), f.flat.y.to_f64(), f.flat.z.to_f64())
+    .Some(Touch { target, point: back.mul_vec3(r.0.add(r.1.scale(hit.1)).sub(pose.0)), normal: back.mul_vec3(n).normalize_or_zero() })
+}
+
+/// The nearest of the known faces and axes whose surface is at this point and looks the same way.
+pub fn near_feature(features: [lab_core.Feature], point: math.DVec3, normal: math.DVec3) -> Option<lab_core.Feature> {
+    let best = SNAP_MM
+    let found: Option<lab_core.Feature> = .None
+    for f in features {
+        let far: f64 = match f {
+            .Plane { origin, normal: n } => { let n = n.normalize_or_zero(); if n.dot(normal) < std.f64.cos(SNAP_ANGLE) { continue }; point.sub(origin).dot(n).abs() }
+            .Axis { origin, dir, radius, .. } => {
+                let d = dir.normalize_or_zero()
+                if d.dot(normal).abs() > std.f64.sin(SNAP_ANGLE) { continue }
+                let r = point.sub(origin)
+                (r.sub(d.scale(r.dot(d))).length() - radius).abs()
+            }
+        }
+        if far < best || far == best && found.is_none() { best = far; found = .Some(f.clone()) }
+    }
+    found
+}
+
+/// The feature of a table at a point of its top: the axis of the nearest hole, else the top itself.
+pub fn table_feature(d: lab_core.Document, table: u64, point: math.DVec3) -> Option<lab_core.Feature> {
+    let .Some(p) = d.platform(table) else { return .None }
+    let .Some(holes) = (try lab_core.compute_holes(p)).ok() else { return .None }
+    if lab_mates.snap(holes, point.truncate(), holes.thread_radius) is .Some(h) { return .Some(.Axis { origin: h.position.extend(0.0), dir: math.DVec3.Z, radius: holes.thread_radius, hole: true }) }
+    .Some(.Plane { origin: point.truncate().extend(0.0), normal: math.DVec3.Z })
+}
+
+/// The sign of a feature as lines in its own frame: a small square for a face or a circle for an axis, and
+/// 6 mm of its direction.
+pub fn feature_sign(f: lab_core.Feature) -> Vec<(math.DVec3, math.DVec3)> {
+    let at = lab_mates.line_of(f)
+    let n = if at.1 == math.DVec3.ZERO { math.DVec3.Z } else { at.1 }
+    let u = lab_mates.any_across(n)
+    let v = n.cross(u)
+    let ring: Vec<math.DVec3> = []
+    if f is .Plane { .. } {
+        for k in [(1.0f64, 1.0f64), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] { ring.push(at.0.add(u.scale(2.5 * k.0)).add(v.scale(2.5 * k.1))) }
+    } else {
+        for i in 0..24u64 { let t = std.f64.sin_cos(i.to_f64() * std.f64.PI / 12.0); ring.push(at.0.add(u.scale(3.0 * t.1)).add(v.scale(3.0 * t.0))) }
+    }
+    let out: Vec<(math.DVec3, math.DVec3)> = [(ring[i], ring[(i + 1) % ring.len()]) for i in 0..ring.len()]
+    out.push((at.0, at.0.add(n.scale(6.0))))
+    move out
+}
+
+/// An arrow as three lines; the head is drawn across `side`.
+priv fn arrow(mut out: Vec<(math.DVec3, math.DVec3)>, from: math.DVec3, to: math.DVec3, side: math.DVec3, head: f64) {
+    let way = to.sub(from).normalize_or_zero()
+    out.push((from, to))
+    for k in [1.0f64, -1.0] { out.push((to, to.sub(way.scale(head)).add(side.scale(k * head * 0.6)))) }
+}
+
+/// What the joint of a part leaves free, as lines in the room: an arrow for each slide and three quarters of a
+/// circle for each turn.
+pub fn free_signs(d: lab_core.Document, id: u64) -> Vec<(math.DVec3, math.DVec3)> {
+    let out: Vec<(math.DVec3, math.DVec3)> = []
+    let .Some(n) = d.node(id) else { return move out }
+    let .Joint { joint } = n.attach else { return move out }
+    let .Some(at) = lab_mates.joint_origin(d, n, joint) else { return move out }
+    for w in lab_mates.dofs(joint.kind) {
+        let axis = w.axis(at.1)
+        let u = lab_mates.any_across(axis)
+        if !w.turns() { arrow(mut out, at.0.sub(axis.scale(20.0)), at.0.add(axis.scale(20.0)), u, 5.0); continue }
+        let v = axis.cross(u)
+        let end = 1.5 * std.f64.PI
+        let last = at.0.add(u.scale(15.0))
+        for k in 1..25u64 {
+            let t = std.f64.sin_cos(end * k.to_f64() / 24.0)
+            let p = at.0.add(u.scale(15.0 * t.1)).add(v.scale(15.0 * t.0))
+            if k < 24 { out.push((last, p)) } else { arrow(mut out, last, p, p.sub(at.0).normalize_or_zero(), 4.0) }
+            last = p
+        }
+    }
+    move out
+}

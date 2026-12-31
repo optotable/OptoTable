@@ -1,0 +1,146 @@
+namespace lab_draw
+
+/// One line of the parts list.
+@derive(Eq)
+pub struct BomRow {
+    vendor: str
+    part_number: str
+    name: str
+    /// Names given by the user, sorted.
+    labels: str = ""
+    spec: str
+    quantity: u64 = 0
+    nodes: Vec<u64> = []
+    platforms: Vec<u64> = []
+    url: str = ""
+}
+
+/// The shortest text of a number, as LabSetup prints it: 50, 12.7.
+pub fn plain(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { move s }
+}
+
+/// A Thorlabs product page.
+pub fn thorlabs_page(number: str) -> str { "https://www.thorlabs.com/item/${number.replace("/", "_")}" }
+
+/// Parts that older projects name differently.
+priv fn legacy(id: str) -> str {
+    match id {
+        "generic:post-holder-40" => "thorlabs:PH40/M"
+        "generic:base-25x75" => "thorlabs:BA1/M"
+        "generic:kinematic-mount-1in" => "thorlabs:KM100/M"
+        "generic:half-wave-plate-1in" => "generic:hwp-1in"
+        "generic:lens-1in-f100" => "generic:lens-1in"
+        _ => ""
+    }
+}
+
+priv fn after_colon(id: str) -> str { if (try id.find(":")).ok() is .Some(i) { id[i + 1..].clone() } else { id.clone() } }
+
+/// `post-holder-40` becomes `Post holder 40`.
+priv fn readable(id: str) -> str {
+    let text = id.replace("-", " ").replace("_", " ")
+    if text == "" { return "" }
+    let c = std.text.decode_char(text, 0)
+    "${std.text.upper(text[0..c.len])}${text[c.len..]}"
+}
+
+priv fn platform_preset(p: lab_core.Platform) -> Option<lab_core.Preset> {
+    let .Rectangle { size } = p.outline else { return .None }
+    let .Some(grid) = p.hole_grid else { return .None }
+    let standard = grid.standard()
+    for pr in move lab_core.presets() {
+        if pr.id == "custom" || pr.kind != p.kind || pr.surface != p.surface || pr.grid != standard || (pr.thickness - p.thickness).abs() > 0.5 { continue }
+        let straight = (pr.size.x - size.x).abs() <= 0.5 && (pr.size.y - size.y).abs() <= 0.5
+        let turned = (pr.size.x - size.y).abs() <= 0.5 && (pr.size.y - size.x).abs() <= 0.5
+        if straight || turned { return .Some(move pr) }
+    }
+    .None
+}
+
+priv fn row_order(a: BomRow, b: BomRow) -> Ordering {
+    let v = a.vendor.cmp(b.vendor)
+    if v != .Equal { return v }
+    let n = a.part_number.cmp(b.part_number)
+    if n != .Equal { n } else { a.spec.cmp(b.spec) }
+}
+
+priv fn add_row(mut rows: Vec<BomRow>, mut labels: Vec<Vec<str>>, move row: BomRow, label: str) -> u64 {
+    let i: u64 = 0
+    while i < rows.len() && !(rows[i].vendor == row.vendor && rows[i].part_number == row.part_number && rows[i].spec == row.spec) { i += 1 }
+    if i == rows.len() { labels.push([]) }
+    if label != "" && label != row.name { labels[i].push(label.clone()) }
+    if i == rows.len() { rows.push(move row) } else if rows[i].url == "" { rows[i].url = row.url.clone() }
+    rows[i].quantity += 1
+    i
+}
+
+/// The parts list: one row for each vendor, part number and setting, sorted. Beams are not parts.
+pub fn bom_rows(d: lab_core.Document, parts: lab_core.Parts) -> Vec<BomRow> {
+    let rows: Vec<BomRow> = []
+    let labels: Vec<Vec<str>> = []
+    for n in d.nodes {
+        let id = if parts.get(n.part).is_some() { n.part.clone() } else { legacy(n.part) }
+        let row = BomRow { vendor: "Generic", part_number: after_colon(n.part), name: readable(after_colon(n.part)), spec: "" }
+        if n.part == "beam" { continue }
+        if parts.get(id) is .Some(def) {
+            if def.category.starts_with("beam") { continue }
+            if def.vendor != "" { row.vendor = def.vendor.clone() }
+            row.part_number = if def.part_number == "" { after_colon(def.id) } else { def.part_number.clone() }
+            row.name = def.name.clone()
+            row.url = def.meta_text("url")
+            if row.url == "" && std.text.lower(row.vendor) == "thorlabs" && row.part_number != "" { row.url = thorlabs_page(row.part_number) }
+        }
+        let bits: Vec<str> = []
+        for p in n.params.items {
+            let v = match p.value { .Number(x) => plain(x), .Text(s) => s.clone(), .Flag(b) => if b { "true" } else { "false" } }
+            bits.push("${p.key}=$v")
+        }
+        row.spec = std.text.join(bits, "; ")
+        let i = add_row(mut rows, mut labels, move row, n.name)
+        rows[i].nodes.push(n.id)
+    }
+    for p in d.platforms {
+        let b = p.outline.bounds()
+        let size = "${plain(b.1.x - b.0.x)}×${plain(b.1.y - b.0.y)}"
+        let row = BomRow { vendor: "Generic", part_number: "", name: "${p.name} $size", spec: "$size×${plain(p.thickness)} mm" }
+        if platform_preset(p) is .Some(pr) {
+            if pr.hint.starts_with("Thorlabs ") {
+                row.vendor = "Thorlabs"
+                row.part_number = pr.hint[9..].clone()
+                row.url = thorlabs_page(row.part_number)
+            } else {
+                row.part_number = pr.id.clone()
+            }
+        }
+        let i = add_row(mut rows, mut labels, move row, "")
+        rows[i].platforms.push(p.id)
+    }
+    for i in 0..rows.len() {
+        labels[i].sort()
+        rows[i].labels = std.text.join(labels[i], ", ")
+    }
+    rows.sort_by { a, b => row_order(a, b) }
+    move rows
+}
+
+/// One CSV field. A field that a spreadsheet would run as a formula gets a `'` in front.
+pub fn csv_field(text: str) -> str {
+    let guarded = text.clone()
+    for c in ["=", "+", "-", "@", "\t", "\r"] { if text.starts_with(c) { guarded = "'$text" } }
+    if guarded.contains(",") || guarded.contains("\"") || guarded.contains("\n") || guarded.contains("\r") { "\"${guarded.replace("\"", "\"\"")}\"" } else { move guarded }
+}
+
+/// The parts list as CSV for a spreadsheet, byte for byte as LabSetup writes it.
+pub fn bom_csv(rows: [BomRow]) -> str {
+    let out = "\u{feff}Vendor,Part number,Name,Labels,Spec,Quantity\r\n"
+    for r in rows {
+        out.push("${csv_field(r.vendor)},${csv_field(r.part_number)},${csv_field(r.name)},${csv_field(r.labels)},${csv_field(r.spec)},${r.quantity}\r\n")
+    }
+    move out
+}
+
+/// The name under which the stock of this part is kept: vendor and part number, or the name of a part without number.
+pub fn BomRow.stock_key(r: BomRow) -> str { "${r.vendor}:${if r.part_number == "" { r.name } else { r.part_number }}" }

@@ -1,0 +1,240 @@
+/// The Library tab: the parts by group, search, and adding one with the pointer.
+namespace lab_app
+
+/// Group order and looks: the first word of the category, the title, a letter and its colour.
+const GROUPS: [(str, str, str, u32); 12] = [
+    ("posts", "Posts", "P", 0xBF5AF2FF), ("mounts", "Mounts", "M", 0x0A84FFFF), ("optics", "Optics", "O", 0x30D158FF), ("beam", "Beam", "B", 0xFFD60AFF)
+    ("stages", "Stages", "S", 0x5AC8FAFF), ("fiber", "Fiber", "F", 0x64D2FFFF), ("modulators", "Modulators", "A", 0x5E5CE6FF), ("detectors", "Detectors", "D", 0xFF9F0AFF)
+    ("crystals", "Crystals", "C", 0xAC8E68FF), ("lasers", "Lasers", "L", 0xFF375FFF), ("hardware", "Hardware", "H", 0xA0A0A5FF), ("room", "Room", "R", 0x8E8E93FF),
+]
+
+/// What the library shows: words, one group, one vendor, metric or inch parts, and the hidden ones too.
+pub struct Filter {
+    search: str = ""
+    builtin: bool = true
+    group: str = ""
+    vendor: Option<str> = .None
+    /// 0 all, 1 metric, 2 inch.
+    units: u64 = 0
+    hidden: bool = false
+}
+
+/// A title of a group, with the number of its parts in `detail`, or a part.
+pub struct LibraryRow { id: str, label: str, detail: str, letter: str, tint: u32, title: bool, open: bool = true, info: str = "", hidden: bool = false }
+
+/// The bundles stand in the library with this before their name.
+pub const BUNDLE: str = "bundle:"
+
+/// Whether a part is metric (1) or inch (2), by its tags, its number and then its threads; 0 when nothing says it.
+pub fn unit_system(d: lab_core.PartDef) -> u64 {
+    if d.tags.any({ t => std.text.lower(t) == "metric" }) { return 1 }
+    if d.tags.any({ t => std.text.lower(t) == "imperial" || std.text.lower(t) == "inch" }) { return 2 }
+    let n = d.part_number
+    if n.ends_with("/M") || n.ends_with("-M") || n.ends_with("_M") || n.contains("-M-") || n.contains("_M-") || n.contains("-M ") { return 1 }
+    // A Thorlabs number without a sign for metric means inch.
+    if std.text.lower(d.vendor) == "thorlabs" { return 2 }
+    for k in d.connectors { if k.kind is .Thread { spec, .. } {
+        if spec.len() > 1 && spec.byte(0) == 'M' && std.text.is_ascii_digit(spec.byte(1)) { return 1 }
+        if spec.contains("-") { return 2 }
+    } }
+    0
+}
+
+priv fn group_of(d: lab_core.PartDef) -> str { std.text.split(d.category, "/")[0].clone() }
+
+/// The parts that are left after every filter but that for the vendor.
+priv fn candidates(c: lab_catalog.Catalog, own: lab_catalog.Own, f: Filter) -> Vec<str> {
+    let list = own.shown()
+    let out: Vec<str> = []
+    for id in c.search(f.search, 100000) {
+        // The parts of a list were chosen, so the switch for the built-in ones does not count there.
+        if list is .Some(l) { if !l.contains(id) { continue } } else if !f.builtin && c.origin(id) == .Some(.BuiltIn) { continue }
+        if !f.hidden && own.hidden.contains(id) { continue }
+        let .Some(d) = c.get(id) else { continue }
+        if f.group != "" && group_of(d) != f.group { continue }
+        if f.units != 0 && unit_system(d) != f.units { continue }
+        out.push(id.clone())
+    }
+    move out
+}
+
+/// The vendors of the parts that can be shown; an empty one for parts without a vendor.
+pub fn vendors(c: lab_catalog.Catalog, own: lab_catalog.Own, f: Filter) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in candidates(c, own, f) { if c.get(id) is .Some(d) && !out.contains(d.vendor) { out.push(d.vendor.clone()) } }
+    out.sort()
+    move out
+}
+
+/// The rows of the library, and how many parts they are. A search opens every group.
+pub fn library_panel(c: lab_catalog.Catalog, own: lab_catalog.Own, f: Filter, folded: Vec<str>) -> (Vec<LibraryRow>, str) {
+    let ids = candidates(c, own, f)
+    if f.vendor is .Some(v) { ids = [i.clone() for i in ids if (if c.get(i) is .Some(d) { d.vendor == v } else { false })] }
+    let search = f.search.trim()
+    let out: Vec<LibraryRow> = []
+    let words = std.text.lower(search)
+    let bundles: Vec<LibraryRow> = [LibraryRow { id: "$BUNDLE${b.name}", label: if b.nodes.len() == 1 { "1 part" } else { "${b.nodes.len()} parts" }, detail: b.name.clone(), letter: "B", tint: 0xFF9500FF, title: false, info: "Bundle" } for b in own.bundles if std.text.lower(b.name).contains(words)]
+    if bundles.len() > 0 {
+        let open = search != "" || !folded.contains("bundles")
+        out.push(LibraryRow { id: "bundles", label: "Bundles", detail: "${bundles.len()}", letter: "B", tint: 0xFF9500FF, title: true, open })
+        if open { out.append_move(move bundles) }
+    }
+    // The known groups in their order, then the others by name.
+    let more: Vec<str> = []
+    for id in ids { if c.get(id) is .Some(d) { let g = group_of(d); if !GROUPS.any({ k => k.0 == g }) && !more.contains(g) { more.push(g) } } }
+    more.sort()
+    for i in 0..GROUPS.len() + more.len() {
+        let g: (str, str, str, u32) = if i < GROUPS.len() { GROUPS[i] } else { (more[i - GROUPS.len()].clone(), more[i - GROUPS.len()].clone(), "?", 0x8E8E93FF) }
+        let rows: Vec<LibraryRow> = []
+        for id in ids {
+            let .Some(d) = c.get(id) else { continue }
+            if group_of(d) != g.0 { continue }
+            let from = if c.origin(id) == .Some(.LabSetup) { " · from LabSetup" } else if c.origin(id) == .Some(.Project) { " · from this project" } else { "" }
+            rows.push(LibraryRow { id: id.clone(), label: d.name.clone(), detail: d.part_number.clone(), letter: g.2.clone(), tint: g.3, title: false, info: "${if d.vendor == "" { d.category.clone() } else { "${d.vendor} · ${d.category}" }}$from", hidden: own.hidden.contains(id) })
+        }
+        if rows.len() == 0 { continue }
+        let open = search != "" || !folded.contains(g.0)
+        out.push(LibraryRow { id: g.0.clone(), label: g.1.clone(), detail: "${rows.len()}", letter: g.2.clone(), tint: g.3, title: true, open })
+        if open { out.append_move(move rows) }
+    }
+    let total: u64 = 0
+    for d in c.parts.defs { if f.builtin || c.origin(d.id) != .Some(.BuiltIn) { total += 1 } }
+    (move out, if ids.len() >= total { "$total parts" } else { "${ids.len()} of $total parts" })
+}
+
+/// The rows that the library shows now, and their number in words.
+pub fn State.library_rows(s: State) -> (Vec<LibraryRow>, str) { library_panel(s.catalog, s.own, s.lib, s.folded) }
+
+/// The bundle that waits for its place.
+pub fn State.waiting_bundle(s: State) -> Option<view lab_catalog.Bundle> { if s.placing.starts_with(BUNDLE) { s.own.bundle(s.placing[BUNDLE.len()..]) } else { .None } }
+
+/// The part whose ghost follows the pointer: that of the library, or the first of a bundle.
+priv fn State.lead(s: State) -> str { if s.waiting_bundle() is .Some(b) { if b.nodes.len() > 0 { b.nodes[0].part.clone() } else { "" } } else { s.placing.clone() } }
+
+/// Begins to place a part or a bundle: its ghost follows the pointer until the next click, or until the button is let go.
+pub fn State.begin_place(mut s: State, part: str) {
+    if s.wizard.is_some() { return }
+    show(mut s, .Space)
+    set_tool(mut s, .Select)
+    s.placing = part.clone()
+    let id = s.lead()
+    let .Some(def) = s.parts.get(id) else { s.placing = ""; s.say("The library does not have this part."); return }
+    let name = if part.starts_with(BUNDLE) { part[BUNDLE.len()..].clone() } else { def.name.clone() }
+    s.ghost = .None
+    for p in s.pieces_of(part) { if p.def.geometry is .Mesh { asset } { let a = asset.clone(); s.want_mesh(a) } }
+    s.ghost_look = .Some(s.ghost_shape(part))
+    s.message = "Click where $name goes. Esc: not at all."
+}
+
+/// The ghost goes to a place of the window.
+pub fn State.move_ghost(mut s: State, x: f64, y: f64, free: bool) {
+    let p = s.size()
+    let was = s.ghost.clone()
+    s.ghost = if x < 0.0 || y < 0.0 || x > p.width || y > p.height { .None } else { lab_view.place_ghost(s.scene, s.project.doc, s.parts, s.lead(), s.camera, p, math.DVec2.new(x, y), free) }
+    if s.ghost != was { s.ghosts += 1 }
+}
+
+/// Adds the part or bundle where its ghost is, and selects it.
+pub fn State.place_here(mut s: State) {
+    let part = s.placing.clone()
+    let ghost = std.mem.replace(mut s.ghost, .None)
+    let set = if s.waiting_bundle() is .Some(b) { Option.Some(b.to_owned()) } else { Option<lab_catalog.Bundle>.None }
+    s.end_place()
+    let .Some(p) = ghost else { return }
+    if set is .Some(b) {
+        let .Some(made) = lab_catalog.bundle_command(s.project.doc, s.parts, b, p.parent, p.attach, p.position, p.rotation) else { s.trouble("No part of ${b.name} is in the library."); return }
+        let id = made.1
+        let gone = made.2
+        if s.edit_as(move made.0, "Add ${b.name}") { select(mut s, id); if gone > 0 { s.say("Added ${b.name}. ${some_parts(gone, "One part")} of it ${if gone == 1 { "is" } else { "are" }} not in the library.") } }
+        return
+    }
+    let .Some(made) = lab_view.place_command(s.project.doc, s.parts, part, p) else { return }
+    let id = made.1
+    let note = made.3.clone()
+    let label = made.2.clone()
+    if s.edit_as(move made.0, label) { select(mut s, id); if note != "" { s.say(note) } }
+}
+
+pub fn State.end_place(mut s: State) {
+    if s.placing == "" { return }
+    s.placing = ""
+    s.ghost = .None
+    s.ghost_look = .None
+    s.message = ""
+    s.ghosts += 1
+}
+
+/// Whether the library shows the parts that come with the program.
+pub fn set_show_builtin(mut s: State, on: bool) { s.lib.builtin = on; s.slid[0] = 0.0; show_tab(mut s, "library") }
+
+/// Ctrl+F goes to the search of the library window.
+pub fn library_field() -> ui.Id { ui.key("root").child("library layer").child("place").child("library").child("top").child("search") }
+
+/// The heights of the rows in the tab.
+priv fn row_heights(rows: [LibraryRow]) -> Vec<f32> { [if r.title { 28.0 } else { 34.0 } for r in rows] }
+
+pub fn library_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, h: f32) {
+    lab_widgets.search_box(mut v, "search", "Search library", s.lib.search, t, .Fixed(w), 28.0, false) { move x => .LibraryFilter(move x) }
+    v.on_key(.Escape, ui.Mods {}, .LibraryFilter(""))
+    v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+    let list = s.library_rows()
+    lab_widgets.ink_text(mut v, "count", if s.own.active == "" { list.1.clone() } else { "${s.own.active} · ${list.1}" }, 11.0, lab_widgets.REGULAR, t.faint)
+    v.spacer("gap 2", .Fixed(1.0), .Fixed(6.0))
+    if list.0.len() == 0 { lab_widgets.wrapped(mut v, "none", if s.lib.builtin { "No part fits this search." } else { "The built-in parts are hidden. Insert > Show Built-in Demo Parts shows them." }, w - 8.0, t.faint); return }
+    lab_widgets.long_list(mut v, "rows", t, w, h, row_heights(list.0), s.slid[0], { y => .Slid(0, y) }) { mut v, i => library_row(s, mut v, t, list.0[i], w) }
+}
+
+/// The small picture of a part or bundle, or its letter while there is none.
+pub fn small_picture(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, r: LibraryRow, w: f32, h: f32, size: f32) {
+    if s.picture_of(r.id) is .Some(pic) { v.row("letter", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => v.image("picture", ui.Size { w: w.min(h), h: w.min(h) }, pic) }; return }
+    let c = lab_widgets.paint(r.tint)
+    v.row("letter", ui.Box { style: v.style(ui.Style { bg: .Some(c.with_alpha(0.22)), radius: 6.0 }), w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", r.letter, size, lab_widgets.SEMIBOLD, c) }
+}
+
+/// Lets a part be clicked, dragged into the picture, or right-clicked for its menu.
+pub fn carry_out(s: State, mut v: ui.View<Msg>, r: LibraryRow) {
+    v.describe_label("Add ${if r.info == "Bundle" { r.detail } else { r.label }}")
+    let id = r.id.clone()
+    v.on_click(.Take(id.clone()))
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button, clicks: _ } && button == .Right { .Send(.Lib(.Menu(id.clone(), e.x + e.rect.x, e.y + e.rect.y))) } else { .Pass } }
+    let at = s.picture_place()
+    let begun = s.placing == r.id
+    v.on_drag { ev =>
+        let x = (ev.x - at.0).to_f64()
+        let y = (ev.y - at.1).to_f64()
+        match ev.kind {
+            .Move => if begun { .Some(.Aim { x, y, mods: ui.Mods {} }) } else if ev.dx.abs() + ev.dy.abs() > 4.0 { .Some(.Drag(id.clone())) } else { .None }
+            // The toolkit gives no click after a drag, so a press without a move counts as one.
+            .End => if begun && ev.dx.abs() + ev.dy.abs() > 4.0 { .Some(.DropPart { x, y }) } else { .Some(.Take(id.clone())) }
+            .Cancel => .Some(.Back)
+            _ => .None
+        }
+    }
+}
+
+priv fn library_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, r: LibraryRow, w: f32) {
+    if r.title { group_row(mut v, t, r, w); return }
+    let on = s.placing == r.id
+    let st = v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 4.0 })
+    v.row("p ${r.id}", ui.Box { style: st, w: .Fixed(w), h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 18.0, right: 4.0 } }) { mut v =>
+        small_picture(s, mut v, t, r, 28.0, 28.0, 12.0)
+        let ink = if r.hidden { t.faint } else { t.text }
+        v.col("words", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            if r.detail != "" { lab_widgets.ink_text(mut v, "number", lab_widgets.cut(mut v, r.detail, lab_widgets.body(), w - 62.0), 13.0, lab_widgets.REGULAR, ink) }
+            lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, r.label, if r.detail == "" { lab_widgets.body() } else { lab_widgets.caption() }, w - 62.0), if r.detail == "" { 13.0 } else { 11.0 }, lab_widgets.REGULAR, if r.detail == "" { ink } else { t.faint })
+        }
+    }
+    carry_out(s, mut v, r)
+}
+
+/// The title of a group; a click opens or closes it.
+pub fn group_row(mut v: ui.View<Msg>, t: lab_widgets.Look, r: LibraryRow, w: f32) {
+    v.row("g ${r.id}", ui.Box { w: .Fixed(w), h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, right: 8.0 } }) { mut v =>
+        lab_widgets.icon(mut v, "sign", if r.open { "chevron-down" } else { "chevron-right" }, 12.0, t.faint)
+        lab_widgets.ink_text(mut v, "label", r.label, 11.0, lab_widgets.SEMIBOLD, t.soft)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.ink_text(mut v, "count", r.detail, 11.0, lab_widgets.REGULAR, t.faint)
+    }
+    v.describe_label("${r.label}, ${r.detail}")
+    v.on_click(.Fold(r.id.clone()))
+}

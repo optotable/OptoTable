@@ -1,0 +1,258 @@
+/// The window on Linux with X11. The toolkit does not know dropped files and has no crosshair. Two rules of X11 give
+/// both without a change in it: any program may set the pointer of a window, and a window can name another one that
+/// gets its messages about dropped files (`XdndProxy`). So a second connection to the X server does the work here.
+/// https://www.freedesktop.org/wiki/Specifications/XDND/
+namespace lab_frame
+
+pub extern service Xcb {
+    @target(os = "linux")
+    fn connect(name: u64, mut screen: i32) -> u64 = "xcb_connect"
+    @target(os = "linux")
+    fn trouble(c: u64) -> i32 = "xcb_connection_has_error"
+    @target(os = "linux")
+    fn leave(c: u64) = "xcb_disconnect"
+    @target(os = "linux")
+    fn fd(c: u64) -> i32 = "xcb_get_file_descriptor"
+    @target(os = "linux")
+    fn setup(c: u64) -> u64 = "xcb_get_setup"
+    @target(os = "linux")
+    fn roots(setup: u64) -> Screens = "xcb_setup_roots_iterator"
+    @target(os = "linux")
+    fn new_id(c: u64) -> u32 = "xcb_generate_id"
+    @target(os = "linux")
+    fn flush(c: u64) -> i32 = "xcb_flush"
+    @target(os = "linux")
+    fn window(c: u64, depth: u8, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, border: u16, class: u16, visual: u32, mask: u32, list: u64) -> u32 = "xcb_create_window"
+    @target(os = "linux")
+    fn atom(c: u64, only_old: u8, long: u16, @ptr name: [u8]) -> u32 = "xcb_intern_atom"
+    @target(os = "linux")
+    fn atom_reply(c: u64, cookie: u32, why: u64) -> u64 = "xcb_intern_atom_reply"
+    @target(os = "linux")
+    fn put(c: u64, mode: u8, window: u32, name: u32, kind: u32, bits: u8, count: u32, @ptr data: [u32]) -> u32 = "xcb_change_property"
+    @target(os = "linux")
+    fn get(c: u64, delete: u8, window: u32, name: u32, kind: u32, from: u32, words: u32) -> u32 = "xcb_get_property"
+    @target(os = "linux")
+    fn get_reply(c: u64, cookie: u32, why: u64) -> u64 = "xcb_get_property_reply"
+    @target(os = "linux")
+    fn value(reply: u64) -> u64 = "xcb_get_property_value"
+    @target(os = "linux")
+    fn value_len(reply: u64) -> i32 = "xcb_get_property_value_length"
+    @target(os = "linux")
+    fn tree(c: u64, window: u32) -> u32 = "xcb_query_tree"
+    @target(os = "linux")
+    fn tree_reply(c: u64, cookie: u32, why: u64) -> u64 = "xcb_query_tree_reply"
+    @target(os = "linux")
+    fn children(reply: u64) -> u64 = "xcb_query_tree_children"
+    @target(os = "linux")
+    fn children_len(reply: u64) -> i32 = "xcb_query_tree_children_length"
+    @target(os = "linux")
+    fn place(c: u64, from: u32, to: u32, x: i16, y: i16) -> u32 = "xcb_translate_coordinates"
+    @target(os = "linux")
+    fn place_reply(c: u64, cookie: u32, why: u64) -> u64 = "xcb_translate_coordinates_reply"
+    @target(os = "linux")
+    fn send(c: u64, spread: u8, window: u32, mask: u32, @ptr event: [u32]) -> u32 = "xcb_send_event"
+    @target(os = "linux")
+    fn convert(c: u64, window: u32, selection: u32, kind: u32, name: u32, time: u32) -> u32 = "xcb_convert_selection"
+    @target(os = "linux")
+    fn event(c: u64) -> u64 = "xcb_poll_for_event"
+    @target(os = "linux")
+    fn font(c: u64, id: u32, long: u16, @ptr name: [u8]) -> u32 = "xcb_open_font"
+    @target(os = "linux")
+    fn glyph(c: u64, id: u32, font: u32, mask_font: u32, glyph: u16, mask: u16, r: u16, g: u16, b: u16, back_r: u16, back_g: u16, back_b: u16) -> u32 = "xcb_create_glyph_cursor"
+    @target(os = "linux")
+    fn change(c: u64, window: u32, mask: u32, @ptr list: [u32]) -> u32 = "xcb_change_window_attributes"
+    @target(os = "linux")
+    fn copy(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    @target(os = "linux")
+    fn free(p: u64) = "free"
+    @target(os = "linux")
+    fn own_number() -> i32 = "getpid"
+    @target(os = "linux")
+    fn forget(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+/// The list of screens as the library gives it.
+@repr(C) @derive(Copy)
+pub struct Screens { at: u64, left: i32, index: i32 }
+
+/// Names that the X server knows by number.
+@derive(Copy)
+struct Names { aware: u32 = 0, proxy: u32 = 0, position: u32 = 0, status: u32 = 0, leave: u32 = 0, drop: u32 = 0, finished: u32 = 0, selection: u32 = 0, copy: u32 = 0, list: u32 = 0, pid: u32 = 0, own: u32 = 0 }
+
+pub struct X {
+    c: u64 = 0
+    fd: i32 = -1
+    root: u32 = 0
+    /// The window of the toolkit, once it is found, and ours that gets the messages.
+    window: u32 = 0
+    ear: u32 = 0
+    looked: u32 = 0
+    names: Names = Names {}
+    /// The crosshair and the four arrows.
+    cross: u32 = 0
+    arrows: u32 = 0
+    /// Who drags, where the pointer is on the screen, and what fell down where.
+    source: u32 = 0
+    root_at: [i32; 2] = [0; 2]
+    files: Vec<str> = []
+    at: [i32; 2] = [0; 2]
+}
+
+const ATOM: u32 = 4
+const CARDINAL: u32 = 6
+const WINDOW: u32 = 33
+const XDND_VERSION: u32 = 5
+/// Turns of the loop in which the window is looked for: it is there after the first ones.
+const LOOKS: u32 = 200
+/// A list of files is never longer than this many words of four bytes.
+const MOST_WORDS: u32 = 262144
+
+pub fn X.is_there(x: X) -> bool { x.c != 0 }
+
+pub fn X.connect() -> X needs { Xcb } {
+    let screen: i32 = 0
+    let c = Xcb.connect(0, mut screen)
+    if c == 0 || Xcb.trouble(c) != 0 { if c != 0 { Xcb.leave(c) }; return X {} }
+    let all = Xcb.roots(Xcb.setup(c))
+    if all.left < 1 { Xcb.leave(c); return X {} }
+    let x = X { c, fd: Xcb.fd(c), root: word_at(all.at, 0) }
+    x.names = Names {
+        aware: x.name("XdndAware"), proxy: x.name("XdndProxy"), position: x.name("XdndPosition"), status: x.name("XdndStatus"), leave: x.name("XdndLeave"), drop: x.name("XdndDrop"), finished: x.name("XdndFinished")
+        selection: x.name("XdndSelection"), copy: x.name("XdndActionCopy"), list: x.name("text/uri-list"), pid: x.name("_NET_WM_PID"), own: x.name("LABSETUP_DROP")
+    }
+    move x
+}
+
+priv fn X.name(x: X, text: str) -> u32 needs { Xcb } {
+    let r = Xcb.atom_reply(x.c, Xcb.atom(x.c, 0, text.len().to_u16(), std.bytes.of_str(text)), 0)
+    if r == 0 { return 0 }
+    let n = word_at(r, 8)
+    Xcb.free(r)
+    n
+}
+
+/// Four bytes at an address that the library gave.
+priv fn word_at(p: u64, from: u64) -> u32 needs { Xcb } {
+    let b: [u8; 4] = [0; 4]
+    let _ = Xcb.copy(mut b, p + from, 4)
+    word(b, 0)
+}
+fn word(b: [u8], i: u64) -> u32 { b[i].to_u32() + b[i + 1].to_u32() * 256 + b[i + 2].to_u32() * 65536 + b[i + 3].to_u32() * 16777216 }
+/// Half a word with its sign.
+fn half(b: [u8], i: u64) -> i32 { let n = (b[i].to_u32() + b[i + 1].to_u32() * 256).to_i32(); if n > 32767 { n - 65536 } else { n } }
+
+/// The bytes of a property, or nothing.
+priv fn X.property(x: X, window: u32, name: u32, kind: u32, words: u32, delete: bool) -> Vec<u8> needs { Xcb } {
+    let r = Xcb.get_reply(x.c, Xcb.get(x.c, if delete { 1 } else { 0 }, window, name, kind, 0, words), 0)
+    if r == 0 { return [] }
+    let n = Xcb.value_len(r)
+    let out: Vec<u8> = Vec.filled(if n > 0 { n.to_u64() } else { 0 }, 0u8)
+    if n > 0 { let _ = Xcb.copy(mut out, Xcb.value(r), n.to_u64()) }
+    Xcb.free(r)
+    move out
+}
+
+/// The window of this program under another one. The toolkit writes the number of the process on it.
+priv fn X.find(x: X, under: u32, deep: u32) -> u32 needs { Xcb } {
+    let r = Xcb.tree_reply(x.c, Xcb.tree(x.c, under), 0)
+    if r == 0 { return 0 }
+    let n = Xcb.children_len(r)
+    let raw: Vec<u8> = Vec.filled(if n > 0 { n.to_u64() * 4 } else { 0 }, 0u8)
+    if n > 0 { let bytes = raw.len(); let _ = Xcb.copy(mut raw, Xcb.children(r), bytes) }
+    Xcb.free(r)
+    let me = Xcb.own_number().to_u32()
+    for i in 0..raw.len() / 4 {
+        let w = word(raw, 4 * i)
+        let pid = x.property(w, x.names.pid, CARDINAL, 1, false)
+        if pid.len() == 4 && word(pid, 0) == me && w != x.ear { return w }
+        // A window manager puts the window into a frame of its own.
+        if deep > 0 { let inner = x.find(w, deep - 1); if inner != 0 { return inner } }
+    }
+    0
+}
+
+/// Looks for the window at the start, and then does what other programs ask about dropped files.
+fn X.tend(mut x: X) needs { Xcb } {
+    if x.c == 0 { return }
+    if x.window == 0 {
+        if x.looked >= LOOKS { return }
+        x.looked += 1
+        x.window = x.find(x.root, 2)
+        if x.window == 0 { return }
+        x.ear = Xcb.new_id(x.c)
+        // Never shown; it only has to be there.
+        let _ = Xcb.window(x.c, 0, x.ear, x.root, -10, -10, 1, 1, 0, 2, 0, 0, 0)
+        let _ = Xcb.put(x.c, 0, x.ear, x.names.proxy, WINDOW, 32, 1, [x.ear])
+        let _ = Xcb.put(x.c, 0, x.ear, x.names.aware, ATOM, 32, 1, [XDND_VERSION])
+        let _ = Xcb.put(x.c, 0, x.window, x.names.aware, ATOM, 32, 1, [XDND_VERSION])
+        let _ = Xcb.put(x.c, 0, x.window, x.names.proxy, WINDOW, 32, 1, [x.ear])
+        let font = Xcb.new_id(x.c)
+        let _ = Xcb.font(x.c, font, 6, std.bytes.of_str("cursor"))
+        x.cross = x.shape(font, 34)
+        x.arrows = x.shape(font, 52)
+        let _ = Xcb.flush(x.c)
+    }
+    while x.c != 0 {
+        let e = Xcb.event(x.c)
+        if e == 0 { break }
+        let b: [u8; 32] = [0; 32]
+        let _ = Xcb.copy(mut b, e, 32)
+        Xcb.free(e)
+        x.hear(b)
+    }
+    // The X server went away: the toolkit says so itself.
+    if Xcb.trouble(x.c) != 0 { Xcb.leave(x.c); x.c = 0; x.fd = -1 }
+}
+
+priv fn X.shape(x: X, font: u32, glyph: u16) -> u32 needs { Xcb } {
+    let id = Xcb.new_id(x.c)
+    let _ = Xcb.glyph(x.c, id, font, font, glyph, glyph + 1, 0, 0, 0, 65535, 65535, 65535)
+    id
+}
+
+fn X.point(x: X, p: Pointer) needs { Xcb } {
+    if x.c == 0 || x.window == 0 { return }
+    let _ = Xcb.change(x.c, x.window, 16384, [match p { .Usual => 0, .Cross => x.cross, .Move => x.arrows }])
+    let _ = Xcb.flush(x.c)
+}
+
+/// Answers the program that drags.
+priv fn X.tell(x: X, what: u32, a: u32, action: u32) needs { Xcb } {
+    // An event of 32 bytes: its kind and format, the window it is for, what it says, and five numbers.
+    let _ = Xcb.send(x.c, 0, x.source, 0, [33 + 32 * 256, x.source, what, x.window, a, if what == x.names.finished { action } else { 0 }, 0, if what == x.names.finished { 0 } else { action }])
+    let _ = Xcb.flush(x.c)
+}
+
+/// One event of the X server.
+priv fn X.hear(mut x: X, b: [u8]) needs { Xcb } {
+    let kind = b[0] & 127
+    if kind == 33 {
+        let what = word(b, 8)
+        let from = word(b, 12)
+        if what == x.names.position {
+            x.source = from
+            x.root_at = [half(b, 22), half(b, 20)]
+            x.tell(x.names.status, 3, x.names.copy)
+        } else if what == x.names.leave { x.source = 0 } else if what == x.names.drop {
+            x.source = from
+            let _ = Xcb.convert(x.c, x.ear, x.names.selection, x.names.list, x.names.own, word(b, 20))
+            let _ = Xcb.flush(x.c)
+        }
+        return
+    }
+    if kind != 31 || word(b, 8) != x.ear || word(b, 12) != x.names.selection || x.source == 0 { return }
+    let raw = if word(b, 20) == 0 { [] } else { x.property(x.ear, x.names.own, x.names.list, MOST_WORDS, true) }
+    let got = files_of(std.text.from_utf8_lossy(raw))
+    x.tell(x.names.finished, if got.len() > 0 { 1 } else { 0 }, if got.len() > 0 { x.names.copy } else { 0 })
+    x.source = 0
+    if got.len() == 0 { return }
+    x.at = x.root_at
+    let r = Xcb.place_reply(x.c, Xcb.place(x.c, x.root, x.window, x.root_at[0].to_i16(), x.root_at[1].to_i16()), 0)
+    if r != 0 {
+        let p: [u8; 16] = [0; 16]
+        let _ = Xcb.copy(mut p, r, 16)
+        Xcb.free(r)
+        x.at = [half(p, 12), half(p, 14)]
+    }
+    x.files = move got
+}

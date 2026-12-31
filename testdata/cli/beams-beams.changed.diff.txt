@@ -1,0 +1,37 @@
+Added (1):
+  20 L3, "new" (generic:lens-1in)
+Removed (1):
+  13 HWP2 (generic:hwp-1in)
+Moved (15):
+  2 Laser A: moved 33.94 mm, (-550.00, 0.00, 800.00) → (-519.89, -15.00, 795.50); turned 1.15°
+  3 HWP1: moved 32.00 mm, (-300.00, 0.00, 875.00) → (-269.94, -10.00, 870.50); turned 1.15°
+  4 PBS1: moved 31.41 mm, (-200.00, 0.00, 875.00) → (-169.96, -8.00, 870.50); turned 1.15°
+  5 QWP new: moved 31.03 mm, (-120.00, 0.00, 875.00) → (-89.98, -6.40, 870.50); turned 1.15°
+  6 BS1: moved 30.72 mm, (-40.00, 0.00, 875.00) → (-9.99, -4.80, 870.50); turned 1.15°
+  7 L1: moved 42.65 mm, (60.00, 0.00, 875.00) → (102.33, -2.55, 870.50); turned 1.15°
+  8 Coupler: moved 30.30 mm, (250.00, 0.00, 850.00) → (279.95, 1.00, 845.50); turned 1.15°
+  9 Fiber out: moved 34.30 mm, (300.00, -200.00, 850.00) → (333.94, -197.96, 845.50); turned 1.15°
+  10 D fiber: moved 34.52 mm, (0.00, -200.00, 850.00) → (34.00, -203.96, 845.50); turned 1.15°
+  11 D side: moved 25.87 mm, (-40.00, 250.00, 850.00) → (-14.99, 245.15, 845.50); turned 1.15°
+  12 M1: moved 28.56 mm, (-200.00, 150.00, 875.00) → (-172.96, 141.97, 870.50); turned 6.15°
+  14 D top: moved 27.33 mm, (200.00, 150.00, 850.00) → (226.96, 149.97, 845.50); turned 1.15°
+  15 Laser B: moved 40.25 mm, (-550.00, -350.00, 800.00) → (-512.89, -364.93, 795.50); turned 1.15°
+  16 L2: moved 38.38 mm, (-250.00, -350.00, 875.00) → (-212.95, -358.93, 870.50); turned 1.15°
+  17 Coupler B: moved 37.30 mm, (100.00, -350.00, 850.00) → (136.98, -351.93, 845.50); turned 1.15°
+Changed (5):
+  2 Laser A: beam_waist_mm 0.4 → 0.45; beam_wavelength_nm 780 → 795
+  5 QWP new: name QWP1 → QWP new; note  → turned
+by hand
+  6 BS1: finish AnodizedBlack → Painted { rgb: [1, 2, 3] }
+  7 L1: focal_length_mm 120 → 150
+  15 Laser B: beam_on (default) → false
+Platforms (4):
+  1 Table moved: moved 30.27 mm, height -4.50 mm, turned 1.15°
+  1 Table resized: outline Rectangle { size: DVec2(1500.0, 900.0) } → LShape { size: DVec2(1600.0, 900.0), notch: DVec2(200.0, 100.5), notch_corner: XPosYPos }, thickness 210 → 210 mm
+  1 Table changed: Table OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [] }) Legs { size: 120.0, inset: 150.0 } → Table OpticalTable Stainless Some(HoleGrid { pitch: DVec2(25.0, 25.0), thread: M6, margin: 12.5, origin: Auto, exclusions: [ExclusionZone { name: "Post", shape: Circle { center: DVec2(10.0, 20.5), radius: 30.0 } }, ExclusionZone { name: "Box", shape: Rect { center: DVec2(0.0, 0.0), size: DVec2(50.0, 25.0) } }] }) Legs { size: 120.0, inset: 150.0 }
+  21 Board added: 
+Beam sources (2):
+  2 Laser A changed: wavelength_nm 780 → 795; waist_mm 0.4 → 0.45; moved 33.09 mm; turned 1.15°
+  15 Laser B removed: 633 nm
+Constraints (1):
+  10 D fiber added: Mate (offset 1.50 mm, angle 14.32°)

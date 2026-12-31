@@ -1,0 +1,269 @@
+/// The small parts that panels are made of. They keep no state: the caller gives what to show, and gets its own messages.
+namespace lab_widgets
+
+pub fn ink_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: fit(ui.Font.sized(size, face), text) })
+    v.text(key, text, st)
+}
+
+/// Text that wraps inside `w`.
+pub fn wrapped<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: fit(caption(), text) })
+    v.text_box(key, text, .Fixed(w), .Hug, st)
+}
+
+/// The text, cut with "…" when it is wider than `room`.
+pub fn cut<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let font = fit(font, text)
+    if v.measure_text(text, font) <= room { return text.clone() }
+    // Where a letter begins: every byte that does not continue one.
+    let ends: Vec<u64> = [i for i in 0..text.len() if text.byte(i) / 64 != 2]
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_text("${text[0..ends[mid]]}…", font) <= room { lo = mid } else { hi = mid }
+    }
+    "${text[0..ends[lo]].trim()}…"
+}
+
+pub fn line_h<Msg>(mut v: ui.View<Msg>, key: str, t: Look) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.hairline) }) })
+}
+
+/// What a button does: runs its message when it is ready, else says that it is off. `tip` is shown when the
+/// pointer rests on it.
+pub fn act<Msg: Tips>(mut v: ui.View<Msg>, ready: bool, on: bool, tip: str, move msg: Msg) {
+    if ready { v.on_click(move msg); if on { v.describe(ui.SELECTED, "") } } else { v.describe(ui.DISABLED, tip); let _ = move msg }
+    explain(mut v, tip)
+}
+
+/// The two messages that a program needs for the words under the pointer. Show them with `tip_bubble`.
+pub trait Tips {
+    /// The pointer is on a thing that these words explain; they belong at this place of the window.
+    fn point(text: str, x: f32, y: f32) -> Self
+    /// The pointer has left it.
+    fn unpoint() -> Self
+}
+
+/// Shows words under a thing when the pointer rests on it.
+priv fn explain<Msg: Tips>(mut v: ui.View<Msg>, tip: str) {
+    if tip == "" { return }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind { .Move => .Send(Msg.point(tip.clone(), e.rect.x, e.rect.y + e.rect.h)), .Leave => .Send(Msg.unpoint()), _ => .Pass }
+    }
+}
+
+/// Captions have a little space between their letters, which the toolkit does not offer on Windows.
+pub fn spaced<Msg>(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.0, SEMIBOLD) })
+    let font = ui.Font.sized(11.0, SEMIBOLD)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        for i in 0..text.len() { v.row_ix(i, ui.Box { w: .Fixed(v.measure_text(text[i..i + 1], font) + 0.6), h: .Hug }) { mut v => v.text("c", text[i..i + 1], st) } }
+    }
+    v.describe_label(text)
+}
+
+/// A rounded text button. `tone`: 0 plain, 1 blue, 2 red.
+pub fn pill<Msg: Tips>(mut v: ui.View<Msg>, key: str, label: str, t: Look, enabled: bool, tone: u64, move msg: Msg) { pill_w(mut v, key, label, t, enabled, tone, .Hug, "", move msg) }
+
+pub fn pill_w<Msg: Tips>(mut v: ui.View<Msg>, key: str, label: str, t: Look, enabled: bool, tone: u64, w: ui.Sizing, tip: str, move msg: Msg) {
+    let bg = if tone == 1 { t.accent } else { t.control_up }
+    let st = v.style(ui.Style {
+        bg: .Some(if enabled { bg } else { t.control }), hover_bg: if !enabled { .None } else if tone == 2 { .Some(t.danger_soft) } else if tone == 1 { .Some(t.accent.with_alpha(0.85)) } else { .Some(t.control_high) }
+        radius: 14.0, border_w: if tone == 1 { 0.0 } else { t.line }, border: .Some(if tone == 2 { t.danger.with_alpha(0.35) } else { t.field_border })
+        opacity: if enabled { 1.0 } else { 0.45 }
+    })
+    v.row(key, ui.Box { style: st, w, h: .Fixed(28.0), align: .Center, justify: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        // The toolkit does not make the words of a pale thing pale too.
+        let ink = if tone == 1 { t.on_accent } else if tone == 2 { t.danger } else { t.text }
+        ink_text(mut v, "label", label, 12.0, SEMIBOLD, if enabled { ink } else { ink.scale_alpha(0.45) })
+    }
+    v.describe_label(label)
+    act(mut v, enabled, false, tip, move msg)
+}
+
+/// A plain text button of a bar; blue when it is switched on.
+pub fn tool_button<Msg: Tips>(mut v: ui.View<Msg>, key: str, label: str, t: Look, active: bool, ready: bool, move msg: Msg) {
+    let w = std.f32.ceil(v.measure_text(label, ui.Font.sized(12.0, SEMIBOLD))) + 24.0
+    let st = v.style(ui.Style { bg: .Some(if active { t.accent } else { clear() }), hover_bg: if !ready { .None } else { .Some(if active { t.accent.with_alpha(0.85) } else { t.control_hover }) }, radius: 15.0 })
+    v.row(key, ui.Box { style: st, w: .Fixed(w), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+        ink_text(mut v, "label", label, 12.0, SEMIBOLD, if active { t.on_accent } else if ready { t.text } else { t.faint })
+    }
+    v.describe_label(label)
+    act(mut v, ready, active, "", move msg)
+}
+
+/// A round button with one sign.
+pub fn round_button<Msg: Tips>(mut v: ui.View<Msg>, key: str, sign: str, label: str, t: Look, size: f32, pic: f32, ready: bool, move msg: Msg) {
+    let st = v.style(ui.Style { hover_bg: if ready { .Some(t.control_high) } else { .None }, radius: size / 2.0 })
+    v.row(key, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", sign, pic, if ready { t.text } else { t.faint.scale_alpha(0.6) }) }
+    v.describe_label(label)
+    act(mut v, ready, false, label, move msg)
+}
+
+/// A switch with two or more choices, each with its id and its words. `send` gets the id of the one that is clicked. `lines` stand small under the words. `wide` is the width of one choice.
+pub fn choices<Msg: Tips>(mut v: ui.View<Msg>, key: str, t: Look, all: [(str, str)], lines: [str], now: str, wide: f32, compact: bool, floating: bool, off: bool, send: |str| -> Msg) {
+    let high: f32 = if compact { 24.0 } else if lines.len() > 0 { 40.0 } else { 30.0 }
+    let out = v.style(ui.Style { bg: .Some(if floating { t.panel } else { t.control }), radius: if compact { 7.0 } else { 9.0 }, border_w: if floating { t.line } else { 0.0 }, border: .Some(t.panel_border), opacity: if off { 0.5 } else { 1.0 }, shadow_blur: if floating { 18.0 } else { 0.0 }, shadow_dy: if floating { 6.0 } else { 0.0 }, shadow_alpha: if !floating { 0.0 } else if t.dark { 0.5 } else { 0.2 } })
+    let edge: f32 = if floating { 2.0 - t.line } else { 2.0 }
+    v.row(key, ui.Box { style: out, w: .Fixed(wide * all.len().to_f32() + 4.0), h: .Fixed(high), align: .Center, pad: ui.Insets { left: edge } }) { mut v =>
+        for i in 0..all.len() {
+            let on = all[i].0 == now
+            let st = v.style(ui.Style { bg: .Some(if on { t.thumb } else { clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: if compact { 5.0 } else { 7.0 } })
+            v.col(all[i].0, ui.Box { style: st, w: .Fixed(wide), h: .Fixed(high - 4.0), align: .Center, justify: .Center }) { mut v =>
+                ink_text(mut v, "label", cut(mut v, all[i].1, ui.Font.sized(if compact { 11.0 } else { 12.0 }, SEMIBOLD), wide), if compact { 11.0 } else { 12.0 }, SEMIBOLD, if on { t.thumb_text } else { t.soft })
+                if lines.len() > i && lines[i] != "" { ink_text(mut v, "line", lines[i], 10.0, REGULAR, t.faint) }
+            }
+            v.describe_label(all[i].1.replace("□  ", "").replace("\u{2003} ", ""))
+            act(mut v, true, on, "", send(all[i].0))
+        }
+    }
+}
+
+/// The small switch without a frame.
+pub fn choice<Msg: Tips>(mut v: ui.View<Msg>, key: str, t: Look, all: [(str, str)], now: str, wide: f32, send: |str| -> Msg) { choices(mut v, key, t, all, [], now, wide, true, false, false, send) }
+
+/// The sides of a window where a panel can be.
+@derive(Copy, Eq)
+pub enum Place { Left, Right, Bottom }
+
+/// What happens at the edge of a panel: it is pulled to a place of the window, it wants its first size back, or the
+/// pointer comes over it (true) or leaves it.
+@derive(Copy)
+pub enum EdgeEvent { Pull { x: f32, y: f32 }, Reset, Over(bool) }
+
+priv const EDGE_W: f32 = 5.0
+
+/// The edge of a panel: drag to resize, double click for the first size.
+pub fn edge<Msg>(mut v: ui.View<Msg>, key: str, t: Look, place: Place, send: |EdgeEvent| -> Msg) {
+    let st = v.style(ui.Style { hover_bg: .Some(t.accent_soft) })
+    let bar = v.style(ui.Style { bg: .Some(t.hairline) })
+    if place == .Bottom {
+        v.col(key, ui.Box { style: st, h: .Fixed(EDGE_W) }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: bar }) }
+    } else {
+        v.row(key, ui.Box { style: st, w: .Fixed(EDGE_W), h: .Fill, justify: if place == .Left { .End } else { .Start } }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: bar }) }
+    }
+    v.describe_label(match place { .Left => "Resize the left panel", .Right => "Resize the right panel", .Bottom => "Resize the bottom panel" })
+    v.on_drag { ev => if ev.kind is .Move { .Some(send(.Pull { x: ev.x, y: ev.y })) } else { .None } }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Down { button: _, clicks } => if clicks >= 2 { .Send(send(.Reset)) } else { .Pass }
+            .Move => .Send(send(.Over(true)))
+            .Leave => .Send(send(.Over(false)))
+            _ => .Pass
+        }
+    }
+}
+
+/// A search or filter box: plain words that work at once.
+pub fn search_box<Msg>(mut v: ui.View<Msg>, key: str, hint: str, text: str, t: Look, w: ui.Sizing, h: f32, middle: bool, send: |move str| -> Msg) {
+    let st = v.style(ui.Style { bg: .Some(t.field), radius: 6.0, border_w: t.line, border: .Some(t.field_border), pressed_border: .Some(t.accent), color: .Some(if text == "" { t.faint } else { t.text }), caret_ink: .Some(t.text), font: fit(body(), text), pad: ui.Insets.xy(8.0, 0.0), text_align: .Some(if middle && text == "" { .Center } else { .Left }) })
+    v.field(key, hint, text, ui.FieldSpec { w, h: .Fixed(h), font: .Some(fit(body(), text)), style: st }) { move x => send(move x) }
+}
+
+/// How a `value_field` looks and what it says.
+pub struct FieldLook {
+    w: ui.Sizing = .Fill
+    h: f32 = 26.0
+    face: ui.Font
+    /// Shown while the field is empty.
+    hint: str
+    /// Stands small behind the text.
+    unit: str = ""
+    /// Words stand at the left and numbers at the right; an empty field can have its hint in the middle.
+    words: bool = false
+    middle: bool = false
+    /// Without a frame and ground of its own.
+    plain: bool = false
+    /// Why it cannot be changed; empty when it can, and "off" when there is nothing to say.
+    off: str = ""
+}
+
+/// What happens in a `value_field`: a new text, Enter, Escape, or something else was clicked.
+pub enum FieldEvent { Type(str), Done, Drop, Leave }
+
+/// A field whose text counts when Enter is pressed or something else is clicked. The caller keeps what is typed.
+pub fn value_field<Msg: Tips>(mut v: ui.View<Msg>, key: str, label: str, text: str, t: Look, f: FieldLook, send: |FieldEvent| -> Msg) {
+    let words = f.words
+    let plain = f.plain
+    let h = f.h
+    let box = v.style(ui.Style { bg: .Some(if plain { clear() } else { t.field }), radius: 6.0, border_w: t.line, border: .Some(if plain { clear() } else { t.field_border }), opacity: if f.off == "" { 1.0 } else { 0.5 } })
+    let unit_w: f32 = if f.unit == "" { 0.0 } else { std.f32.ceil(v.measure_text(f.unit, caption())) + 4.0 }
+    v.row(key, ui.Box { style: box, w: f.w, h: .Fixed(h), align: .Center, pad: ui.Insets { right: if words { 0.0 } else { 8.0 } } }) { mut v =>
+        if f.off == "" {
+            let st = v.style(ui.Style { bg: .Some(clear()), pressed_border: .Some(t.accent), border_w: t.line, border: .Some(clear()), radius: 6.0, color: .Some(if text == "" { t.faint } else { t.text }), caret_ink: .Some(t.text), font: fit(f.face, text), pad: ui.Insets { left: 8.0, right: if words { 8.0 } else { 0.0 } }, text_align: .Some(if text == "" && f.middle { .Center } else if words { .Left } else { .Right }) })
+            v.field("field", f.hint, text, ui.FieldSpec { w: .Fill, h: .Fixed(h - 2.0), font: .Some(fit(f.face, text)), style: st }) { move x => send(.Type(move x)) }
+            v.describe_label(label)
+            v.on_key(.Enter, ui.Mods {}, send(.Done))
+            v.on_key(.Escape, ui.Mods {}, send(.Drop))
+            v.on_input_masked(ui.InputMask.of(.Blur)) { move e => if e.kind is .Blur { .Send(send(.Leave)) } else { .Pass } }
+        } else {
+            v.spacer("free", .Fill, .Fixed(1.0))
+            ink_text(mut v, "value", text, 13.0, REGULAR, t.text.scale_alpha(0.5))
+        }
+        if f.unit != "" { v.row("unit", ui.Box { w: .Fixed(unit_w), h: .Fill, align: .Center, justify: .End }) { mut v => ink_text(mut v, "text", f.unit, 11.0, REGULAR, t.faint) } }
+    }
+    if f.off != "" { v.describe_label(label); v.describe(ui.DISABLED, f.off); if f.off != "off" { explain(mut v, f.off) } }
+}
+
+/// How wide buttons in a row are that share its free room evenly.
+pub fn shared_widths<Msg>(mut v: ui.View<Msg>, labels: Vec<str>, room: f32, gap: f32) -> Vec<f32> {
+    let own: Vec<f32> = [std.f32.ceil(v.measure_text(l, ui.Font.sized(12.0, SEMIBOLD))) + 28.0 for l in labels]
+    let free = room - gap * (labels.len() - 1).to_f32()
+    for w in own { free -= w }
+    [w + free.max(0.0) / labels.len().to_f32() for w in own]
+}
+
+/// Text at a place of a stack.
+pub fn text_at<Msg>(mut v: ui.View<Msg>, key: str, text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    // Some room on the right, or the toolkit cuts words whose width it rounds down.
+    let font = fit(ui.Font.sized(size, face), text)
+    let wide = v.measure_text(text, font) + size
+    v.col(key, ui.Box { w: .Fixed(x + wide), h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v => v.text_box("t", text, .Fixed(wide), .Hug, v.style(ui.Style { color: .Some(ink), font })) }
+}
+
+/// A list of any length: only the rows that are seen are made. `off` is how far it is moved up, and
+/// `slide` gets the new number when the wheel turns over it.
+pub fn long_list<Msg>(mut v: ui.View<Msg>, key: str, t: Look, w: f32, h: f32, heights: Vec<f32>, off: f32, slide: |f32| -> Msg, body: |mut ui.View<Msg>, u64| -> ()) {
+    let all: f32 = 0.0
+    for x in heights { all += x }
+    let far = (all - h).max(0.0)
+    let up = off.clamp(0.0, far)
+    let first: u64 = 0
+    let top: f32 = 0.0
+    while first < heights.len() && top + heights[first] <= up { top += heights[first]; first += 1 }
+    let end = first
+    let low = top
+    while end < heights.len() && low < up + h { low += heights[end]; end += 1 }
+    v.stack(key, ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed(w), h: .Fixed(h) }, ui.ListAt { first, end, anchor: first, top: top - up, sticky: .None, count: heights.len() }) { mut v => for i in first..end { body(mut v, i) } }
+        if far > 0.0 {
+            let bar = (h * h / all).max(24.0)
+            v.col("bar place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: w - 5.0, top: (h - bar) * up / far } }) { mut v => v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fixed(bar), style: v.style(ui.Style { bg: .Some(t.faint.with_alpha(0.5)), radius: 2.0 }) }) }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => if e.kind is .Wheel { dx: _, dy, precise: _ } { .Send(slide((up + dy).clamp(0.0, far))) } else { .Pass } }
+}
+
+/// Puts pixels in a slot, where `slot_image` shows them. `host` is `Runner.window_handle` of the window. False when it could
+/// not. Blood 0.0.27 has no `ui.Window.upload_external` on Linux, but its function for still pictures takes these slots too.
+pub fn show_pixels(mut w: ui.Window, host: u64, slot: ui.ExternalSlot, rgba: [u8], wide: u64, high: u64) -> bool needs { ui.WindowHost } {
+    if std.os.target() is .Linux { ui.WindowHost.image(host, ui.ImageId.external(slot).raw.to_u64(), rgba, wide, high) != 0 } else { w.upload_external(slot, rgba, wide, high, .Rgba8) }
+}
+
+/// Shows pixels that were put in a slot with `show_pixels`.
+pub fn slot_image<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, slot: u32) {
+    if ui.ExternalSlot.new(slot) is .Some(x) { v.image(key, ui.Size { w, h }, ui.ImageId.external(x)) }
+}
+
+/// The words for what is under the pointer, in a window of this size. Draw it last.
+pub fn tip_bubble<Msg>(mut v: ui.View<Msg>, t: Look, text: str, at_x: f32, at_y: f32, window_w: f32, window_h: f32) {
+    let w = std.f32.ceil(v.measure_text(text, caption())) + 16.0
+    let x = at_x.min(window_w - w - 4.0).max(4.0)
+    let y = if at_y + 32.0 > window_h { at_y - 60.0 } else { at_y + 6.0 }
+    v.col("tip layer", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(t.toast), radius: 6.0, border_w: t.line, border: .Some(t.sheet_border), shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.3 })
+        v.row("tip", ui.Box { style: st, w: .Fixed(w), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v => ink_text(mut v, "text", text, 11.0, REGULAR, t.text) }
+    }
+}

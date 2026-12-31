@@ -1,0 +1,153 @@
+/// The Problems and Parts list tabs.
+namespace lab_app
+
+priv fn head(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, right: bool, t: lab_widgets.Look) {
+    v.row(key, ui.Box { w, h: .Fill, align: .Center, justify: if right { .End } else { .Start } }) { mut v => lab_widgets.ink_text(mut v, "text", text, 11.0, lab_widgets.SEMIBOLD, t.faint) }
+}
+
+fn problems_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, high: f32) {
+    v.row("head", ui.Box { h: .Fixed(24.0), pad: ui.Insets { left: 30.0 } }) { mut v =>
+        head(mut v, "kind", "Problem", .Fixed(140.0), false, t)
+        head(mut v, "detail", "Detail", .Fill, false, t)
+    }
+    v.scroll("rows", ui.Box { h: .Fixed((high - 24.0 - 40.0).max(20.0)) }) { mut v =>
+        for i in 0..s.issues.len() {
+            let issue = s.issues[i].clone()
+            let over = s.picked.has(issue.node) && (issue.other == 0 || s.picked.has(issue.other))
+            v.col("i$i", ui.Box { style: v.style(ui.Style { bg: .Some(if over { t.control_hover } else { lab_widgets.clear() }), hover_bg: .Some(t.control_hover) }), w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+                v.row("row", ui.Box { h: .Fixed(25.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                    v.row("dot place", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center }) { mut v => v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(if issue.kind.is_bad() { t.danger } else { t.warning }), radius: 3.5 }) }) }
+                    v.row("kind", ui.Box { w: .Fixed(140.0), h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", issue.kind.label(), 13.0, lab_widgets.SEMIBOLD, t.text) }
+                    lab_widgets.ink_text(mut v, "detail", lab_widgets.cut(mut v, issue.message, lab_widgets.body(), w - 190.0), 13.0, lab_widgets.REGULAR, t.soft)
+                }
+                lab_widgets.line_h(mut v, "line", t)
+            }
+            v.describe_label("${issue.kind.label()}: ${issue.message}")
+            v.on_click(.Problem(i))
+        }
+        if s.issues.len() == 0 { v.row("none", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", "No problems found.", 13.0, lab_widgets.REGULAR, t.soft) } }
+    }
+    v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "limit", lab_widgets.cut(mut v, problems_note(s), lab_widgets.caption(), w - 150.0), 11.0, lab_widgets.REGULAR, t.faint)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        lab_widgets.pill(mut v, "again", "Check again", t, true, 0, .Run("view.preflight"))
+    }
+}
+
+/// "Generic lens-1in · Plano-Convex Lens" and what is special about it.
+pub fn part_words(r: lab_draw.BomRow) -> str {
+    let first = "${r.vendor} ${r.part_number}".trim().clone()
+    "$first · ${r.name}${if r.spec != "" { "  ·  ${r.spec}" } else { "" }}"
+}
+
+/// Why problems of beams may be missing or old.
+pub fn problems_note(s: State) -> str {
+    if !s.beams { "Beams are hidden: turn beams on so the check can tell which beams parts block." }
+    else if s.stale.len() > 0 { "Beams are out of date: this list uses the last calculation. Recalculate to check them as the setup is now." }
+    else { "" }
+}
+
+/// What all parts cost and what is to be ordered.
+pub fn order_words(s: State) -> str {
+    if s.bom.len() == 0 { return "No parts in project." }
+    let c = lab_draw.order_costs(s.bom, s.stock)
+    let units: u64 = 0
+    for r in s.bom { units += r.quantity }
+    "Total: $$${std.text.fmt_f64_fixed_ties_even(c.total_cost, 2)} · To order (${c.order_units} / $units units): $$${std.text.fmt_f64_fixed_ties_even(c.order_cost, 2)}${if c.unpriced_rows > 0 { " (${c.unpriced_rows} unpriced)" } else { "" }}"
+}
+
+/// The web page of a line, from the part or from the vendor's catalog.
+priv fn page_of(s: State, r: lab_draw.BomRow) -> str {
+    if r.url != "" { return r.url.clone() }
+    if r.part_number != "" && s.books.find(r.part_number) is .Some(i) { return i.url.clone() }
+    ""
+}
+
+/// Notes what was typed in a line of the parts list. False when it is no number that fits.
+fn State.set_stock(mut s: State, i: u64, price: bool, typed: str) -> bool {
+    if i >= s.bom.len() { return false }
+    let key = s.bom[i].stock_key()
+    let e = s.stock.get(key)
+    let text = typed.trim().clone()
+    if price {
+        while text.starts_with("$") { text = text[1..].trim().clone() }
+        if text == "" { e.unit_price = .None } else {
+            let .Some(x) = (try std.num.parse_f64(text)).ok() else { return false }
+            if !x.is_finite() || x < 0.0 { return false }
+            e.unit_price = .Some(x)
+        }
+    } else if text == "" { e.on_hand = 0 } else {
+        let .Some(n) = (try std.num.parse_u64(text)).ok() else { return false }
+        if n > lab_draw.MOST_ON_HAND { return false }
+        e.on_hand = n
+    }
+    s.stock.set(key.clone(), e)
+    s.stock_changed = move key
+    true
+}
+
+/// Reads and writes the stock, the user's own file: it is never part of a project.
+fn stock_file(s: State) -> str { if s.folders.library == "" { "" } else { "${std.path.parent(s.folders.library) ?? s.folders.library}/stock.json" } }
+pub fn State.read_stock(mut s: State) needs { std.sys.Fs } { let f = stock_file(s); if f != "" && (try std.sys.Fs.read_text(f)).ok() is .Some(text) { s.stock = lab_draw.stock_from_json(text) } }
+pub fn State.write_stock(mut s: State) needs { std.sys.Fs } {
+    let key = std.mem.replace(mut s.stock_changed, "")
+    let f = stock_file(s)
+    if f == "" { return }
+    // Only this part is new: another window may have written others since.
+    let e = s.stock.get(key)
+    if (try std.sys.Fs.read_text(f)).ok() is .Some(text) {
+        if lab_draw.stock_is_whole(text) { s.stock = lab_draw.stock_from_json(text); s.stock.set(key, e) } else {
+            try { let to = lab_catalog.keep_copy(f)?; s.say("The stock file was damaged. It is kept as $to.") } catch { lab_catalog.StoreError { text: why } => { s.trouble("Stock not saved: $why"); return } }
+        }
+    }
+    try { lab_catalog.put_file(f, std.bytes.of_str(s.stock.to_json()))? } catch { lab_catalog.StoreError { text } => s.trouble("Stock not saved: $text") }
+}
+
+/// A click on a line selects every part it counts, or its table.
+fn State.pick_line(mut s: State, i: u64) {
+    if i >= s.bom.len() { return }
+    if s.bom[i].nodes.len() > 0 { s.picked = lab_core.Selection.of_nodes(s.bom[i].nodes).kept(s.project.doc) } else if s.bom[i].platforms.len() > 0 { let id = s.bom[i].platforms[0]; select_table(mut s, id) } else { return }
+    run_action(mut s, "view.frame_selection")
+}
+
+fn parts_pane(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, w: f32, high: f32) {
+    let wide = w - 20.0
+    v.row("head", ui.Box { w: .Fixed(w), h: .Fixed(24.0), gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        head(mut v, "part", "Part", .Fill, false, t)
+        for c in [("Need", 38.0f32), ("Stock", 58.0), ("Order", 40.0), ("Unit $", 72.0)] { head(mut v, c.0, c.0, .Fixed(c.1), true, t) }
+        v.spacer("link", .Fixed(24.0), .Fixed(1.0))
+    }
+    v.scroll("rows", ui.Box { h: .Fixed((high - 24.0 - 40.0).max(20.0)) }) { mut v =>
+        for i in 0..s.bom.len() {
+            let words = part_words(s.bom[i])
+            let need = s.bom[i].quantity
+            let order = lab_draw.to_order(need, s.stock.get(s.bom[i].stock_key()).on_hand)
+            let url = page_of(s, s.bom[i])
+            v.col("b$i", ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.control_hover) }), w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
+                v.row("row", ui.Box { h: .Fixed(29.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.row("part", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => lab_widgets.ink_text(mut v, "text", lab_widgets.cut(mut v, words, lab_widgets.body(), wide - 262.0), 13.0, lab_widgets.REGULAR, t.text) }
+                    v.row("need", ui.Box { w: .Fixed(38.0), h: .Fill, align: .Center, justify: .End }) { mut v => lab_widgets.ink_text(mut v, "text", "$need", 13.0, lab_widgets.REGULAR, t.text) }
+                    edit_field(s, mut v, "stock", "Stock of ${s.bom[i].name}", .Stock(i), t, .Fixed(58.0), 26.0, lab_widgets.body(), "", "")
+                    v.row("order", ui.Box { w: .Fixed(40.0), h: .Fill, align: .Center, justify: .End }) { mut v => lab_widgets.ink_text(mut v, "text", "$order", 13.0, if order > 0 { lab_widgets.BOLD } else { lab_widgets.REGULAR }, if order > 0 { t.warning } else { t.faint }) }
+                    edit_field(s, mut v, "price", "Unit price of ${s.bom[i].name}", .Price(i), t, .Fixed(72.0), 26.0, lab_widgets.body(), "", "")
+                    v.row("link", ui.Box { w: .Fixed(24.0), h: .Fill, align: .Center }) { mut v =>
+                        if url != "" {
+                            v.row("open", ui.Box { style: v.style(ui.Style { hover_bg: .Some(t.control_high), radius: 12.0 }), w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => lab_widgets.ink_text(mut v, "sign", "↗", 12.0, lab_widgets.REGULAR, t.text) }
+                            v.describe_label("Open the web page of ${s.bom[i].name}")
+                            v.on_click(.Book(.Open(url.clone())))
+                        }
+                    }
+                }
+                lab_widgets.line_h(mut v, "line", t)
+            }
+            v.describe_label("$words, need $need, order $order")
+            v.on_click(.Line(i))
+        }
+        if s.bom.len() == 0 { v.row("none", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => lab_widgets.ink_text(mut v, "text", "No parts or platforms in this project yet.", 13.0, lab_widgets.REGULAR, t.soft) } }
+    }
+    v.row("foot", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+        lab_widgets.ink_text(mut v, "total", lab_widgets.cut(mut v, order_words(s), lab_widgets.caption(), w - 220.0), 11.0, lab_widgets.REGULAR, t.faint)
+        v.spacer("free", .Fill, .Fixed(1.0))
+        action_pill(s, mut v, "Export To-Order CSV…", t, "parts.export_order", 0, .Hug)
+    }
+}

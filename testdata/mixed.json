@@ -1,0 +1,486 @@
+{
+  "schema_version": 3,
+  "name": "Mixed optics",
+  "room": {
+    "outline": [
+      [
+        -3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        -2500.0
+      ],
+      [
+        3000.0,
+        2500.0
+      ],
+      [
+        -3000.0,
+        2500.0
+      ]
+    ],
+    "wall_height": 3000.0,
+    "wall_thickness": 150.0,
+    "openings": [],
+    "walls": false
+  },
+  "platforms": [
+    {
+      "id": 1,
+      "name": "Table A",
+      "kind": "OpticalTable",
+      "surface": "Stainless",
+      "outline": {
+        "Rectangle": {
+          "size": [
+            1200.0,
+            900.0
+          ]
+        }
+      },
+      "thickness": 210.0,
+      "top_height": 800.0,
+      "position": [
+        123.0,
+        -45.0
+      ],
+      "rotation_z": 0.3,
+      "hole_grid": {
+        "pitch": [
+          25.0,
+          25.0
+        ],
+        "thread": "M6",
+        "margin": 12.5,
+        "origin": "Auto",
+        "exclusions": []
+      },
+      "support": {
+        "Legs": {
+          "size": 120.0,
+          "inset": 150.0
+        }
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": 2,
+      "name": "generic:laser-head row",
+      "part": "generic:laser-head",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -550.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "beam_m2": 1.3,
+        "beam_pol_angle_deg": 12.0,
+        "beam_waist_mm": 0.35,
+        "beam_wavelength_nm": 852.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 3,
+      "name": "generic:isolator row",
+      "part": "generic:isolator",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -300.0,
+        0.0,
+        55.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "iso_angle_deg": 10.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 4,
+      "name": "generic:hwp-1in row",
+      "part": "generic:hwp-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -230.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7009092642998509,
+        0.7132504491541817
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "wp_angle_deg": 17.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 5,
+      "name": "generic:lens-1in row",
+      "part": "generic:lens-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -190.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "focal_length_mm": -150.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 6,
+      "name": "generic:pbs-cube-1in row",
+      "part": "generic:pbs-cube-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -120.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 7,
+      "name": "generic:qwp-1in row",
+      "part": "generic:qwp-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        -60.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.6946583704589973,
+        0.7193398003386512
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "wp_angle_deg": 30.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 8,
+      "name": "generic:aom row",
+      "part": "generic:aom",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        0.0,
+        0.0,
+        55.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 9,
+      "name": "generic:dichroic-1in row",
+      "part": "generic:dichroic-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        110.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.3826834323650898,
+        0.9238795325112867
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "dichroic_cutoff_nm": 800.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 10,
+      "name": "generic:polarizer-1in row",
+      "part": "generic:polarizer-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        180.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "pol_angle_deg": 25.0
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 11,
+      "name": "generic:bs-cube-1in row",
+      "part": "generic:bs-cube-1in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        230.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {
+        "bs_reflect": 0.3
+      },
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 12,
+      "name": "generic:mirror-2in row",
+      "part": "generic:mirror-2in",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        330.0,
+        0.0,
+        75.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.6755902076156602,
+        0.7372773368101241
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    },
+    {
+      "id": 13,
+      "name": "thorlabs:PDA36A/M row",
+      "part": "thorlabs:PDA36A/M",
+      "parent": {
+        "Platform": 1
+      },
+      "attach": "Free",
+      "position": [
+        420.0,
+        0.0,
+        50.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        -0.7071067811865476,
+        0.7071067811865476
+      ],
+      "shape": "Part",
+      "finish": {
+        "Painted": {
+          "rgb": [
+            44,
+            48,
+            56
+          ]
+        }
+      },
+      "params": {},
+      "pickable": true,
+      "locked": false
+    }
+  ],
+  "groups": [],
+  "next_id": 14
+}

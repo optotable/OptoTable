@@ -1,0 +1,629 @@
+namespace lab_core
+
+/// Why a project was not opened, as a sentence for the user.
+@derive(Eq, Show)
+pub struct LoadError { text: str }
+
+/// An opened project, what was put right while opening, and whether saving it gives back everything
+/// that was in the file.
+pub struct Loaded { doc: Document, repairs: Vec<str> = [], lossless: bool = true, migrated_from: Option<u64> = .None }
+
+// ---- writing ----
+
+fn jn(x: f64) -> str {
+    if !x.is_finite() { return "null" }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    // LabSetup always writes a decimal point or an exponent.
+    if s.contains(".") || s.contains("e") { move s } else { "$s.0" }
+}
+
+fn js(s: str) -> str { std.json.encode(s) }
+fn jb(b: bool) -> str { if b { "true" } else { "false" } }
+fn jlist(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn jids(ids: [u64]) -> str { jlist(["$i" for i in ids]) }
+priv fn j2(v: math.DVec2) -> str { "[${jn(v.x)},${jn(v.y)}]" }
+priv fn j3(v: math.DVec3) -> str { "[${jn(v.x)},${jn(v.y)},${jn(v.z)}]" }
+priv fn extras(fields: [RawField]) -> str { std.text.join([",${js(f.key)}:${f.json}" for f in fields], "") }
+
+priv fn write_opening(o: Opening) -> str {
+    "{\"id\":${o.id},\"name\":${js(o.name)},\"wall\":${o.wall},\"offset\":${jn(o.offset)},\"width\":${jn(o.width)},\"height\":${jn(o.height)},\"sill\":${jn(o.sill)}${extras(o.extra)}}"
+}
+
+priv fn write_room(r: Room) -> str {
+    let walls = if r.walls { "" } else { ",\"walls\":false" }
+    "{\"outline\":${jlist([j2(p) for p in r.outline])},\"wall_height\":${jn(r.wall_height)},\"wall_thickness\":${jn(r.wall_thickness)},\"openings\":${jlist([write_opening(o) for o in r.openings])}$walls${extras(r.extra)}}"
+}
+
+priv fn corner_name(c: RectCorner) -> str {
+    match c { .XNegYNeg => "XNegYNeg", .XPosYNeg => "XPosYNeg", .XPosYPos => "XPosYPos", .XNegYPos => "XNegYPos" }
+}
+
+priv fn write_outline(o: Outline) -> str {
+    match o {
+        .Rectangle { size } => "{\"Rectangle\":{\"size\":${j2(size)}}}"
+        .RoundedRectangle { size, radius } => "{\"RoundedRectangle\":{\"size\":${j2(size)},\"radius\":${jn(radius)}}}"
+        .LShape { size, notch, notch_corner } => "{\"LShape\":{\"size\":${j2(size)},\"notch\":${j2(notch)},\"notch_corner\":\"${corner_name(notch_corner)}\"}}"
+        .Polygon { corners } => "{\"Polygon\":{\"corners\":${jlist(["{\"point\":${j2(c.point)},\"radius\":${jn(c.radius)}}" for c in corners])}}}"
+    }
+}
+
+priv fn write_zone(z: ExclusionZone) -> str {
+    let shape = match z.shape {
+        .Rect { center, size } => "{\"Rect\":{\"center\":${j2(center)},\"size\":${j2(size)}}}"
+        .Circle { center, radius } => "{\"Circle\":{\"center\":${j2(center)},\"radius\":${jn(radius)}}}"
+    }
+    "{\"name\":${js(z.name)},\"shape\":$shape}"
+}
+
+priv fn thread_name(t: Thread) -> str { match t { .M4 => "M4", .M6 => "M6", .Unc8_32 => "Unc8_32", .Unc1_4_20 => "Unc1_4_20" } }
+
+priv fn write_grid(g: HoleGrid) -> str {
+    let origin = if g.origin is .At(p) { "{\"At\":${j2(p)}}" } else { "\"Auto\"" }
+    "{\"pitch\":${j2(g.pitch)},\"thread\":\"${thread_name(g.thread)}\",\"margin\":${jn(g.margin)},\"origin\":$origin,\"exclusions\":${jlist([write_zone(z) for z in g.exclusions])}}"
+}
+
+priv fn write_platform(p: Platform) -> str {
+    let kind = match p.kind { .OpticalTable => "OpticalTable", .Breadboard => "Breadboard", .Custom => "Custom" }
+    let surface = match p.surface { .Stainless => "Stainless", .BlackAnodized => "BlackAnodized" }
+    let support = match p.support {
+        .Legs { size, inset } => "{\"Legs\":{\"size\":${jn(size)},\"inset\":${jn(inset)}}}"
+        .Fixed => "\"Fixed\""
+        .Isolators { size, inset } => "{\"Isolators\":{\"size\":${jn(size)},\"inset\":${jn(inset)}}}"
+        .OnPlatform { parent, standoff } => "{\"OnPlatform\":{\"parent\":$parent,\"standoff\":${jn(standoff)}}}"
+    }
+    let grid = if p.hole_grid is .Some(g) { write_grid(g) } else { "null" }
+    let lock = if p.select_lock { ",\"select_lock\":true" } else { "" }
+    "{\"id\":${p.id},\"name\":${js(p.name)},\"kind\":\"$kind\",\"surface\":\"$surface\",\"outline\":${write_outline(p.outline)},\"thickness\":${jn(p.thickness)},\"top_height\":${jn(p.top_height)},\"position\":${j2(p.position)},\"rotation_z\":${jn(p.rotation_z)},\"hole_grid\":$grid,\"support\":$support$lock${extras(p.extra)}}"
+}
+
+priv fn write_param(p: Param) -> str {
+    let v = match p.value { .Number(x) => jn(x), .Text(s) => js(s), .Flag(b) => jb(b) }
+    "${js(p.key)}:$v"
+}
+
+/// The parameters of a part as JSON; equal ones give equal text.
+pub fn params_json(p: Params) -> str { "{${std.text.join([write_param(x) for x in p.items], ",")}}" }
+
+priv fn write_frame(f: Frame) -> str { "{\"origin\":${j3(f.origin)},\"z\":${j3(f.z)},\"x\":${j3(f.x)}}" }
+
+priv fn write_feature(f: Feature) -> str {
+    match f {
+        .Plane { origin, normal } => "{\"type\":\"plane\",\"origin\":${j3(origin)},\"normal\":${j3(normal)}}"
+        .Axis { origin, dir, radius, hole } => "{\"type\":\"axis\",\"origin\":${j3(origin)},\"dir\":${j3(dir)},\"radius\":${jn(radius)},\"hole\":${jb(hole)}}"
+    }
+}
+
+priv fn write_constraint(c: Constraint) -> str {
+    "{\"kind\":\"${c.kind.name()}\",\"child\":${write_feature(c.child)},\"parent\":${write_feature(c.parent)},\"offset\":${jn(c.offset)},\"angle\":${jn(c.angle)},\"flip\":${jb(c.flip)},\"lock_rotation\":${jb(c.lock_rotation)}${extras(c.extra)}}"
+}
+
+priv fn write_limit(l: Option<Limit>) -> str { if l is .Some(x) { "{\"min\":${jn(x.min)},\"max\":${jn(x.max)},\"rest\":${jn(x.rest)}}" } else { "null" } }
+
+priv fn write_joint(j: Joint) -> str {
+    "{\"kind\":\"${j.kind.name()}\",\"child\":${write_frame(j.child)},\"parent\":${write_frame(j.parent)},\"offset\":${j3(j.offset)},\"angle\":${jn(j.angle)},\"flip\":${jb(j.flip)},\"values\":${jlist([jn(x) for x in j.values])},\"limits\":${jlist([write_limit(x) for x in j.limits])},\"suppressed\":${jb(j.suppressed)},\"seq\":${j.seq}${extras(j.extra)}}"
+}
+
+priv fn write_node(n: Node) -> str {
+    let parent = match n.parent { .Room => "\"Room\"", .Platform(p) => "{\"Platform\":$p}", .Node(p) => "{\"Node\":$p}" }
+    let attach = match n.attach {
+        .Free => "\"Free\""
+        .Hole { hole } => "{\"Hole\":{\"hole\":{\"i\":${hole.i},\"j\":${hole.j}}}}"
+        .Mate { self_conn, parent_conn, slide, twist } => "{\"Mate\":{\"self_conn\":${js(self_conn)},\"parent_conn\":${js(parent_conn)},\"slide\":${jn(slide)},\"twist\":${jn(twist)}}}"
+        .Constrained { constraints } => "{\"Constrained\":{\"constraints\":${jlist([write_constraint(c) for c in constraints])}}}"
+        .Joint { joint } => "{\"Joint\":${write_joint(joint)}}"
+    }
+    let shape = match n.shape {
+        .Box { size } => "{\"Box\":{\"size\":${j3(size)}}}"
+        .Cylinder { radius, length } => "{\"Cylinder\":{\"radius\":${jn(radius)},\"length\":${jn(length)}}}"
+        .Part => "\"Part\""
+    }
+    let finish = match n.finish {
+        .AnodizedBlack => "\"AnodizedBlack\""
+        .Stainless => "\"Stainless\""
+        .Mirror => "\"Mirror\""
+        .Glass => "\"Glass\""
+        .Painted { r, g, b } => "{\"Painted\":{\"rgb\":[$r,$g,$b]}}"
+        .Beam { wavelength_nm } => "{\"Beam\":{\"wavelength_nm\":${jn(wavelength_nm)}}}"
+    }
+    let q = n.rotation
+    let rest = if n.select_lock { ",\"select_lock\":true" } else { "" }
+    if n.note != "" { rest = "$rest,\"note\":${js(n.note)}" }
+    if n.symbol_2d is .Some(s) { rest = "$rest,\"symbol_2d\":${js(s)}" }
+    let params = std.text.join([write_param(p) for p in n.params.items], ",")
+    "{\"id\":${n.id},\"name\":${js(n.name)},\"part\":${js(n.part)},\"parent\":$parent,\"attach\":$attach,\"position\":${j3(n.position)},\"rotation\":[${jn(q.x)},${jn(q.y)},${jn(q.z)},${jn(q.w)}],\"shape\":$shape,\"finish\":$finish,\"params\":{$params},\"pickable\":${jb(n.pickable)},\"locked\":${jb(n.locked)}$rest${extras(n.extra)}}"
+}
+
+priv fn write_group(g: Group) -> str { "{\"id\":${g.id},\"name\":${js(g.name)},\"members\":${jids(g.members)}${extras(g.extra)}}" }
+
+/// The project in LabSetup's file format, on one line.
+pub fn Document.to_json(d: Document) -> str {
+    let export = if d.svg_export == "" { "" } else { ",\"svg_export\":${d.svg_export}" }
+    let pins = if d.beam_pins.len() == 0 { "" } else { ",\"beam_pins\":${jlist(["{\"name\":${js(p.name)},\"at\":${j3(p.at)}}" for p in d.beam_pins])}" }
+    "{\"schema_version\":$SCHEMA_VERSION,\"name\":${js(d.name)},\"room\":${write_room(d.room)},\"platforms\":${jlist([write_platform(p) for p in d.platforms])},\"nodes\":${jlist([write_node(n) for n in d.nodes])},\"groups\":${jlist([write_group(g) for g in d.groups])}$export$pins,\"next_id\":${d.next_id}${extras(d.extra)}}"
+}
+
+/// As LabSetup writes it: two spaces for each level.
+pub fn Document.to_pretty_json(d: Document) -> str {
+    let raw = d.to_json()
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// A number as LabSetup writes it in JSON: always with a point or an exponent.
+pub fn json_number(x: f64) -> str { jn(x) }
+
+/// A text as it stands in JSON.
+pub fn json_text(s: str) -> str { js(s) }
+
+/// Parts alone, as LabSetup keeps them in a bundle.
+pub fn nodes_to_json(nodes: [Node]) -> str { jlist([write_node(n) for n in nodes]) }
+
+/// Parts alone, from a list in JSON.
+pub fn nodes_from_json(v: std.json.Value) -> Vec<Node> fails { LoadError } {
+    let out: Vec<Node> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(n) { out.push(read_node(n)?) } }
+    move out
+}
+
+// ---- reading ----
+
+fn bad(what: str) -> LoadError { LoadError { text: "the project file is damaged: $what" } }
+
+priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { LoadError } {
+    let .Some(x) = v.get_view(key) else { fail bad("missing field `$key`") }
+    x
+}
+
+fn num_of(v: std.json.Value, what: str) -> f64 fails { LoadError } {
+    let .Some(x) = v.as_f64() else { fail bad("`$what` is not a number") }
+    x
+}
+
+fn int_of(v: std.json.Value, what: str) -> u64 fails { LoadError } {
+    let .Some(x) = v.as_u64() else { fail bad("`$what` is not a whole number") }
+    x
+}
+
+fn text_of(v: std.json.Value, what: str) -> str fails { LoadError } {
+    let .Some(x) = v.as_str() else { fail bad("`$what` is not text") }
+    move x
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 fails { LoadError } { num_of(need(v, key)?, key)? }
+priv fn int(v: std.json.Value, key: str) -> u64 fails { LoadError } { int_of(need(v, key)?, key)? }
+priv fn text(v: std.json.Value, key: str) -> str fails { LoadError } { text_of(need(v, key)?, key)? }
+
+fn flag(v: std.json.Value, key: str, absent: bool) -> bool fails { LoadError } {
+    let .Some(x) = v.get_view(key) else { return absent }
+    let .Some(b) = x.as_bool() else { fail bad("`$key` is not true or false") }
+    b
+}
+
+fn numbers(v: std.json.Value, count: u64, what: str) -> Vec<f64> fails { LoadError } {
+    if !v.is_array() || v.len() != count { fail bad("`$what` needs $count numbers") }
+    let out: Vec<f64> = []
+    for i in 0..count { if v.at_view(i) is .Some(x) { out.push(num_of(x, what)?) } }
+    move out
+}
+
+priv fn vec2(v: std.json.Value, what: str) -> math.DVec2 fails { LoadError } {
+    let n = numbers(v, 2, what)?
+    math.DVec2.new(n[0], n[1])
+}
+
+priv fn vec3(v: std.json.Value, what: str) -> math.DVec3 fails { LoadError } {
+    let n = numbers(v, 3, what)?
+    math.DVec3.new(n[0], n[1], n[2])
+}
+
+/// The name of a choice: `"Fixed"` or `{"Legs": {...}}`.
+priv fn tag(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Object { keys, .. } => if keys.len() == 1 { keys[0].clone() } else { "" }
+        _ => ""
+    }
+}
+
+fn unknown_choice(what: str, name: str) -> LoadError { bad("unknown $what `$name`") }
+
+priv fn unread(v: std.json.Value, known: [str]) -> Vec<RawField> {
+    let out: Vec<RawField> = []
+    if v is .Object { keys, .. } {
+        for ki in 0..keys.len() {
+            let k = keys[ki].clone()
+            if known.any({ x => x == k }) { continue }
+            if v.get_view(k) is .Some(x) { out.push(RawField { key: k.clone(), json: x.encode() }) }
+        }
+    }
+    move out
+}
+
+priv fn read_opening(v: std.json.Value) -> Opening fails { LoadError } {
+    Opening {
+        id: int(v, "id")?, name: text(v, "name")?, wall: int(v, "wall")?, offset: num(v, "offset")?, width: num(v, "width")?,
+        height: num(v, "height")?, sill: num(v, "sill")?, extra: unread(v, ["id", "name", "wall", "offset", "width", "height", "sill"]),
+    }
+}
+
+priv fn items(v: std.json.Value, key: str) -> u64 fails { LoadError } {
+    let list = need(v, key)?
+    if !list.is_array() { fail bad("`$key` is not a list") }
+    list.len()
+}
+
+priv fn item(v: std.json.Value, key: str, i: u64) -> view std.json.Value fails { LoadError } {
+    let list = need(v, key)?
+    let .Some(x) = list.at_view(i) else { fail bad("`$key` is too short") }
+    x
+}
+
+priv fn read_room(v: std.json.Value) -> Room fails { LoadError } {
+    let outline: Vec<math.DVec2> = []
+    for i in 0..items(v, "outline")? { outline.push(vec2(item(v, "outline", i)?, "outline")?) }
+    let openings: Vec<Opening> = []
+    for i in 0..items(v, "openings")? { openings.push(read_opening(item(v, "openings", i)?)?) }
+    Room {
+        outline: move outline, wall_height: num(v, "wall_height")?, wall_thickness: num(v, "wall_thickness")?, openings: move openings,
+        walls: flag(v, "walls", true)?, extra: unread(v, ["outline", "wall_height", "wall_thickness", "openings", "walls"]),
+    }
+}
+
+priv fn read_outline(v: std.json.Value) -> Outline fails { LoadError } {
+    let name = tag(v)
+    if name == "" { fail unknown_choice("outline", name) }
+    let b = need(v, name)?
+    if name == "Rectangle" { return .Rectangle { size: vec2(need(b, "size")?, "size")? } }
+    if name == "RoundedRectangle" { return .RoundedRectangle { size: vec2(need(b, "size")?, "size")?, radius: num(b, "radius")? } }
+    if name == "LShape" {
+        let corner = text(b, "notch_corner")?
+        for c in [RectCorner.XNegYNeg, RectCorner.XPosYNeg, RectCorner.XPosYPos, RectCorner.XNegYPos] {
+            if corner_name(c) == corner { return .LShape { size: vec2(need(b, "size")?, "size")?, notch: vec2(need(b, "notch")?, "notch")?, notch_corner: c } }
+        }
+        fail unknown_choice("corner", corner)
+    }
+    if name == "Polygon" {
+        let corners: Vec<lab_geom.FilletCorner> = []
+        for i in 0..items(b, "corners")? {
+            let c = item(b, "corners", i)?
+            corners.push(lab_geom.FilletCorner { point: vec2(need(c, "point")?, "point")?, radius: if c.get_view("radius").is_some() { num(c, "radius")? } else { 0.0 } })
+        }
+        return .Polygon { corners: move corners }
+    }
+    fail unknown_choice("outline", name)
+}
+
+priv fn read_grid(v: std.json.Value) -> HoleGrid fails { LoadError } {
+    let thread_text = text(v, "thread")?
+    let thread: Option<Thread> = .None
+    for t in [Thread.M4, Thread.M6, Thread.Unc8_32, Thread.Unc1_4_20] { if thread_name(t) == thread_text { thread = .Some(t) } }
+    let .Some(found) = thread else { fail unknown_choice("thread", thread_text) }
+    let origin_value = need(v, "origin")?
+    let origin: GridOrigin = .Auto
+    if tag(origin_value) == "At" { origin = .At(vec2(need(origin_value, "At")?, "origin")?) }
+    let zones: Vec<ExclusionZone> = []
+    for i in 0..items(v, "exclusions")? {
+        let z = item(v, "exclusions", i)?
+        let s = need(z, "shape")?
+        let kind = tag(s)
+        if kind != "Rect" && kind != "Circle" { fail unknown_choice("zone shape", kind) }
+        let b = need(s, kind)?
+        let center = vec2(need(b, "center")?, "center")?
+        let shape: ZoneShape = if kind == "Rect" { .Rect { center, size: vec2(need(b, "size")?, "size")? } } else { .Circle { center, radius: num(b, "radius")? } }
+        zones.push(ExclusionZone { name: text(z, "name")?, shape })
+    }
+    HoleGrid { pitch: vec2(need(v, "pitch")?, "pitch")?, thread: found, margin: num(v, "margin")?, origin, exclusions: move zones }
+}
+
+priv fn read_support(v: std.json.Value) -> Support fails { LoadError } {
+    let name = tag(v)
+    if name == "Fixed" { return .Fixed }
+    if name == "" { fail unknown_choice("support", name) }
+    let b = need(v, name)?
+    if name == "Legs" { return .Legs { size: num(b, "size")?, inset: num(b, "inset")? } }
+    if name == "Isolators" { return .Isolators { size: num(b, "size")?, inset: num(b, "inset")? } }
+    if name == "OnPlatform" { return .OnPlatform { parent: int(b, "parent")?, standoff: num(b, "standoff")? } }
+    fail unknown_choice("support", name)
+}
+
+priv fn read_platform(v: std.json.Value) -> Platform fails { LoadError } {
+    let kind_text = text(v, "kind")?
+    let kind: PlatformKind = if kind_text == "OpticalTable" { .OpticalTable } else if kind_text == "Breadboard" { .Breadboard } else if kind_text == "Custom" { .Custom } else { fail unknown_choice("platform kind", kind_text) }
+    let surface_text = text(v, "surface")?
+    let surface: Surface = if surface_text == "Stainless" { .Stainless } else if surface_text == "BlackAnodized" { .BlackAnodized } else { fail unknown_choice("surface", surface_text) }
+    let grid: Option<HoleGrid> = .None
+    if v.get_view("hole_grid") is .Some(g) && !g.is_null() { grid = .Some(read_grid(g)?) }
+    Platform {
+        id: int(v, "id")?, name: text(v, "name")?, kind, surface, outline: read_outline(need(v, "outline")?)?, thickness: num(v, "thickness")?,
+        top_height: num(v, "top_height")?, position: vec2(need(v, "position")?, "position")?, rotation_z: num(v, "rotation_z")?, hole_grid: move grid,
+        support: read_support(need(v, "support")?)?, select_lock: flag(v, "select_lock", false)?,
+        extra: unread(v, ["id", "name", "kind", "surface", "outline", "thickness", "top_height", "position", "rotation_z", "hole_grid", "support", "select_lock"]),
+    }
+}
+
+priv fn read_parent(v: std.json.Value) -> Parent fails { LoadError } {
+    let name = tag(v)
+    if name == "Room" { return .Room }
+    if name == "Platform" { return .Platform(int(v, name)?) }
+    if name == "Node" { return .Node(int(v, name)?) }
+    fail unknown_choice("parent", name)
+}
+
+priv fn signed(v: std.json.Value, key: str) -> i64 fails { LoadError } {
+    let .Some(x) = need(v, key)?.as_i64() else { fail bad("`$key` is not a whole number") }
+    x
+}
+
+priv fn read_frame(v: std.json.Value, key: str) -> Frame fails { LoadError } {
+    let f = need(v, key)?
+    Frame { origin: vec3(need(f, "origin")?, "origin")?, z: vec3(need(f, "z")?, "z")?, x: vec3(need(f, "x")?, "x")? }
+}
+
+priv fn read_feature(v: std.json.Value) -> Feature fails { LoadError } {
+    let kind = text(v, "type")?
+    let origin = vec3(need(v, "origin")?, "origin")?
+    if kind == "plane" { return .Plane { origin, normal: vec3(need(v, "normal")?, "normal")? } }
+    if kind == "axis" { return .Axis { origin, dir: vec3(need(v, "dir")?, "dir")?, radius: num(v, "radius")?, hole: flag(v, "hole", false)? } }
+    fail unknown_choice("feature", kind)
+}
+
+priv fn read_constraint(v: std.json.Value) -> Constraint fails { LoadError } {
+    let name = text(v, "kind")?
+    let kind: ConstraintKind = match name { "Mate" => .Mate, "Flush" => .Flush, "Concentric" => .Concentric, "Angle" => .Angle, _ => fail unknown_choice("constraint", name) }
+    Constraint {
+        kind, child: read_feature(need(v, "child")?)?, parent: read_feature(need(v, "parent")?)?, offset: number_or(v, "offset")?, angle: number_or(v, "angle")?,
+        flip: flag(v, "flip", false)?, lock_rotation: flag(v, "lock_rotation", false)?, extra: unread(v, ["kind", "child", "parent", "offset", "angle", "flip", "lock_rotation"]),
+    }
+}
+
+/// A number that may be missing, which is 0.
+priv fn number_or(v: std.json.Value, key: str) -> f64 fails { LoadError } { if v.get_view(key) is .Some(x) { num_of(x, key)? } else { 0.0 } }
+
+priv fn read_joint(v: std.json.Value) -> Joint fails { LoadError } {
+    let name = text(v, "kind")?
+    let j = Joint { child: read_frame(v, "child")?, parent: read_frame(v, "parent")?, angle: number_or(v, "angle")?, flip: flag(v, "flip", false)?, suppressed: flag(v, "suppressed", false)? }
+    j.kind = match name { "Rigid" => .Rigid, "Revolute" => .Revolute, "Slider" => .Slider, "Cylindrical" => .Cylindrical, "PinSlot" => .PinSlot, "Planar" => .Planar, "Ball" => .Ball, _ => fail unknown_choice("joint", name) }
+    if v.get_view("offset") is .Some(x) { j.offset = vec3(x, "offset")? }
+    if v.get_view("values") is .Some(x) { let n = numbers(x, 3, "values")?; for i in 0..3u64 { j.values[i] = n[i] } }
+    if v.get_view("limits") is .Some(x) {
+        if !x.is_array() || x.len() != 3 { fail bad("`limits` needs 3 entries") }
+        for i in 0..3u64 { if x.at_view(i) is .Some(l) && l is .Object { .. } { j.limits[i] = .Some(Limit { min: num(l, "min")?, max: num(l, "max")?, rest: num(l, "rest")? }) } }
+    }
+    if v.get_view("seq").is_some() { j.seq = int(v, "seq")? }
+    j.extra = unread(v, ["kind", "child", "parent", "offset", "angle", "flip", "values", "limits", "suppressed", "seq"])
+    move j
+}
+
+priv fn read_attach(v: std.json.Value) -> Attach fails { LoadError } {
+    let name = tag(v)
+    if name == "Free" { return .Free }
+    if name == "" { fail unknown_choice("attachment", name) }
+    let b = need(v, name)?
+    if name == "Hole" {
+        let h = need(b, "hole")?
+        return .Hole { hole: LatticeIndex { i: signed(h, "i")?, j: signed(h, "j")? } }
+    }
+    if name == "Mate" { return .Mate { self_conn: text(b, "self_conn")?, parent_conn: text(b, "parent_conn")?, slide: num(b, "slide")?, twist: num(b, "twist")? } }
+    if name == "Constrained" {
+        let out: Vec<Constraint> = []
+        for i in 0..items(b, "constraints")? { out.push(read_constraint(item(b, "constraints", i)?)?) }
+        return .Constrained { constraints: move out }
+    }
+    if name == "Joint" { return .Joint { joint: read_joint(b)? } }
+    fail unknown_choice("attachment", name)
+}
+
+priv fn read_shape(v: std.json.Value) -> Shape fails { LoadError } {
+    let name = tag(v)
+    if name == "Part" { return .Part }
+    if name == "Box" { return .Box { size: vec3(need(need(v, name)?, "size")?, "size")? } }
+    if name == "Cylinder" {
+        let b = need(v, name)?
+        return .Cylinder { radius: num(b, "radius")?, length: num(b, "length")? }
+    }
+    fail unknown_choice("shape", name)
+}
+
+priv fn read_finish(v: std.json.Value) -> Finish fails { LoadError } {
+    let name = tag(v)
+    if name == "AnodizedBlack" { return .AnodizedBlack }
+    if name == "Stainless" { return .Stainless }
+    if name == "Mirror" { return .Mirror }
+    if name == "Glass" { return .Glass }
+    if name == "Beam" { return .Beam { wavelength_nm: num(need(v, name)?, "wavelength_nm")? } }
+    if name == "Painted" {
+        let c = numbers(need(need(v, name)?, "rgb")?, 3, "rgb")?
+        if c.any({ x => x < 0.0 || x > 255.0 }) { fail bad("a colour is not between 0 and 255") }
+        return .Painted { r: c[0].to_u8(), g: c[1].to_u8(), b: c[2].to_u8() }
+    }
+    fail unknown_choice("finish", name)
+}
+
+pub fn read_params(v: std.json.Value) -> Params fails { LoadError } {
+    let out = Params {}
+    if v is .Object { keys, .. } {
+        for ki in 0..keys.len() {
+            let k = keys[ki].clone()
+            let .Some(x) = v.get_view(k) else { continue }
+            if x.as_f64() is .Some(n) {
+                out.set(k, .Number(n))
+            } else if x.as_str() is .Some(s) {
+                out.set(k, .Text(move s))
+            } else if x.as_bool() is .Some(b) {
+                out.set(k, .Flag(b))
+            } else {
+                fail bad("parameter `$k` is not a number, text or a switch")
+            }
+        }
+    } else {
+        fail bad("`params` is not an object")
+    }
+    move out
+}
+
+priv fn read_node(v: std.json.Value) -> Node fails { LoadError } {
+    let q = numbers(need(v, "rotation")?, 4, "rotation")?
+    let symbol: Option<str> = .None
+    if v.get_view("symbol_2d") is .Some(s) && !s.is_null() { symbol = .Some(text_of(s, "symbol_2d")?) }
+    Node {
+        id: int(v, "id")?, name: text(v, "name")?, part: text(v, "part")?, parent: read_parent(need(v, "parent")?)?, attach: read_attach(need(v, "attach")?)?,
+        position: vec3(need(v, "position")?, "position")?, rotation: math.DQuat { x: q[0], y: q[1], z: q[2], w: q[3] }, shape: read_shape(need(v, "shape")?)?,
+        finish: read_finish(need(v, "finish")?)?, params: if v.get_view("params") is .Some(p) { read_params(p)? } else { Params {} },
+        pickable: flag(v, "pickable", true)?, locked: flag(v, "locked", false)?, select_lock: flag(v, "select_lock", false)?,
+        note: if v.get_view("note") is .Some(n) { text_of(n, "note")? } else { "" }, symbol_2d: move symbol,
+        extra: unread(v, ["id", "name", "part", "parent", "attach", "position", "rotation", "shape", "finish", "params", "pickable", "locked", "select_lock", "note", "symbol_2d"]),
+    }
+}
+
+priv fn read_document(v: std.json.Value) -> Document fails { LoadError } {
+    let platforms: Vec<Platform> = []
+    for i in 0..items(v, "platforms")? { platforms.push(read_platform(item(v, "platforms", i)?)?) }
+    let nodes: Vec<Node> = []
+    for i in 0..items(v, "nodes")? { nodes.push(read_node(item(v, "nodes", i)?)?) }
+    let groups: Vec<Group> = []
+    if v.get_view("groups").is_some() {
+        for i in 0..items(v, "groups")? {
+            let g = item(v, "groups", i)?
+            let members: Vec<u64> = []
+            for k in 0..items(g, "members")? { members.push(int_of(item(g, "members", k)?, "members")?) }
+            groups.push(Group { id: int(g, "id")?, name: text(g, "name")?, members: move members, extra: unread(g, ["id", "name", "members"]) })
+        }
+    }
+    let pins: Vec<BeamPin> = []
+    if v.get_view("beam_pins").is_some() {
+        for i in 0..items(v, "beam_pins")? {
+            let p = item(v, "beam_pins", i)?
+            pins.push(BeamPin { name: text(p, "name")?, at: vec3(need(p, "at")?, "at")? })
+        }
+    }
+    // The 2D page is kept as text; here it is only looked at, so that a damaged one is not opened.
+    if v.get_view("svg_export") is .Some(e) { let _ = read_page(e)? }
+    Document {
+        name: text(v, "name")?, room: read_room(need(v, "room")?)?, platforms: move platforms, nodes: move nodes, groups: move groups,
+        svg_export: if v.get_view("svg_export") is .Some(e) { e.encode() } else { "" }, beam_pins: move pins, next_id: int(v, "next_id")?,
+        extra: unread(v, ["schema_version", "name", "room", "platforms", "nodes", "groups", "svg_export", "beam_pins", "next_id"]),
+    }
+}
+
+/// Whether `now` still holds everything in `was`. Numbers are compared as numbers; extra keys in
+/// `now` are values the older file left out.
+pub fn json_kept(was: std.json.Value, now: std.json.Value) -> bool {
+    match was {
+        .Object { keys, .. } => {
+            for ki in 0..keys.len() {
+            let k = keys[ki].clone()
+                let a = was.get_view(k)
+                let b = now.get_view(k)
+                if a is .Some(x) { if b is .Some(y) { if !json_kept(x, y) { return false } } else { return false } }
+            }
+            now.is_object()
+        }
+        .List { .. } => {
+            if !now.is_array() || now.len() != was.len() { return false }
+            for i in 0..was.len() {
+                let a = was.at_view(i)
+                let b = now.at_view(i)
+                if a is .Some(x) && b is .Some(y) && !json_kept(x, y) { return false }
+            }
+            true
+        }
+        .Number { .. } => now.is_number() && was.as_f64() == now.as_f64()
+        _ => was.encode() == now.encode()
+    }
+}
+
+/// Reads a project from its JSON text: checks the format, reads, repairs small faults, validates.
+pub fn Document.from_json(text: str) -> Loaded fails { LoadError } {
+    let .Some(v) = (try std.json.Value.parse(text)).ok() else { fail bad("the text is not valid JSON") }
+    if !v.is_object() { fail LoadError { text: "not an OptoTable project (the file does not contain a JSON object)" } }
+    let .Some(version) = v.get_view("schema_version") else { fail LoadError { text: "not an OptoTable project (the format version is missing)" } }
+    let .Some(n) = version.as_u64() else { fail LoadError { text: "not an OptoTable project (the format version is not a whole number)" } }
+    if n == 0 { fail LoadError { text: "not an OptoTable project (the format version is 0)" } }
+    if n > SCHEMA_VERSION { fail LoadError { text: "it was saved by a newer OptoTable (format $n); update OptoTable to open it (this version reads format $SCHEMA_VERSION)" } }
+    let notes: Vec<str> = []
+    let now = migrate(v, n, mut notes)?
+    let doc = read_document(now)?
+    let lossless = false
+    if (try std.json.Value.parse(doc.to_json())).ok() is .Some(back) { lossless = json_kept(now, back) }
+    for r in doc.repair() { notes.push(r.clone()) }
+    let wrong = doc.problems()
+    if wrong.len() > 0 { fail LoadError { text: "the project contains invalid data: ${std.text.join(wrong, "; ")}" } }
+    Loaded { doc: move doc, repairs: move notes, lossless, migrated_from: if n < SCHEMA_VERSION { .Some(n) } else { .None } }
+}
+
+/// Puts small faults right: group members, the next free id, turned parts, edge margins. Returns notes.
+pub fn Document.repair(mut d: Document) -> Vec<str> {
+    let notes: Vec<str> = []
+    repair_groups(mut d, mut notes)
+    let top: u64 = 0
+    let ids: Vec<u64> = []
+    for p in d.platforms { ids.push(p.id) }
+    for o in d.room.openings { ids.push(o.id) }
+    for n in d.nodes { ids.push(n.id) }
+    let used = ids.clone()
+    for g in d.groups { ids.push(g.id) }
+    for i in ids { if i <= MAX_ID { top = std.num.max(top, i) } }
+    if d.next_id <= top {
+        d.next_id = top + 1
+        notes.push("The next free id was raised to ${top + 1}.")
+    }
+    for i in 0..d.groups.len() {
+        let id = d.groups[i].id
+        if id <= MAX_ID && !used.contains(id) { used.push(id); continue }
+        if d.next_id > MAX_ID { d.next_id = top + 1 }
+        let fresh = d.allocate_id()
+        used.push(fresh)
+        d.groups[i].id = fresh
+        notes.push("Group “${d.groups[i].name}” was given a new id ($fresh).")
+    }
+    for n in mut d.nodes {
+        let q = n.rotation
+        let length = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        if (length - 1.0).abs() > 1e-6 || !length.is_finite() {
+            n.rotation = if length.is_finite() && length > 1e-12 { math.DQuat { x: q.x / length, y: q.y / length, z: q.z / length, w: q.w / length } } else { math.DQuat.IDENTITY }
+            notes.push("The rotation of “${n.name}” was normalised.")
+        }
+    }
+    for p in mut d.platforms {
+        let name = p.name.clone()
+        let .Some(grid) = p.hole_grid.clone() else { continue }
+        let r = grid.thread.radius()
+        if grid.margin < r {
+            grid.margin = r
+            p.hole_grid = .Some(move grid)
+            notes.push("The edge margin of “$name” was raised to the hole radius (${std.text.fmt_f64_fixed(r, 2)} mm).")
+        }
+    }
+    move notes
+}
+
+priv fn repair_groups(mut d: Document, mut notes: Vec<str>) {
+    let claimed: Vec<u64> = []
+    let kept_groups: Vec<Group> = []
+    let groups = std.mem.replace(mut d.groups, [])
+    for g in move groups {
+        let roots: Vec<u64> = []
+        for m in g.members {
+            if d.node_index(m).is_none() { notes.push("Removed missing member $m from group “${g.name}”."); continue }
+            let root = d.chain_root(m)
+            if root != m { notes.push("Replaced member $m with its chain root $root in group “${g.name}”.") }
+            if roots.contains(root) { notes.push("Removed duplicate member $root from group “${g.name}”.") } else { roots.push(root) }
+        }
+        let kept: Vec<u64> = []
+        for m in roots {
+            if claimed.contains(m) {
+                notes.push("Removed member $m from group “${g.name}” because it is already in another group.")
+            } else if kept.len() > 0 && d.top_parent(m) != d.top_parent(kept[0]) {
+                notes.push("Removed member $m from group “${g.name}” because it is on a different platform.")
+            } else {
+                kept.push(m)
+            }
+        }
+        if kept.len() == 0 { notes.push("Removed group “${g.name}” because it had no valid members."); continue }
+        for m in kept { claimed.push(m) }
+        let out = g.clone()
+        out.members = move kept
+        kept_groups.push(move out)
+    }
+    d.groups = move kept_groups
+}

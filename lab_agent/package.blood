@@ -1,0 +1,19 @@
+Package {
+    name: "lab_agent"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lab_system", caps: [.Env, .Fs] }
+        Dep { name: "lab_geom" }
+        Dep { name: "lab_core" }
+        Dep { name: "lab_mates" }
+        Dep { name: "lab_optics" }
+        Dep { name: "lab_parts" }
+        Dep { name: "lab_draw" }
+        Dep { name: "lab_view", caps: [.Scheduler] }
+        Dep { name: "lab_file", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "lab_catalog", caps: [.Env, .Fs] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

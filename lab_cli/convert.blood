@@ -1,0 +1,68 @@
+/// `lab_cli convert`: a STEP file becomes a GLB file, with a short report.
+namespace lab_cli
+
+fn convert(path: str, out: str, wish: lab_step.Wish) -> Reply needs { std.sys.Fs } {
+    let began = std.perf.now_ns()
+    try {
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => return Reply { code: 2, err: "error: cannot read $path\n" } }
+        let read = std.perf.now_ns()
+        let m = lab_step.convert(bytes, wish.clone())?
+        let cut = std.perf.now_ns()
+        let glb = m.glb()
+        lab_file.write_whole(out, glb)?
+        let b = m.bounds()
+        let err = ""
+        for s in m.skipped { err.push("warning: $s\n") }
+        let text = "wrote $out\nfaces:     ${m.faces} read, ${m.skipped.len()} skipped\nsolids:    ${m.solids}\ntriangles: ${m.triangles()} at ${m.turn} rad\ncolours:   ${if m.coloured { m.coats.len() } else { 0 }}\nsize:      ${tenth(b.1.x - b.0.x)} x ${tenth(b.1.y - b.0.y)} x ${tenth(b.1.z - b.0.z)} mm\nseconds:   ${seconds(cut - read)} to convert, ${seconds(std.perf.now_ns() - began)} in all\n"
+        Reply { code: if m.skipped.len() > 0 { 1 } else { 0 }, out: move text, err: move err }
+    } catch {
+        lab_step.StepError { text, .. } => Reply { code: 2, err: "error: $path: $text\n" }
+        lab_file.FileError { text } => trouble(text)
+    }
+}
+
+priv fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+priv fn seconds(ns: u64) -> f64 { (ns.to_f64() / 1000000.0).round() / 1000.0 }
+
+/// Takes a STEP file into a library folder, as a part that a project can use.
+fn take_in(path: str, library: str, wish: lab_step.Wish) -> Reply needs { std.sys.Fs } {
+    let began = std.perf.now_ns()
+    try {
+        let m = lab_import.import_step(path, library, wish.clone(), |x| -> bool { true })?
+        let id = "imported:${m.stem}"
+        let def = lab_core.PartDef { id: id.clone(), name: m.name.clone(), category: "imported", geometry: .Mesh { asset: m.asset.clone() } }
+        let to = std.path.join(library, "parts")
+        for d in [to.clone(), std.path.join(to, "imported")] { if !((try std.sys.Fs.exists(d)).ok() ?? false) { let _ = try std.sys.Fs.create_dir(d) } }
+        let name = ""
+        for b in std.bytes.of_str(m.stem) { name.push(if std.text.is_ascii_alnum(b) || b == '-' || b == '.' { "${std.text.from_utf8_lossy([b])}" } else { "_" }) }
+        let file = std.path.join(to, "imported/imported_$name.toml")
+        lab_file.write_whole(file, std.bytes.of_str(lab_catalog.part_text(def)))?
+        let err = ""
+        for s in m.skipped { err.push("warning: $s\n") }
+        let text = "wrote $file\nid:        $id\nmesh:      ${m.asset}\nfaces:     ${m.faces} read, ${m.skipped.len()} skipped\ntriangles: ${m.triangles[0]}, ${m.triangles[1]}, ${m.triangles[2]}\nsize:      ${tenth(m.size.x)} x ${tenth(m.size.y)} x ${tenth(m.size.z)} mm\nseconds:   ${seconds(std.perf.now_ns() - began)}\n"
+        Reply { code: if m.skipped.len() > 0 { 1 } else { 0 }, out: move text, err: move err }
+    } catch {
+        lab_import.ImportError { text } => Reply { code: 2, err: "error: $path: $text\n" }
+        lab_file.FileError { text } => trouble(text)
+    }
+}
+
+/// Adds the part definitions that came with a project.
+fn add_own_parts(mut parts: lab_core.Parts, p: lab_file.Project) {
+    for d in lab_catalog.project_parts([(e.name.clone(), e.data.clone()) for e in p.extras if e.name.ends_with(".toml")]).0 {
+        if parts.get(d.id).is_none() { parts.defs.push(d.clone()) }
+    }
+}
+
+/// The meshes that came with a project.
+fn shapes_of(p: lab_file.Project) -> lab_view.Shelf {
+    let out = lab_view.Shelf {}
+    for e in p.extras {
+        if !e.name.ends_with(".glb") { continue }
+        let .Some(levels) = (try lab_step.read_levels(e.data)).ok() else { continue }
+        let m = lab_render.Model { levels: [] }
+        for l in levels { m.levels.push([(lab_render.Stuff { color: math.Vec3.splat(0.5) }, k.mesh.clone()) for k in l]) }
+        out.models.push((lab_import.asset_name(e.data), move m))
+    }
+    move out
+}

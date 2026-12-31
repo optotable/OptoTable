@@ -1,0 +1,148 @@
+/// What the user has selected: one thing first, and more parts with it. It is not saved and not undone.
+namespace lab_core
+
+@derive(Eq)
+pub struct Selection {
+    first: Option<SelectionTarget> = .None
+    /// More parts, in the order they were added. Only a part can have them.
+    extra: Vec<u64> = []
+}
+
+pub fn SelectionTarget.is_in(t: SelectionTarget, d: Document) -> bool {
+    match t { .Node(id) => d.node_index(id).is_some(), .Platform(id) => d.platform_index(id).is_some(), .Room => true }
+}
+
+pub fn Selection.of(t: SelectionTarget) -> Selection { Selection { first: .Some(t) } }
+
+pub fn Selection.of_nodes(ids: [u64]) -> Selection {
+    if ids.len() == 0 { return Selection {} }
+    Selection { first: .Some(.Node(ids[0])), extra: [x for x in ids[1..]] }
+}
+
+/// The part that was selected first; 0 for none.
+pub fn Selection.node(s: Selection) -> u64 { if s.first is .Some(t) && t is .Node(id) { id } else { 0 } }
+/// The selected table; 0 for none.
+pub fn Selection.platform(s: Selection) -> u64 { if s.first is .Some(t) && t is .Platform(id) { id } else { 0 } }
+
+/// Every selected part, the first one first.
+pub fn Selection.nodes(s: Selection) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.node() != 0 { out.push(s.node()); for x in s.extra { out.push(x) } }
+    move out
+}
+
+pub fn Selection.has(s: Selection, id: u64) -> bool { id != 0 && s.node() != 0 && (s.node() == id || s.extra.contains(id)) }
+
+/// The same selection without what is no longer in the project.
+pub fn Selection.kept(s: Selection, d: Document) -> Selection {
+    let .Some(t) = s.first else { return Selection {} }
+    if !t.is_in(d) { return Selection {} }
+    if !(t is .Node(_)) { return Selection.of(t) }
+    let extra: Vec<u64> = []
+    for x in s.extra { if x != s.node() && d.node_index(x).is_some() && !extra.contains(x) { extra.push(x) } }
+    Selection { first: .Some(t), extra: move extra }
+}
+
+/// The bottom parts of the stacks that these parts are in, each once.
+pub fn Document.chain_roots(d: Document, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { let r = d.chain_root(id); if !out.contains(r) { out.push(r) } }
+    move out
+}
+
+/// The group that a bottom part belongs to.
+pub fn Document.group_of(d: Document, id: u64) -> Option<u64> {
+    for g in d.groups { if g.members.contains(id) { return .Some(g.id) } }
+    .None
+}
+
+priv fn members(d: Document, group: u64) -> Vec<u64> { if d.group_index(group) is .Some(i) { d.groups[i].members.clone() } else { [] } }
+
+/// The group, when exactly its members are selected.
+pub fn Selection.whole_group(s: Selection, d: Document) -> Option<u64> {
+    let .Some(g) = d.group_of(s.node()) else { return .None }
+    let all = members(d, g)
+    for x in s.extra { if !all.contains(x) { return .None } }
+    for m in all { if !s.has(m) { return .None } }
+    .Some(g)
+}
+
+/// A whole stack: its bottom part first, then every part on it.
+pub fn Selection.stack(d: Document, id: u64) -> Selection {
+    let root = d.chain_root(id)
+    Selection { first: .Some(.Node(root)), extra: d.descendants(root) }
+}
+
+/// A plain click: one part, or the whole group of a part. A second click takes the part alone.
+pub fn Selection.click(s: Selection, d: Document, hit: Option<SelectionTarget>) -> Selection {
+    let .Some(t) = hit else { return Selection {} }
+    let .Node(id) = t else { return Selection.of(t) }
+    let root = d.chain_root(id)
+    if d.group_of(root) is .Some(g) {
+        if s.whole_group(d) == .Some(g) { return Selection.of(t) }
+        return Selection { first: .Some(.Node(root)), extra: [m for m in members(d, g) if m != root] }
+    }
+    Selection.of(t)
+}
+
+/// A click in the 3D view. `ctrl` adds or takes away a part. `alt`, or a click on the part that is already
+/// selected, takes its whole stack. A click on the selected thing itself clears the selection.
+pub fn Selection.click_view(s: Selection, d: Document, hit: Option<SelectionTarget>, ctrl: bool, alt: bool) -> Selection {
+    if ctrl {
+        let .Some(t) = hit else { return s.clone() }
+        return if t is .Node(id) { s.toggle(id) } else { Selection.of(t) }
+    }
+    let again = hit.is_some() && s.extra.len() == 0 && s.first == hit
+    if hit is .Some(t) && t is .Node(id) {
+        let stacked = d.chain_root(id) != id || d.descendants(id).len() > 0
+        if stacked && (alt || again) { return Selection.stack(d, id) }
+    }
+    if again { return Selection {} }
+    s.click(d, hit)
+}
+
+/// A right click keeps the selection when it hits a selected part.
+pub fn Selection.right_click(s: Selection, d: Document, hit: Option<SelectionTarget>) -> Selection {
+    if hit is .Some(t) && t is .Node(id) && s.has(id) { return s.clone() }
+    s.click(d, hit)
+}
+
+/// Ctrl and a click: adds a part or takes it away. The last one added follows a first one that goes.
+pub fn Selection.toggle(s: Selection, id: u64) -> Selection {
+    let first = s.node()
+    if first == 0 { return Selection.of(.Node(id)) }
+    if first == id {
+        let n = s.extra.len()
+        if n == 0 { return Selection {} }
+        return Selection { first: .Some(.Node(s.extra[n - 1])), extra: [x for x in s.extra[0..n - 1]] }
+    }
+    let extra: Vec<u64> = [x for x in s.extra if x != id]
+    if extra.len() == s.extra.len() { extra.push(id) }
+    Selection { first: .Some(.Node(first)), extra: move extra }
+}
+
+/// Shift and a click in a list: everything from the first part to this one. `rows` are the parts of the list.
+pub fn Selection.range(s: Selection, rows: [u64], id: u64) -> Selection {
+    let first = s.node()
+    if first == 0 { return Selection.of(.Node(id)) }
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i] == first { a = .Some(i) }; if rows[i] == id { b = .Some(i) } }
+    let extra: Vec<u64> = []
+    if a is .Some(x) && b is .Some(y) {
+        let lo = std.num.min(x, y)
+        for i in lo..std.num.max(x, y) + 1 { let r = rows[i]; if r != 0 && r != first && !extra.contains(r) { extra.push(r) } }
+    } else {
+        extra = s.extra.clone()
+        if id != first && !extra.contains(id) { extra.push(id) }
+    }
+    Selection { first: .Some(.Node(first)), extra: move extra }
+}
+
+/// A click on a row of the scene list. A second plain click clears the selection.
+pub fn Selection.click_row(s: Selection, rows: [u64], id: u64, ctrl: bool, shift: bool) -> Selection {
+    if ctrl { return s.toggle(id) }
+    if shift { return s.range(rows, id) }
+    if s.node() == id && s.extra.len() == 0 { return Selection {} }
+    Selection.of(.Node(id))
+}

@@ -1,0 +1,205 @@
+/// What is drawn by hand on the 2D page: its text, its outline and its drawing, by LabSetup's rules.
+namespace lab_draw
+
+/// The height of the names on a small drawing, in millimetres.
+const TAG_FONT: f64 = 12.0
+fn tag_size(text: str, font: f64) -> math.DVec2 { math.DVec2.new(0.58 * font * text.char_count().to_f64(), font) }
+
+fn perp(d: math.DVec2) -> math.DVec2 { math.DVec2.new(-d.y, d.x) }
+/// `v` turned by the angle whose direction is `by`.
+priv fn spun(v: math.DVec2, by: math.DVec2) -> math.DVec2 { math.DVec2.new(v.x * by.x - v.y * by.y, v.x * by.y + v.y * by.x) }
+
+/// The corners of a box of a symbol: `at` its origin, turned by `angle` radians.
+fn placed_box(lo: math.DVec2, hi: math.DVec2, at: math.DVec2, angle: f64, scale: f64, flip: bool) -> Vec<math.DVec2> {
+    let by = toward(angle)
+    let k = if flip { -1.0 } else { 1.0 }
+    [at.add(spun(math.DVec2.new(c.0, c.1 * k), by).scale(scale)) for c in [(lo.x, lo.y), (hi.x, lo.y), (hi.x, hi.y), (lo.x, hi.y)]]
+}
+
+/// The corners of a symbol that stands on the page by itself. One that nobody knows is a small box.
+fn symbol_corners(all: Vec<Symbol>, n: lab_core.PageNote) -> Vec<math.DVec2> {
+    let lo = math.DVec2.new(-20.0, -12.0)
+    let hi = math.DVec2.new(20.0, 12.0)
+    if symbol_at(all, n.symbol) is .Some(i) { lo = all[i].lo; hi = all[i].hi }
+    placed_box(lo, hi, n.a(), lab_core.to_radians(n.rotation), n.size, n.flip)
+}
+
+/// The text that a note shows: a dimension without its own shows its length.
+fn note_text(all: Vec<Symbol>, n: lab_core.PageNote) -> str {
+    if n.kind == .Dimension && n.text == "" { return "${std.text.fmt_f64_fixed(n.a().distance(n.b()), 0)} mm" }
+    if n.is_symbol() && n.text == "" && symbol_at(all, n.symbol).is_none() { return if n.symbol == "" { "?" } else { n.symbol.clone() } }
+    n.text.clone()
+}
+
+/// The text of a symbol goes under it, but into an empty box or circle: it says what the box is.
+priv fn labelled_inside(all: Vec<Symbol>, n: lab_core.PageNote) -> bool { n.is_symbol() && (n.symbol == "blank-box" || n.symbol == "circle-node" || symbol_at(all, n.symbol).is_none()) }
+
+/// The middle of the text of a note: in a box, behind the start of an arrow, beside a line.
+fn note_label_at(all: Vec<Symbol>, n: lab_core.PageNote, tag_font: f64) -> math.DVec2 {
+    let a = n.a()
+    let b = n.b()
+    let d = b.sub(a).normalize_or_zero()
+    let mid = a.add(b).scale(0.5)
+    if n.is_symbol() {
+        let r = box_of(symbol_corners(all, n))
+        return if labelled_inside(all, n) { r.0.add(r.1).scale(0.5) } else { math.DVec2.new((r.0.x + r.1.x) / 2.0, r.1.y + tag_font * 0.9) }
+    }
+    if n.is_box() { return mid }
+    if n.is_text() { return a }
+    if n.shape == .None && n.kind == .Arrow {
+        // Far enough that a long text does not cover the start of the arrow.
+        let half = tag_size(n.text, tag_font * n.size).scale(0.5)
+        return a.sub(d.scale(d.x.abs() * half.x + d.y.abs() * half.y + tag_font * 0.4))
+    }
+    // Above the line, whichever way it was drawn.
+    let half = if n.is_beam() { n.d1.max(n.d2).max(if n.focus.is_some() { n.focus_d } else { 0.0 }) / 2.0 } else { 0.0 }
+    let up = if d.x < 0.0 { perp(d) } else { perp(d).scale(-1.0) }
+    mid.add(up.scale(tag_font * 0.8 * n.size + half))
+}
+
+/// The height of the text of a note. The size of a symbol is its scale, not that of its text.
+fn note_font(all: Vec<Symbol>, n: lab_core.PageNote, tag_font: f64) -> f64 {
+    if !n.is_symbol() { return tag_font * n.size }
+    if !labelled_inside(all, n) { return tag_font }
+    // Small enough for the box, and level however the box is turned.
+    let c = symbol_corners(all, n)
+    let mid = c[0].add(c[2]).scale(0.5)
+    let room: Vec<f64> = []
+    for dir in [math.DVec2.new(1.0, 0.0), math.DVec2.new(0.0, 1.0)] { room.push(if clip_convex(mid.sub(dir.scale(1e4)), mid.add(dir.scale(1e4)), c) is .Some(k) { (k.1 - k.0) * 2e4 } else { 0.0 }) }
+    let letters = tag_size(note_text(all, n), 1.0).x.max(1e-9)
+    tag_font.min(0.88 * room[0] / letters).min(0.7 * room[1]).max(tag_font * 0.35)
+}
+
+/// A beam that was drawn by hand, joined to nothing.
+fn hand_strip(n: lab_core.PageNote) -> Strip {
+    let focus: Option<(f64, f64)> = if n.focus is .Some(f) && f.is_finite() { .Some((f, half_of(n.focus_d))) } else { .None }
+    Strip { a: n.a(), b: n.b(), half: by_hand(half_of(n.d1), half_of(n.d2), focus), from: .None }
+}
+priv fn half_of(d: f64) -> f64 { if d.is_finite() { d.clamp(0.0, 1e4) / 2.0 } else { 0.0 } }
+
+/// One closed line around both sides of a strip.
+fn around(sides: (Vec<math.DVec2>, Vec<math.DVec2>)) -> Vec<math.DVec2> {
+    let out = sides.0.clone()
+    for k in 0..sides.1.len() { out.push(sides.1[sides.1.len() - 1 - k]) }
+    move out
+}
+
+/// What a symbol or a beam that was drawn by hand covers; nothing for other notes.
+fn note_area(all: Vec<Symbol>, n: lab_core.PageNote) -> Vec<math.DVec2> {
+    if n.is_symbol() { return symbol_corners(all, n) }
+    if n.is_beam() { let s = sides([hand_strip(n)]); return around((s[0].0.clone(), s[0].1.clone())) }
+    []
+}
+
+/// The line that a note is drawn along, closed for a box. Nothing for a text.
+pub fn note_path(all: Vec<Symbol>, n: lab_core.PageNote) -> Vec<math.DVec2> {
+    if n.is_symbol() || n.is_beam() { return note_area(all, n) }
+    let a = n.a()
+    let b = n.b()
+    if n.is_text() { return [] }
+    match n.shape {
+        .Rect => [a, math.DVec2.new(b.x, a.y), b, math.DVec2.new(a.x, b.y)]
+        .Ellipse => { let m = a.add(b).scale(0.5); let h = b.sub(a).scale(0.5); [m.add(math.DVec2.new(toward(i.to_f64() / 48.0 * 2.0 * std.f64.PI).x * h.x, toward(i.to_f64() / 48.0 * 2.0 * std.f64.PI).y * h.y)) for i in 0..48] }
+        _ => [a, b]
+    }
+}
+
+/// The points by which a selected note is changed: where, and whether each moves `x2` (not `x`) and `y2` (not `y`).
+pub fn note_handles(n: lab_core.PageNote) -> Vec<(math.DVec2, bool, bool)> {
+    let ends: Vec<(bool, bool)> = if n.is_text() || n.is_symbol() { [] } else if n.is_box() { [(false, false), (true, false), (true, true), (false, true)] } else { [(false, false), (true, true)] }
+    [(math.DVec2.new(if e.0 { n.x2 } else { n.x }, if e.1 { n.y2 } else { n.y }), e.0, e.1) for e in ends]
+}
+
+/// Black or white, whichever reads better on a colour.
+priv fn contrast(color: str) -> str {
+    let c = rgb_of(color)
+    if 0.299 * c.r.to_f64() + 0.587 * c.g.to_f64() + 0.114 * c.b.to_f64() > 150.0 { "#111111" } else { "#ffffff" }
+}
+
+/// The colour of the text of a note, given the ink of the page.
+fn note_ink(n: lab_core.PageNote, ink: str, theme: lab_core.PageTheme) -> str {
+    let color = if theme != .BlackWhite && lab_core.is_hex_color(n.color) { n.color.clone() } else { ink.clone() }
+    if n.is_box() && n.fill == .Solid { contrast(color) } else { move color }
+}
+
+/// One note as SVG. A symbol and a beam are drawn with those of the 3D parts: here is only their text.
+fn draw_note(all: Vec<Symbol>, n: lab_core.PageNote, tag_font: f64, u: f64, ink: str, theme: lab_core.PageTheme) -> str {
+    let a = n.a()
+    let b = n.b()
+    let color = if theme != .BlackWhite && lab_core.is_hex_color(n.color) { n.color.clone() } else { ink.clone() }
+    let d = b.sub(a).normalize_or_zero()
+    let k = std.f64.sqrt(n.width)
+    // The ticks and the head stay whole lines when the rest is dashed.
+    let dash = if n.dash { " stroke-dasharray=\"${f1(4.0 * u * k)} ${f1(3.0 * u * k)}\"" } else { "" }
+    let fill = match n.fill { .None => "fill=\"none\"", .Light => "fill=\"$color\" fill-opacity=\"0.15\"", .Solid => "fill=\"$color\"" }
+    let lo = a.min(b)
+    let size = a.max(b).sub(lo)
+    let drawing = match n.shape {
+        .Rect => "<rect x=\"${f1(lo.x)}\" y=\"${f1(lo.y)}\" width=\"${f1(size.x)}\" height=\"${f1(size.y)}\" $fill$dash/>"
+        .Ellipse => "<ellipse cx=\"${f1(lo.x + size.x / 2.0)}\" cy=\"${f1(lo.y + size.y / 2.0)}\" rx=\"${f1(size.x / 2.0)}\" ry=\"${f1(size.y / 2.0)}\" $fill$dash/>"
+        .Line => "<g$dash>${line_tag(a, b)}/></g>"
+        .Symbol | .Beam => ""
+        .None => match n.kind {
+            .Text => ""
+            .Arrow => {
+                let grow = std.f64.sqrt(n.width.max(1.0))
+                let back = b.sub(d.scale(4.0 * u * grow))
+                let wing = perp(d).scale(2.0 * u * grow)
+                let p = back.add(wing)
+                let q = back.sub(wing)
+                "<g$dash>${line_tag(a, back)}/></g><path d=\"M ${f1(b.x)} ${f1(b.y)} L ${f1(p.x)} ${f1(p.y)} L ${f1(q.x)} ${f1(q.y)} Z\" fill=\"$color\" stroke=\"none\"/>"
+            }
+            .Dimension => {
+                let tick = perp(d).scale(3.0 * u)
+                "<g$dash>${line_tag(a, b)}/></g>${line_tag(a.sub(tick), a.add(tick))}/>${line_tag(b.sub(tick), b.add(tick))}/>"
+            }
+        }
+    }
+    let text = note_text(all, n)
+    let label = ""
+    if text != "" {
+        let at = note_label_at(all, n, tag_font)
+        let font = note_font(all, n, tag_font)
+        label = "<text x=\"${f1(at.x)}\" y=\"${f1(at.y + font * 0.35)}\" font-size=\"${f1(font)}\" fill=\"${note_ink(n, ink, theme)}\" stroke=\"none\">${escape(text)}</text>"
+    }
+    if drawing == "" && label == "" { return "" }
+    "<g stroke=\"$color\" stroke-width=\"${f2(0.8 * u * n.width)}\">$drawing$label</g>"
+}
+
+/// The words of a symbol, as outlines.
+const WORDS: str = "<path class=\"solid label\""
+
+/// A symbol that is mirrored across its axis and then turned: its words are mirrored once more about their
+/// middle, so that they read as usual and do not stand on their heads.
+fn upright(drawing: str, turn: f64) -> str {
+    let across = std.f64.cos(lab_core.to_radians(turn)) < -1e-6
+    let pieces = std.text.split(drawing, WORDS)
+    let out = pieces[0].clone()
+    for i in 1..pieces.len() {
+        let ring: Vec<math.DVec2> = []
+        if spot(pieces[i], " d=\"") is .Some(k) {
+            let rest = pieces[i][k + 4..]
+            let end = (try rest.find("\"")).ok() ?? rest.len()
+            let last: Option<f64> = .None
+            for w in numbers_in(rest[0..end]) { if last is .Some(x) { ring.push(math.DVec2.new(x, w)); last = .None } else { last = .Some(w) } }
+        }
+        let b = box_of(ring)
+        let sum = b.0.add(b.1)
+        out.push("$WORDS transform=\"translate(${f3(if across { sum.x } else { 0.0 })} ${f3(if across { 0.0 } else { sum.y })}) scale(${if across { "-1 1" } else { "1 -1" }})\"${pieces[i]}")
+    }
+    move out
+}
+
+/// The numbers of a path such as "M1 2 L3 4 Z".
+priv fn numbers_in(d: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let from: u64 = 0
+    let end = d.len()
+    for i in 0..end + 1 {
+        let part = i < end && (std.text.is_ascii_digit(d.byte(i)) || d.byte(i) == '.' || d.byte(i) == '-')
+        if part { continue }
+        if i > from { if (try std.num.parse_f64(d[from..i])).ok() is .Some(x) { out.push(x) } }
+        from = i + 1
+    }
+    move out
+}

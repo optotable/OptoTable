@@ -1,0 +1,141 @@
+/// File windows, links and folders on Linux. Blood's own package does nothing there, and the way of the desktops
+/// (xdg-desktop-portal) needs D-Bus, for which Blood has no library. So the small programs of the desktops show the
+/// file window: zenity (GNOME and others) or kdialog (KDE). Each path is its own argument; no shell reads it.
+namespace lab_dialogs
+
+/// What the user reads when neither of them is there.
+pub const NO_PROGRAM: str = "There is no program that shows file windows. Install zenity or kdialog."
+
+/// The words for the user when a file window did not open.
+pub fn trouble(e: Error) -> str { if e == (Error.Failed { message: NO_PROGRAM }) { NO_PROGRAM } else { "The file dialog could not be opened." } }
+
+/// The patterns of a file filter, in small and capital letters.
+priv fn patterns(kinds: Vec<str>) -> str { std.text.join([ "*.$k *.${std.text.upper(k)}" for k in kinds], " ") }
+
+/// Where the window begins: a folder with "/" at its end, and the name in it.
+priv fn begin(directory: Option<str>, name: str) -> str {
+    let d = directory ?? ""
+    if d == "" { if name == "" { "" } else { "./$name" } } else if d.ends_with("/") { "$d$name" } else { "$d/$name" }
+}
+
+/// What zenity is told.
+pub fn zenity_open(o: OpenFileOptions) -> Vec<str> {
+    let a: Vec<str> = ["--file-selection", "--title=${o.title ?? "Open"}"]
+    if o.can_choose_directories { a.push("--directory") }
+    if o.allows_multiple { a.push("--multiple"); a.push("--separator=\n") }
+    let at = begin(o.directory, "")
+    if at != "" { a.push("--filename=$at") }
+    if o.allowed_extensions.len() > 0 { a.push("--file-filter=${patterns(o.allowed_extensions)}") }
+    move a
+}
+
+pub fn zenity_save(o: SaveFileOptions) -> Vec<str> {
+    let a: Vec<str> = ["--file-selection", "--save", "--confirm-overwrite", "--title=${o.title ?? "Save"}"]
+    let at = begin(o.directory, o.default_name ?? "")
+    if at != "" { a.push("--filename=$at") }
+    if o.allowed_extensions.len() > 0 { a.push("--file-filter=${patterns(o.allowed_extensions)}") }
+    move a
+}
+
+pub fn kdialog_open(o: OpenFileOptions) -> Vec<str> {
+    let at = begin(o.directory, "")
+    if at == "" { at = "." }
+    if o.can_choose_directories { return ["--title", (o.title ?? "Open").clone(), "--getexistingdirectory", at] }
+    let a: Vec<str> = ["--title", (o.title ?? "Open").clone()]
+    if o.allows_multiple { a.push("--multiple"); a.push("--separate-output") }
+    a.push("--getopenfilename")
+    a.push(move at)
+    if o.allowed_extensions.len() > 0 { a.push(patterns(o.allowed_extensions)) }
+    move a
+}
+
+pub fn kdialog_save(o: SaveFileOptions) -> Vec<str> {
+    let at = begin(o.directory, o.default_name ?? "")
+    let a: Vec<str> = ["--title", (o.title ?? "Save").clone(), "--getsavefilename", if at == "" { "." } else { at }]
+    if o.allowed_extensions.len() > 0 { a.push(patterns(o.allowed_extensions)) }
+    move a
+}
+
+/// The path that is written: with the first of the endings when it has none of them.
+pub fn with_ending(path: str, kinds: Vec<str>) -> str {
+    let small = std.text.lower(path)
+    if kinds.len() == 0 || kinds.any({ k => small.ends_with(".$k") }) { path.clone() } else { "$path.${kinds[0]}" }
+}
+
+/// Runs a program and waits for its end. None when it is not there.
+priv fn say(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } fails { Error } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    try { .Some(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { .None } else { fail .Failed { message: "$program could not be started" } } }
+}
+
+/// The lines that the file window gives; none when the user closed it.
+priv fn asked(zenity: Vec<str>, kdialog: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let got = say("zenity", zenity)?
+    if got.is_none() { got = say("kdialog", kdialog)? }
+    let .Some(o) = got else { fail .Failed { message: NO_PROGRAM } }
+    match o.status {
+        .Code(0) => [l.clone() for l in std.text.split(o.stdout, "\n") if l != ""]
+        .Code(1) => []
+        _ => fail .Failed { message: "the file window ended with an error" }
+    }
+}
+
+/// The whole path of a folder: zenity forgets one that is named from where the program was started.
+priv fn whole(d: Option<str>) -> Option<str> needs { std.sys.Fs } { if d is .Some(x) && x != "" { .Some((try std.sys.Fs.resolve(x)).ok() ?? x.clone()) } else { .None } }
+
+fn linux_open(o: OpenFileOptions) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let o = o.clone()
+    o.directory = whole(o.directory)
+    let l = asked(zenity_open(o), kdialog_open(o))?
+    if l.len() == 0 { .None } else { .Some(move l) }
+}
+
+fn linux_save(o: SaveFileOptions) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let o = o.clone()
+    o.directory = whole(o.directory)
+    while true {
+        let l = asked(zenity_save(o), kdialog_save(o))?
+        if l.len() == 0 { return .None }
+        let path = with_ending(l[0], o.allowed_extensions)
+        // The file window asked about a file with the typed name, not about the one with the ending.
+        if path == l[0] || !((try std.sys.Fs.exists(path)).ok() ?? false) { return .Some(path) }
+        let ask = "${std.path.file_name(path) ?? path} is already there. Replace it?"
+        let sure = say("zenity", ["--question", "--no-markup", "--title=${o.title ?? "Save"}", "--text=$ask"])?
+        if sure.is_none() { sure = say("kdialog", ["--title", (o.title ?? "Save").clone(), "--yesno", ask])? }
+        if sure is .Some(s) && s.status == .Code(0) { return .Some(path) }
+    }
+    .None
+}
+
+/// Starts a program that goes on by itself. Nobody waits for it.
+priv fn start(program: str, arg: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    c.args = [arg.clone()]
+    let o = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    if std.sys.spawn_io(c, o)?.detach() is .Err(e) { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail error }
+}
+
+fn linux_show(what: str) needs { std.sys.Process } fails { Error } { try { start("xdg-open", what)? } catch { std.sys.IoError { .. } => fail .Failed { message: "xdg-open could not be started" } } }
+
+/// Shows a folder in the program of the system for files.
+pub fn show_folder(path: str) needs { std.sys.Process } {
+    if lab_system.here() != .Windows { let _ = try start(lab_system.here().opener(), path); return }
+    let cmd = std.sys.command(lab_system.here().opener())
+    cmd.args = [lab_system.shown(path)]
+    let _ = try { let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?; c.close_stdin(); let _ = c.close()? } catch { _ => {} }
+}
+
+test "the programs for file windows get each path as one argument" {
+    let o = OpenFileOptions { title: .Some("Open a \"project\"; ls"), directory: .Some("/home/ann/Lab A"), allowed_extensions: ["labsetup", "json"] }
+    assert zenity_open(o) == ["--file-selection", "--title=Open a \"project\"; ls", "--filename=/home/ann/Lab A/", "--file-filter=*.labsetup *.LABSETUP *.json *.JSON"]
+    assert kdialog_open(o) == ["--title", "Open a \"project\"; ls", "--getopenfilename", "/home/ann/Lab A/", "*.labsetup *.LABSETUP *.json *.JSON"]
+    let many = OpenFileOptions { allows_multiple: true }
+    assert zenity_open(many) == ["--file-selection", "--title=Open", "--multiple", "--separator=\n"] && kdialog_open(many) == ["--title", "Open", "--multiple", "--separate-output", "--getopenfilename", "."]
+    let folder = OpenFileOptions { can_choose_files: false, can_choose_directories: true }
+    assert zenity_open(folder).contains("--directory") && kdialog_open(folder) == ["--title", "Open", "--getexistingdirectory", "."]
+    let save = SaveFileOptions { title: .Some("Save"), default_name: .Some("--help"), allowed_extensions: ["csv"] }
+    assert zenity_save(save).contains("--filename=./--help") && kdialog_save(save) == ["--title", "Save", "--getsavefilename", "./--help", "*.csv *.CSV"]
+    assert with_ending("/a/โต๊ะ", ["labsetup"]) == "/a/โต๊ะ.labsetup" && with_ending("/a/b.LABSETUP", ["labsetup"]) == "/a/b.LABSETUP" && with_ending("/a/b", []) == "/a/b"
+    assert trouble(.Failed { message: NO_PROGRAM }).contains("zenity") && trouble(.Unsupported) == "The file dialog could not be opened."
+}

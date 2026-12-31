@@ -1,0 +1,22 @@
+/// Fields and buttons that know the project: what a field holds, and whether an action can run.
+namespace lab_app
+
+/// A text button that runs an action by its id: it is grey when the action is planned or cannot run now.
+pub fn action_pill(s: State, mut v: ui.View<Msg>, label: str, t: lab_widgets.Look, id: str, tone: u64, w: ui.Sizing) {
+    lab_widgets.pill_w(mut v, id, label, t, can_run(s, id), tone, w, "", .Run(id.clone()))
+}
+
+/// The same as a plain text button of the bar above the picture.
+pub fn action_button(s: State, mut v: ui.View<Msg>, label: str, t: lab_widgets.Look, active: bool, id: str) { lab_widgets.tool_button(mut v, id, label, t, active, can_run(s, id), .Run(id.clone())) }
+
+/// A field that keeps what is typed until Enter or until something else is clicked. Escape gives the old
+/// text back. The unit stands small behind the number. `off` says why it cannot be changed; empty when it can.
+pub fn edit_field(s: State, mut v: ui.View<Msg>, key: str, label: str, e: Edit, t: lab_widgets.Look, w: ui.Sizing, h: f32, face: ui.Font, unit: str, off: str) {
+    let text = field_text(s, e)
+    let plain = e == .Name || e == .Table(.Name) || e is .Pin(_)
+    let words = plain || e == .Note || e is .Table(.ZoneName(_)) || e is .Room(.DoorName(_)) || e == .Page(.Label) || e == .Page(.Text) || e == .Page(.Name) || e == .Page(.Color)
+    let hint = if e is .Price(_) { "—" } else if e == .Page(.Text) && label != "Length" { "" } else { label }
+    lab_widgets.value_field(mut v, key, label, text, t, lab_widgets.FieldLook { w, h, face, hint: hint.clone(), unit: unit.clone(), words, middle: e is .Page(_), plain, off: off.clone() }) { x =>
+        match x { .Type(q) => .Type(e, q.clone()), .Done => .Done, .Drop => .Drop, .Leave => .Commit }
+    }
+}

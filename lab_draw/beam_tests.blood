@@ -1,0 +1,111 @@
+namespace lab_draw
+
+priv const EAST: math.DVec3 = math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }
+priv fn spot3(x: f64, y: f64) -> math.DVec3 { math.DVec3.new(x, y, 0.0) }
+priv fn glass(node: u64, kind: lab_optics.PortKind, x: f64, y: f64, nx: f64, ny: f64) -> lab_optics.Port {
+    lab_optics.Port { node, port: "p", kind, origin: spot3(x, y), normal: spot3(nx, ny).normalize_or_zero() }
+}
+priv fn person(id: u64, name: str) -> lab_core.Node { lab_core.Node { id, name: name.clone(), part: "test" } }
+
+/// Laser 1, a polarizing splitter 2, a detector 3 straight on and 4 to the side.
+priv fn split() -> (lab_core.Document, lab_optics.Trace, Vec<lab_optics.Port>) {
+    let ports: Vec<lab_optics.Port> = [glass(1, .Source, 0.0, 0.0, 1.0, 0.0), glass(2, .Pbs, 200.0, 0.0, 1.0, -1.0), glass(3, .Stop, 400.0, 0.0, 1.0, 0.0), glass(4, .Stop, 200.0, 300.0, 0.0, 1.0)]
+    let d = lab_core.Document.new("split")
+    d.nodes = [person(1, "Laser"), person(2, "PBS"), person(3, "D1"), person(4, "D2")]
+    let t = lab_optics.trace([lab_optics.Source { node: 1, origin: spot3(0.0, 0.0), dir: EAST, pol: lab_optics.Polarization { azimuth_deg: 30.0 } }], ports)
+    (move d, move t, move ports)
+}
+
+test "the ways of the beams part at the splitter" {
+    let x = split()
+    let ways = beam_paths(x.1)
+    assert ways == [[0, 1], [0, 2]]
+    assert path_key_of(x.1, ways[0]) == "1:2p,3p" && path_key_of(x.1, ways[1]) == "1:2p,4p"
+    let rows = path_rows(x.0, x.1, x.2, [])
+    assert [r.text.clone() for r in rows] == ["Laser", "PBS", "T · p · 75 % → D1", "R · s · 25 % → D2"]
+    assert [r.detail.clone() for r in rows] == ["780 nm", "2 paths", "400 mm", "500 mm"]
+    assert [r.level for r in rows] == [0, 1, 2, 2]
+    assert path_rows(x.0, x.1, x.2, ["src:1"]).len() == 1 && path_rows(x.0, x.1, x.2, [rows[1].key.clone()]).len() == 2
+    assert strongest_through(x.1, 0) == [0, 1] && strongest_through(x.1, 2) == [0, 2]
+}
+
+test "the profile of a split beam" {
+    let x = split()
+    let .Some(v) = beam_profile(x.0, x.1, x.2, [0u64, 1]) else { assert false; return }
+    assert v.title == "Laser → PBS (T) → D1 · 400 mm" && (v.length - 400.0).abs() < 1e-9
+    assert v.points.len() == 66 && (v.points[65].x - 400.0).abs() < 1e-9
+    for p in v.points { let .Some(r) = v.reading(x.1, p.x) else { assert false; return }; assert (r.w - p.y).abs() < 1e-9 }
+    assert v.stubs.len() == 1 && v.stubs[0].text == "R · s · 25 % → D2" && v.stubs[0].key == "1:2p,4p" && (v.stubs[0].z - 200.0).abs() < 1e-9
+    assert v.power.len() == 2 && (v.power[1].share - 0.75).abs() < 1e-12 && v.power[0].pol == "lin 30°" && v.power[1].pol == "lin 0°"
+    let .Some(k) = v.tightest() else { assert false; return }
+    assert v.optics[k].label == "PBS (T)"
+    let .Some(r) = v.reading(x.1, 160.0) else { assert false; return }
+    let .Some(z) = v.z_of(x.1, r.at) else { assert false; return }
+    assert (z - 160.0).abs() < 1e-6 && v.z_of(x.1, r.at.add(math.DVec3.new(0.0, 0.0, 50.0))).is_none()
+}
+
+test "a beam that comes back starts pass two" {
+    let t = lab_optics.trace([lab_optics.Source { node: 1, origin: spot3(0.0, 0.0), dir: EAST }], [glass(2, .Mirror, 100.0, 0.0, 1.0, 0.0)])
+    let d = lab_core.Document.new("back")
+    let .Some(v) = beam_profile(d, t, [], [0u64, 1]) else { assert false; return }
+    assert v.passes == [100.0]
+    let .Some(first) = v.reading(t, 50.0) else { assert false; return }
+    let .Some(second) = v.reading(t, 150.0) else { assert false; return }
+    let .Some(exit) = v.reading(t, 0.0) else { assert false; return }
+    assert first.pass == 1 && second.pass == 2 && std.f64.is_infinite(exit.r) && second.r > 0.0
+    assert percent(0.001) == "< 1 %" && percent(0.254) == "25 %" && percent(0.0) == "0 %"
+}
+
+priv fn pixel(pic: Vec<u8>, i: u64, j: u64) -> (u8, u8, u8) { let k = 4 * (j * 101 + i); (pic[k], pic[k + 1], pic[k + 2]) }
+
+test "a spot has the size of the beam at that point" {
+    let x = split()
+    let .Some(s) = beam_camera(x.1, spot3(120.0, 0.0)) else { assert false; return }
+    let zr = std.f64.PI * 0.25 / 780e-6
+    let w = 0.5 * std.f64.sqrt(1.0 + (120.0 / zr) * (120.0 / zr))
+    assert (s.w - w).abs() < 1e-9 && s.source == 1 && s.distance == 120.0 && s.passes == 1 && (s.peak - 0.25 / (w * w)).abs() < 1e-12
+    assert beam_camera(x.1, spot3(120.0, 50.0)).is_none()
+    assert frame_width_mm(0.5) == 5.0 && frame_width_mm(0.3) == 2.0 && frame_width_mm(1.0) == 10.0 && frame_width_mm(0.0) == 1.0
+    assert scale_bar_mm(5.0) == 1.0 && scale_bar_mm(2.0) == 0.5 && scale_bar_mm(10.0) == 2.0
+    let pic = spot_picture(1.0, 10.1, 101, 51)
+    assert pixel(pic, 50, 25) == (255, 255, 255) && pixel(pic, 60, 25) == spot_color(std.f64.exp(-2.0)) && pixel(pic, 0, 0) == (0, 0, 0)
+    assert spot_color(0.6) == (40, 220, 40)
+}
+
+test "pins are added, renamed and taken away" {
+    let one = pin_added([], spot3(1.0, 0.0), "")? ?? []
+    assert one.len() == 1 && one[0].name == "Pin 1"
+    assert pin_added(one, spot3(1.0, 0.0), "")?.is_none()
+    let two = pin_added(one, spot3(2.0, 0.0), " After L1 ")? ?? []
+    assert two[1].name == "After L1" && next_pin_name(two) == "Pin 2"
+    let full: Vec<lab_core.BeamPin> = [lab_core.BeamPin { name: "P$i", at: spot3(i.to_f64(), 0.0) } for i in 0..MAX_PINS]
+    assert try { let _ = pin_added(full, spot3(99.0, 0.0), "")?; "" } catch { PinError { text } => text } == "Up to 8 pins. Delete one to pin another."
+    assert pin_removed(two, 2).is_none() && (pin_removed(two, 0) ?? []).len() == 1
+    assert pin_renamed(two, 0, "Pin 1")?.is_none() && (pin_renamed(two, 0, "Waist")? ?? [])[0].name == "Waist"
+    assert try { let _ = pin_renamed(two, 0, "  ")?; "" } catch { PinError { text } => text } == "a pin needs a name"
+}
+
+priv fn need(vendor: str, number: str, name: str, quantity: u64) -> BomRow { BomRow { vendor: vendor.clone(), part_number: number.clone(), name: name.clone(), spec: "", quantity, url: if vendor == "Thorlabs" { thorlabs_page(number) } else { "" } } }
+
+test "stock and prices tell what to order" {
+    let rows = [need("Thorlabs", "PH40/M", "Post Holder", 4), need("Generic", "mirror", "Mirror, 1\"", 2), need("Thorlabs", "KM100", "Kinematic Mount", 2)]
+    let book = StockBook {}
+    book.set("Thorlabs:KM100", StockEntry { unit_price: .Some(50.0), on_hand: 5 })
+    book.set("Thorlabs:PH40/M", StockEntry { unit_price: .Some(30.0), on_hand: 1 })
+    let s = order_costs(rows, book)
+    assert s.total_cost == 220.0 && s.order_cost == 90.0 && s.order_units == 5 && s.unpriced_rows == 1
+    let lines = std.text.split(order_csv(rows, book), "\r\n")
+    assert lines[1] == "Generic,mirror,\"Mirror, 1\"\"\",,2,0,2,,,"
+    assert lines[2] == "Thorlabs,PH40/M,Post Holder,,4,1,3,30.00,90.00,https://www.thorlabs.com/item/PH40_M"
+    assert order_csv([need("Evil", "=1+1", "@SUM(A1)", 2)], StockBook {}).contains("Evil,'=1+1,'@SUM(A1)")
+}
+
+test "a damaged stock file is read as far as it makes sense" {
+    assert stock_from_json("{not json").entries.len() == 0 && stock_from_json("[1, 2, 3]").entries.len() == 0
+    let b = stock_from_json("\u{feff}{\"a\": \"text\", \"b\": {\"unit_price\": -5, \"on_hand\": \"oops\"}, \"c\": {\"unit_price\": 12.5, \"on_hand\": 3}}")
+    assert b.entries.len() == 1 && b.get("c") == StockEntry { unit_price: .Some(12.5), on_hand: 3 }
+    let again = stock_from_json(b.to_json())
+    assert again.entries.len() == 1 && again.get("c") == b.get("c")
+    b.set("c", StockEntry {})
+    assert b.entries.len() == 0
+}

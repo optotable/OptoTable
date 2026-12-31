@@ -1,0 +1,129 @@
+/// LabSetup's own tests for selection, clipboard, nudge and block moves, with its expected values.
+namespace lab_core
+
+priv fn plain(id: u64, parent: Parent, attach: Attach, at: math.DVec3) -> Node {
+    Node { id, name: "n$id", part: "p", parent, attach: attach.clone(), position: at, shape: .Box { size: math.DVec3.splat(1.0) } }
+}
+
+priv fn table(id: u64) -> Platform {
+    Platform { id, name: "T$id", kind: .OpticalTable, surface: .Stainless, outline: .Rectangle { size: math.DVec2.new(1200.0, 900.0) }, thickness: 100.0, top_height: 800.0, position: math.DVec2.ZERO, rotation_z: 0.0, hole_grid: .Some(HoleGrid.metric()), support: .Fixed }
+}
+
+priv fn mate(slide: f64) -> Attach { .Mate { self_conn: "a", parent_conn: "b", slide, twist: 0.0 } }
+
+const O: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+priv fn grouped() -> Document {
+    let d = Document.new("Test")
+    d.platforms.push(table(100))
+    for id in [1u64, 2, 3] { d.nodes.push(plain(id, .Platform(100), .Free, O)) }
+    d.nodes.push(plain(4, .Node(1), .Free, O))
+    d.nodes.push(plain(5, .Platform(100), .Free, O))
+    d.groups.push(Group { id: 10, name: "Group 1", members: [1, 2, 3] })
+    d.next_id = 101
+    move d
+}
+
+priv fn sel(ids: [u64]) -> Selection { Selection.of_nodes(ids) }
+
+test "clicks select parts, groups, stacks and ranges as LabSetup does" {
+    let d = grouped()
+    let none = Selection {}
+    // Ctrl adds and takes away; the last one added follows a first one that goes.
+    assert none.toggle(1) == sel([1]) && sel([1]).toggle(2) == sel([1, 2]) && sel([1, 2, 3]).toggle(2) == sel([1, 3])
+    assert sel([1, 2, 3]).toggle(1) == sel([3, 2]) && sel([2]).toggle(2) == none
+    assert Selection.of(.Platform(100)).toggle(5) == sel([5]) && Selection.of(.Room).toggle(5) == sel([5])
+    // A member selects its group; a second click takes the part alone.
+    let whole = none.click(d, .Some(.Node(2)))
+    assert whole == sel([2, 1, 3]) && whole.whole_group(d) == .Some(10)
+    assert none.click(d, .Some(.Node(4))) == sel([1, 2, 3])
+    assert whole.click(d, .Some(.Node(2))) == sel([2]) && whole.click(d, .Some(.Node(4))) == sel([4])
+    assert whole.click(d, .None) == none && whole.click(d, .Some(.Platform(100))) == Selection.of(.Platform(100))
+    assert whole.click(d, .Some(.Node(5))) == sel([5])
+    assert sel([1, 2]).whole_group(d).is_none() && sel([1, 2, 3, 5]).whole_group(d).is_none() && sel([3, 1, 2]).whole_group(d) == .Some(10)
+    // Shift takes the rows between, and keeps the rest when a row is not shown. 0 is a row without a part.
+    assert sel([5]).range([0, 5, 6, 7], 7) == sel([5, 6, 7]) && sel([7]).range([5, 0, 6, 7], 5) == sel([7, 5, 6])
+    assert none.range([5, 6], 6) == sel([6]) && sel([1, 2]).range([3, 5], 3) == sel([1, 2, 3]) && sel([1, 3]).range([3, 5], 1) == sel([1, 3])
+    // Right clicks keep a selection that they hit.
+    assert sel([1, 5]).right_click(d, .Some(.Node(5))) == sel([1, 5]) && sel([1, 2]).right_click(d, .Some(.Node(5))) == sel([5])
+    assert sel([1, 5]).right_click(d, .None) == none
+    // Rows of the list.
+    assert none.click_row([1, 2], 2, false, false) == sel([2]) && sel([2]).click_row([1, 2], 2, false, false) == none
+    // In the 3D view: again on a stack takes all of it, again on a single part clears.
+    assert sel([4]).click_view(d, .Some(.Node(4)), false, false) == sel([1, 4]) && none.click_view(d, .Some(.Node(4)), false, true) == sel([1, 4])
+    assert sel([5]).click_view(d, .Some(.Node(5)), false, false) == none && sel([5]).click_view(d, .None, true, false) == sel([5])
+    assert sel([5]).click_view(d, .Some(.Node(2)), true, false) == sel([5, 2])
+    // What is gone from the project is gone from the selection.
+    assert sel([5, 99, 2, 2]).kept(d) == sel([5, 2]) && sel([99, 5]).kept(d) == none && Selection.of(.Platform(3)).kept(d) == none
+    assert sel([5, 2]).nodes() == [5, 2] && sel([5, 2]).has(2) && !none.has(0) && Selection.of(.Platform(100)).platform() == 100
+}
+
+test "a copied stack lands one hole further with its own parts" {
+    let d = Document.new("t")
+    d.platforms.push(table(1))
+    let holes = compute_holes(d.platforms[0])?
+    let at = LatticeIndex { i: 3, j: 4 }
+    d.nodes.push(plain(2, .Platform(1), .Hole { hole: at }, holes.position(at).extend(0.0)))
+    for id in 3u64..7 { d.nodes.push(plain(id, .Node(id - 1), mate(0.0), O)) }
+    d.next_id = 7
+    // Any part of the stack copies all of it.
+    let clip = copy_nodes(d, [6, 2])
+    assert [n.id for n in clip] == [2, 3, 4, 5, 6]
+    let got = paste_nodes(d, clip).get()?
+    let .PlaceAssembly { nodes } = got.0 else { assert false; return }
+    assert [n.id for n in nodes] == [7, 8, 9, 10, 11] && got.1 == [7]
+    assert nodes[0].attach == .Hole { hole: LatticeIndex { i: 4, j: 4 } } && nodes[0].position.x == clip[0].position.x + 25.0
+    for i in 1..nodes.len() { assert nodes[i].parent == .Node(nodes[i - 1].id) }
+    // One undo takes the copy away.
+    let h = History {}
+    let was = d.clone()
+    let twin = duplicate_nodes(d, [4]).get()?
+    let _ = h.execute(mut d, move twin.0)?
+    assert d.nodes.len() == 10
+    let _ = h.undo(mut d)?
+    assert d.content_eq(was)
+    // At the last column there is no next hole: the copy stands free one step further.
+    let last = LatticeIndex { i: holes.first.i + holes.cols.to_i64() - 1, j: 4 }
+    d.nodes = [plain(2, .Platform(1), .Hole { hole: last }, holes.position(last).extend(0.0)), plain(3, .Room, .Free, O)]
+    let far = duplicate_nodes(d, [2, 3]).get()?
+    let .PlaceAssembly { nodes: two } = far.0 else { assert false; return }
+    assert two[0].attach == .Free && two[0].position.x == holes.position(last).x + 25.0 && two[1].position.x == 25.0
+    assert paste_nodes(d, []).is_none()
+}
+
+test "groups are named, checked and taken apart" {
+    let d = grouped()
+    d.nodes.push(plain(6, .Platform(100), .Free, O))
+    d.nodes.push(plain(7, .Room, .Free, O))
+    assert next_group_name(d) == "Group 2"
+    assert why_not_grouped(d, [5]) == "Select two or more parts to group." && why_not_grouped(d, [5, 2]) == "A selected part is already in a group."
+    assert why_not_grouped(d, [5, 7]) == "Parts on different tables cannot be grouped." && why_not_grouped(d, [5, 6]) == ""
+    let h = History {}
+    let _ = h.execute(mut d, group_nodes(d, [5, 6]))?
+    assert d.groups[1].name == "Group 2" && d.groups[1].members == [5, 6]
+    let _ = h.execute(mut d, ungroup(10))?
+    assert d.groups.len() == 1 && next_group_name(d) == "Group 1"
+    let _ = h.undo(mut d)?
+    let _ = h.undo(mut d)?
+    assert d.groups.len() == 1 && d.groups[0].id == 10
+}
+
+priv fn held(kind: ConstraintKind, f: Feature) -> Constraint { Constraint { kind, child: f.clone(), parent: f.clone() } }
+
+test "a copy keeps only the constraints that it can meet where it stands" {
+    let d = grouped()
+    let up = Feature.Plane { origin: O, normal: math.DVec3.Z }
+    let side = Feature.Plane { origin: O, normal: math.DVec3.X }
+    let post = Feature.Axis { origin: O, dir: math.DVec3.Z, radius: 3.0, hole: true }
+    let rail = Feature.Axis { origin: O, dir: math.DVec3.X, radius: 3.0, hole: true }
+    let one = d.nodes.find_index({ n => n.id == 5 }) ?? 0
+    d.nodes[one].attach = .Constrained { constraints: [held(.Mate, up), held(.Flush, side), held(.Concentric, post), held(.Concentric, rail)] }
+    let from = copy_nodes(d, [5])
+    let .Some(p) = paste_nodes(d, from) else { assert false; return }
+    let .PlaceAssembly { nodes } = p.0 else { assert false; return }
+    assert nodes[0].attach is .Constrained { constraints } && constraints.len() == 2 && constraints[0].kind == .Mate && constraints[1].parent == rail
+    assert given_up(from, nodes) == 2
+    d.nodes[one].attach = .Constrained { constraints: [held(.Flush, side)] }
+    let .Some(q) = duplicate_nodes(d, [5]) else { assert false; return }
+    assert q.0 is .PlaceAssembly { nodes: l } && l[0].attach == .Free
+}

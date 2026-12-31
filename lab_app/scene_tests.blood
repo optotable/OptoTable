@@ -1,0 +1,75 @@
+/// The scene that follows edits, beside the one that is built new.
+namespace lab_app
+
+/// The faces of each part and of the beams, each part's together, by the number of the part.
+priv fn faces_by_part(s: lab_view.Scene3) -> Vec<lab_render.Face> {
+    let most: u64 = 0
+    for f in s.view.faces { most = std.num.max(most, f.node.to_u64()) }
+    // Where the faces of each part begin.
+    let from: Vec<u64> = Vec.filled(most + 2, 0u64)
+    for f in s.view.faces { from[f.node.to_u64() + 1] += 1 }
+    for i in 1..from.len() { from[i] += from[i - 1] }
+    let out = s.view.faces.clone()
+    for f in s.view.faces { let id = f.node.to_u64(); out[from[id]] = f; from[id] += 1 }
+    move out
+}
+
+priv fn why_differ(s: State) -> str {
+    let a = s.scene
+    let b = lab_view.build_with_old(s.project.doc, s.parts, s.trace, s.stale, s.veil, s.shelf)
+    if a.view.faces.len() != b.view.faces.len() { return "${a.view.faces.len()} faces, not ${b.view.faces.len()}" }
+    if a.missing != b.missing || a.view.lo != b.view.lo || a.view.hi != b.view.hi || a.view.casts.len() != b.view.casts.len() || a.view.grids.len() != b.view.grids.len() { return "the sizes" }
+    let x = faces_by_part(a)
+    let y = faces_by_part(b)
+    for i in 0..x.len() {
+        let p = x[i]
+        let q = y[i]
+        if p.a != q.a || p.b != q.b || p.c != q.c || p.na != q.na || p.flat != q.flat || p.node != q.node || p.table != q.table || a.view.stuffs[p.stuff.to_u64()] != b.view.stuffs[q.stuff.to_u64()] { return "face $i of part ${p.node}" }
+    }
+    // Each part with levels of detail finds its own triangles.
+    for c in a.view.casts {
+        let .Some(k) = b.view.casts.find_index({ d => d.node == c.node }) else { return "level of ${c.node}" }
+        for l in 0..3u64 {
+            let n = c.runs[l].1 - c.runs[l].0
+            if n != b.view.casts[k].runs[l].1 - b.view.casts[k].runs[l].0 { return "level $l of ${c.node}" }
+            if n > 0 && (a.view.faces[c.runs[l].0].node != c.node || a.view.faces[c.runs[l].1 - 1].node != c.node || a.view.faces[c.runs[l].0].a != b.view.faces[b.view.casts[k].runs[l].0].a) { return "place of ${c.node}" }
+        }
+    }
+    ""
+}
+
+priv fn work_on(mut s: State, rounds: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, lab_dialogs.Host } {
+    let dice: u64 = 77
+    for i in 0..rounds {
+        dice = (dice * 1103515245 + 12345) % 2147483648
+        let n = s.project.doc.nodes.len()
+        let k = dice / 65536 % n
+        let id = s.project.doc.nodes[k].id
+        s.picked = lab_core.Selection.of_nodes([id])
+        let what = dice / 7 % 9
+        match what {
+            0 | 1 => { let p = s.project.doc.nodes[k].position.add(math.DVec3.new(5.0, 3.0, 0.0)); let r = s.project.doc.nodes[k].rotation; s.edit(.SetPlacement { id, position: p, rotation: r }) }
+            2 => press(mut s, .Run("selection.delete"))
+            3 => press(mut s, .Run("edit.duplicate"))
+            4 | 5 => press(mut s, .Run("edit.undo"))
+            6 => press(mut s, .Run("edit.redo"))
+            7 => { s.drag_round(1); s.drag_round(5); if i % 2 == 0 { s.drop_back() } else { s.put_down() } }
+            _ => press(mut s, .Run("view.hide"))
+        }
+        let bad = why_differ(s)
+        if bad != "" { return "round $i, step $what, part $id: $bad" }
+    }
+    ""
+}
+
+test "a scene that follows edits is the scene made new" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let s = demo()
+        assert work_on(mut s, 50) == ""
+        // It really follows: another edit of the project leaves the triangles of the others where they are.
+        assert s.scene.follow(s.project.doc, s.parts, s.trace, s.stale, s.veil, s.shelf)
+        let big = State.new(lab_view.big_room(s.parts, 600), s.parts.clone())
+        assert big.scene.view.casts.len() == 600
+        assert work_on(mut big, 8) == ""
+    }
+}

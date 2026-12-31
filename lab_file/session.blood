@@ -1,0 +1,148 @@
+/// Autosave and crash recovery. Each running window owns a folder with a locked file in it, `session.json`, and
+/// `autosave.labsetup` once something was autosaved. The system takes the lock away when a program ends for any reason, so
+/// a folder whose lock can be taken belongs to a window that is gone: what it autosaved is offered again.
+namespace lab_file
+
+const LOCK: str = "lock"
+const SESSION: str = "session.json"
+pub const AUTOSAVE: str = "autosave.labsetup"
+
+/// What a window writes about itself.
+@derive(Eq)
+pub struct SessionInfo {
+    pid: u64 = 0
+    started_ms: u64 = 0
+    autosaved_ms: Option<u64> = .None
+    title: str = ""
+    /// Where the project was saved; empty for a project without a file.
+    path: str = ""
+    format: Format = .Archive
+    schema: u64 = lab_core.SCHEMA_VERSION
+    /// The mark of the project's own file, to see later whether another program changed it.
+    mark: u64 = 0
+    /// Of a project folder: the marks of its part files. 0 stands for one that could not be read.
+    parts: Vec<(str, u64)> = []
+}
+
+pub fn session_json(i: SessionInfo) -> str {
+    let place = if i.path == "" { "null" } else { "{\"path\":${std.json.encode(i.path)},\"format\":\"${if i.format == .Folder { "Folder" } else { "Archive" }}\"}" }
+    let when = if i.autosaved_ms is .Some(t) { "$t" } else { "null" }
+    "{\"format_version\":1,\"pid\":${i.pid},\"started_at_ms\":${i.started_ms},\"autosaved_at_ms\":$when,\"title\":${std.json.encode(i.title)},\"location\":$place,\"schema_version\":${i.schema},\"mark\":\"${i.mark}\",\"parts\":{${std.text.join([ "${std.json.encode(p.0)}:\"${p.1}\"" for p in i.parts], ",")}}}"
+}
+
+/// None when the text is damaged; the autosave itself is still offered then.
+pub fn session_from(text: str) -> Option<SessionInfo> {
+    let .Some(v) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let .Some(t) = v.get_view("title") else { return .None }
+    let i = SessionInfo { title: if t is .Str(s) { s.clone() } else { return .None } }
+    if v.get_view("pid") is .Some(x) { i.pid = x.as_u64() ?? 0 }
+    if v.get_view("started_at_ms") is .Some(x) { i.started_ms = x.as_u64() ?? 0 }
+    if v.get_view("autosaved_at_ms") is .Some(x) { i.autosaved_ms = x.as_u64() }
+    if v.get_view("schema_version") is .Some(x) { i.schema = x.as_u64() ?? i.schema }
+    if v.get_view("mark") is .Some(x) && x is .Str(m) { i.mark = (try std.num.parse_u64(m)).ok() ?? 0 }
+    if v.get_view("parts") is .Some(l) && l is .Object { keys, .. } { for n in 0..keys.len() { let k = keys[n].clone(); if l.get_view(k) is .Some(x) && x is .Str(m) { i.parts.push((k, (try std.num.parse_u64(m)).ok() ?? 0)) } } }
+    if v.get_view("location") is .Some(l) {
+        if l.get_view("path") is .Some(p) && p is .Str(s) { i.path = s.clone() }
+        if l.get_view("format") is .Some(f) && f is .Str(s) && s == "Folder" { i.format = .Folder }
+    }
+    .Some(move i)
+}
+
+/// The folder of this window, with its lock.
+pub linear struct Session { dir: str, lock: std.sys.Fs.Lock, info: SessionInfo }
+
+/// Makes `root/s-TIME-PID` and locks it.
+pub fn begin_session(root: str, now_ms: u64, pid: u64, title: str) -> Session needs { std.sys.Fs } fails { FileError } {
+    let at = now_ms
+    let dir = "$root/s-$at-$pid"
+    while (try std.sys.Fs.exists(dir)).ok() ?? false { at += 1; dir = "$root/s-$at-$pid" }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail FileError { text: "$dir: ${reason(e)}" } }
+    let info = SessionInfo { pid, started_ms: at, title: title.clone() }
+    let got = try { std.sys.Fs.try_lock_path("$dir/${LOCK}")? } catch { e => fail FileError { text: "$dir: ${reason(e)}" } }
+    let .Some(lock) = got else { fail FileError { text: "$dir: the new session is already locked" } }
+    let _ = try std.sys.Fs.write_durable("$dir/${SESSION}", std.bytes.of_str(session_json(info)), .Ordered)
+    Session { dir: move dir, lock: move lock, info: move info }
+}
+
+/// Keeps a copy of the project as it is now. The old copy stays until the new one is whole.
+pub fn autosave(mut s: Session, p: Project, title: str, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { FileError } {
+    let file = "${s.dir}/${AUTOSAVE}"
+    let extras: Vec<EmbeddedFile> = [EmbeddedFile { name: e.name.clone(), data: e.data.clone() } for e in p.extras if e.name != "thumbnail.png"]
+    put_file(file, file, encode(p.doc, extras)?)?
+    s.info = SessionInfo { pid: s.info.pid, started_ms: s.info.started_ms, autosaved_ms: .Some(now_ms), title: title.clone(), path: p.path.clone(), format: p.format, mark: p.mark, parts: [x.clone() for x in p.seen] }
+    for n in p.unread { s.info.parts.push((n.clone(), 0)) }
+    put_file("${s.dir}/${SESSION}", s.dir, std.bytes.of_str(session_json(s.info)))?
+}
+
+/// The project was saved or put away: nothing has to be recovered.
+pub fn clear_autosave(mut s: Session) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${s.dir}/${AUTOSAVE}")
+    s.info.autosaved_ms = .None
+    let _ = try std.sys.Fs.write_durable("${s.dir}/${SESSION}", std.bytes.of_str(session_json(s.info)), .Ordered)
+}
+
+/// The window closes as it should: its folder goes away.
+pub fn end_session(move s: Session) needs { std.sys.Fs } {
+    let Session { dir, lock, info: _ } = move s
+    lock.release()
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// The window goes away without a word, as in a crash: the system takes the lock back and the files stay.
+fn abandon_session(move s: Session) needs { std.sys.Fs } {
+    let Session { dir: _, lock, info: _ } = move s
+    lock.release()
+}
+
+/// What a window that is gone left behind.
+pub struct Candidate { dir: str, info: Option<SessionInfo>, saved_ms: u64 }
+
+pub fn Candidate.is_newer(c: Candidate) -> bool { if c.info is .Some(i) { i.schema > lab_core.SCHEMA_VERSION } else { false } }
+
+/// A candidate with its lock, so that no other window offers it at the same time.
+pub linear struct Claimed { what: Candidate, lock: std.sys.Fs.Lock }
+
+/// Takes the folder of a window that is gone, if it left something. One without an autosave is deleted.
+priv fn claim(dir: str) -> Option<Claimed> needs { std.sys.Fs } {
+    let .Some(got) = (try std.sys.Fs.try_lock_path("$dir/${LOCK}")).ok() else { return .None }
+    // Its window still runs, or another window has it.
+    let .Some(lock) = got else { return .None }
+    let .Some(there) = (try std.sys.Fs.stat("$dir/${AUTOSAVE}")).ok() else { lock.release(); let _ = try std.sys.Fs.remove_tree(dir); return .None }
+    if (try std.sys.Fs.list(dir)).ok() is .Some(items) { for i in items { if i.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("$dir/${i.name}") } } }
+    let info: Option<SessionInfo> = if (try std.sys.Fs.read_text("$dir/${SESSION}")).ok() is .Some(t) { session_from(t) } else { .None }
+    .Some(Claimed { what: Candidate { dir: dir.clone(), info: move info, saved_ms: (there.modified.ns / 1000000).to_u64() }, lock: move lock })
+}
+
+/// Everything that can be recovered, newest first. `own` is the folder of this window.
+pub fn find_recoverable(root: str, own: str) -> Vec<Claimed> needs { std.sys.Fs } {
+    let names: Vec<(u64, str)> = []
+    if (try std.sys.Fs.list(root)).ok() is .Some(items) {
+        for i in items {
+            let dir = "$root/${i.name}"
+            if i.kind != .Dir || !i.name.starts_with("s-") || dir == own { continue }
+            names.push((if (try std.sys.Fs.stat("$dir/${AUTOSAVE}")).ok() is .Some(f) { (f.modified.ns / 1000000).to_u64() } else { 0 }, dir))
+        }
+    }
+    names.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<Claimed> = Vec.new_linear()
+    for n in names { if claim(n.1) is .Some(c) { out.push_linear(move c) } }
+    move out
+}
+
+/// Opens what a window left. A project without a file stays without one.
+pub fn recover(c: Candidate) -> Project needs { std.sys.Fs } fails { FileError } {
+    let p = open("${c.dir}/${AUTOSAVE}")?
+    p.path = if c.info is .Some(i) { i.path.clone() } else { "" }
+    p.format = if c.info is .Some(i) { i.format } else { .Archive }
+    p.mark = if c.info is .Some(i) { i.mark } else { 0 }
+    // A part that the damaged autosave lost is not one that the user took out: its file stays.
+    if c.info is .Some(i) { for x in i.parts { if x.1 == 0 { p.unread.push(x.0.clone()) } else if p.lossless { p.seen.push(x.clone()) } } }
+    move p
+}
+
+/// Gives a candidate back: its files stay for the next start, or go away for good.
+pub fn let_go(move c: Claimed, delete: bool) needs { std.sys.Fs } {
+    let Claimed { what, lock } = move c
+    lock.release()
+    if delete { let _ = try std.sys.Fs.remove_tree(what.dir) }
+}

@@ -1,0 +1,199 @@
+/// Faces and axes of a part that are held against those of its parent: Mate, Flush, Concentric and Angle.
+/// Each constraint in turn moves the part the least that satisfies it, until nothing moves any more. What the
+/// constraints leave free keeps the place it has.
+namespace lab_mates
+
+priv const ROUNDS: u64 = 20
+priv const STILL: f64 = 1e-6
+const ZERO3: math.DVec3 = math.DVec3 { x: 0.0, y: 0.0, z: 0.0 }
+const X3: math.DVec3 = math.DVec3 { x: 1.0, y: 0.0, z: 0.0 }
+const Y3: math.DVec3 = math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+/// The place of a part in its parent that satisfies `cons`, as near as it can be to where it is now.
+pub fn solve(from: (math.DVec3, math.DQuat), cons: [lab_core.Constraint]) -> (math.DVec3, math.DQuat) {
+    let at = from
+    for _ in 0..ROUNDS {
+        let moved: f64 = 0.0
+        for c in cons {
+            let to = project(at, c)
+            moved = moved.max(to.0.distance(at.0)).max(lab_core.turn_between(to.1, at.1))
+            at = (to.0, to.1.normalize_or_identity())
+        }
+        if moved < STILL { break }
+    }
+    at
+}
+
+/// What a constrained part may still do, in the frame of its parent.
+pub struct FreeMotion {
+    /// The directions in which it slides, at right angles to each other.
+    slides: Vec<math.DVec3>
+    /// The one axis that it turns about: a point on it and its direction.
+    turn: Option<(math.DVec3, math.DVec3)>
+}
+
+priv fn add_basis(dirs: [math.DVec3], mut keep: Vec<math.DVec3>) {
+    for d in dirs {
+        let r = d
+        for k in keep { r = r.sub(k.scale(r.dot(k))) }
+        if r.length() > 1e-6 { keep.push(r.normalize_or_zero()) }
+    }
+}
+
+pub fn free_motion(at: (math.DVec3, math.DQuat), cons: [lab_core.Constraint]) -> FreeMotion {
+    let blocked: Vec<math.DVec3> = []
+    // Candidates for the turn: a point, the axis, and whether it is a line.
+    let turns: Vec<(Option<math.DVec3>, math.DVec3, bool)> = []
+    let fixed = false
+    for c in cons {
+        let child = line_of(c.child)
+        let parent = line_of(c.parent)
+        match c.kind {
+            .Mate | .Flush => { blocked.push(parent.1); turns.push((.Some(at.0.add(at.1.mul_vec3(child.0))), parent.1, false)) }
+            .Concentric => {
+                blocked.push(across(parent.1))
+                blocked.push(parent.1.cross(across(parent.1)))
+                if c.lock_rotation { fixed = true } else { turns.push((.Some(parent.0), parent.1, true)) }
+            }
+            .Angle => turns.push((.None, parent.1, false))
+        }
+    }
+    let span: Vec<math.DVec3> = []
+    add_basis(blocked, mut span)
+    let n = span.len()
+    add_basis([X3, Y3, UP], mut span)
+    let slides: Vec<math.DVec3> = [span[i] for i in n..span.len()]
+    if fixed { return FreeMotion { slides: move slides, turn: .None } }
+    if turns.len() == 0 { return FreeMotion { slides: move slides, turn: .Some((at.0, UP)) } }
+    let axis = turns[0].1
+    for t in turns { if t.1.cross(axis).length() > 1e-6 { return FreeMotion { slides: move slides, turn: .None } } }
+    let point = at.0
+    let have = false
+    for t in turns { if !have && t.0 is .Some(p) { point = p; have = true } }
+    for i in 0..turns.len() { if turns[turns.len() - 1 - i].2 && turns[turns.len() - 1 - i].0 is .Some(p) { point = p } }
+    FreeMotion { slides: move slides, turn: .Some((point, axis)) }
+}
+
+/// Whether the axes point against each other now, so that turning them together turns the part the least.
+pub fn least_motion_flip(child: math.DQuat, child_dir: math.DVec3, parent: math.DQuat, parent_dir: math.DVec3) -> bool { child.mul_vec3(child_dir).dot(parent.mul_vec3(parent_dir)) < 0.0 }
+
+/// The kind that two picked features get first; none for a face with an axis.
+pub fn default_kind(child: lab_core.Feature, parent: lab_core.Feature) -> Option<lab_core.ConstraintKind> {
+    if child is .Plane { .. } && parent is .Plane { .. } { return .Some(.Mate) }
+    if child is .Axis { .. } && parent is .Axis { .. } { return .Some(.Concentric) }
+    .None
+}
+
+/// The kinds that a pair can take, in the order of the buttons.
+pub fn kinds_for(child: lab_core.Feature) -> Vec<lab_core.ConstraintKind> { if child is .Plane { .. } { [.Mate, .Flush, .Angle] } else { [.Concentric, .Angle] } }
+
+/// Holds a part to `parent` with these constraints, from the place in the room where it is now.
+pub fn constrain(d: lab_core.Document, id: u64, parent: lab_core.Parent, move constraints: Vec<lab_core.Constraint>) -> Option<lab_core.Command> {
+    let .Some(c) = d.world_pose(id) else { return .None }
+    let .Some(p) = frame_of(d, parent) else { return .None }
+    let inv = p.1.inverse()
+    let to = solve((inv.mul_vec3(c.0.sub(p.0)), inv.mul(c.1)), constraints)
+    .Some(.SetAttach { id, parent, attach: .Constrained { constraints: move constraints }, position: to.0, rotation: to.1 })
+}
+
+/// The constraints of a part changed: it is worked out again from where it is. Without any left it stands free.
+pub fn with_constraints(n: lab_core.Node, move constraints: Vec<lab_core.Constraint>) -> lab_core.Command {
+    if constraints.len() == 0 { return .SetAttach { id: n.id, parent: n.parent, attach: .Free, position: n.position, rotation: n.rotation } }
+    let to = solve((n.position, n.rotation), constraints)
+    .SetAttach { id: n.id, parent: n.parent, attach: .Constrained { constraints: move constraints }, position: to.0, rotation: to.1 }
+}
+
+/// Where the frame of a parent is in the room: the room itself, the top of a table, or a part.
+pub fn frame_of(d: lab_core.Document, p: lab_core.Parent) -> Option<(math.DVec3, math.DQuat)> {
+    match p {
+        .Room => .Some((ZERO3, math.DQuat.IDENTITY))
+        .Platform(t) => { let .Some(q) = d.platform_pose(t) else { return .None }; .Some((q.0, math.DQuat.from_rotation_z(q.1))) }
+        .Node(n) => d.world_pose(n)
+    }
+}
+
+/// The origin and the direction of a feature.
+pub fn line_of(f: lab_core.Feature) -> (math.DVec3, math.DVec3) {
+    match f { .Plane { origin, normal } => (origin, normal.normalize_or_zero()), .Axis { origin, dir, .. } => (origin, dir.normalize_or_zero()) }
+}
+
+fn turn_about(at: (math.DVec3, math.DQuat), c: math.DVec3, r: math.DQuat) -> (math.DVec3, math.DQuat) { (c.add(r.mul_vec3(at.0.sub(c))), r.mul(at.1)) }
+
+/// A direction at right angles to `d`, from which twists are measured.
+priv fn across(d: math.DVec3) -> math.DVec3 { (if d.z.abs() < 0.9 { UP } else { X3 }).cross(d).normalize_or_zero() }
+
+/// Any direction at right angles to `d`, the same that LabSetup takes.
+pub fn any_across(d: math.DVec3) -> math.DVec3 {
+    let sign: f64 = if d.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + d.z)
+    math.DVec3.new(d.x * d.y * a, sign + d.y * d.y * a, -d.y)
+}
+
+/// The shortest turn that takes one direction to another.
+fn arc_to(from: math.DVec3, to: math.DVec3) -> math.DQuat {
+    let dot = from.dot(to)
+    if dot > 1.0 - 4.5e-16 { return math.DQuat.IDENTITY }
+    if dot < -1.0 + 4.5e-16 { return math.DQuat.from_axis_angle(any_across(from), std.f64.PI) }
+    let c = from.cross(to)
+    math.DQuat.from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize_or_identity()
+}
+
+/// The angle from `a` to `b` about `axis`.
+priv fn twist_of(a: math.DVec3, b: math.DVec3, axis: math.DVec3) -> f64 {
+    let p = a.sub(axis.scale(a.dot(axis))).normalize_or_zero()
+    let q = b.sub(axis.scale(b.dot(axis))).normalize_or_zero()
+    std.f64.atan2(p.cross(q).dot(axis), p.dot(q))
+}
+
+/// The least move that satisfies one constraint alone.
+priv fn project(at: (math.DVec3, math.DQuat), c: lab_core.Constraint) -> (math.DVec3, math.DQuat) {
+    let child = line_of(c.child)
+    let parent = line_of(c.parent)
+    let point = at.0.add(at.1.mul_vec3(child.0))
+    let dir = at.1.mul_vec3(child.1)
+    let back = parent.1.scale(-1.0)
+    match c.kind {
+        .Mate | .Flush => {
+            let to = turn_about(at, point, arc_to(dir, if c.kind == .Mate { back } else { parent.1 }))
+            (to.0.sub(parent.1.scale(point.sub(parent.0).dot(parent.1) - c.offset)), to.1)
+        }
+        .Concentric => {
+            let way = if c.flip { back } else { parent.1 }
+            let to = turn_about(at, point, arc_to(dir, way))
+            if c.lock_rotation { to = turn_about(to, point, math.DQuat.from_axis_angle(way, twist_of(to.1.mul_vec3(across(child.1)), across(parent.1), way) - c.angle)) }
+            let off = point.sub(parent.0)
+            (to.0.sub(off.sub(parent.1.scale(off.dot(parent.1)))), to.1)
+        }
+        .Angle => {
+            let now = std.f64.acos(dir.dot(parent.1).clamp(-1.0, 1.0))
+            let axis = dir.cross(parent.1)
+            // Any length will do, as in LabSetup, so that nearly parallel directions turn the same way there and here.
+            axis = if 1.0 / axis.length() < std.f64.INFINITY { axis.scale(1.0 / axis.length()) } else { across(dir) }
+            turn_about(at, point, math.DQuat.from_axis_angle(axis, now - c.angle))
+        }
+    }
+}
+
+/// A change of one constraint in the panels.
+@derive(Copy, Eq)
+pub enum Refit { Offset(f64), Angle(f64), Kind(lab_core.ConstraintKind), NextKind, Flip, Lock, Delete }
+
+/// The edit for a change of constraint `i` of a part; none when it changes nothing.
+pub fn change_constraint(n: lab_core.Node, i: u64, how: Refit) -> Option<lab_core.Command> {
+    let .Constrained { constraints } = n.attach else { return .None }
+    if i >= constraints.len() { return .None }
+    let all = constraints.clone()
+    match how {
+        .Offset(to) => all[i].offset = to
+        .Angle(to) => all[i].angle = to
+        .Kind(k) => all[i].kind = k
+        .NextKind => { let k = kinds_for(all[i].child); let at = k.find_index({ x => x == all[i].kind }) ?? k.len() - 1; all[i].kind = k[(at + 1) % k.len()] }
+        .Flip => all[i].flip = !all[i].flip
+        .Lock => all[i].lock_rotation = !all[i].lock_rotation
+        .Delete => { let _ = try all.remove(i) }
+    }
+    if all == constraints { .None } else { .Some(with_constraints(n, move all)) }
+}
+
+/// The constraints of a part with one more to `parent`: those it has stay when they are to the same parent.
+pub fn constraints_to(n: lab_core.Node, parent: lab_core.Parent) -> Vec<lab_core.Constraint> { if n.attach is .Constrained { constraints } && n.parent == parent { constraints.clone() } else { [] } }

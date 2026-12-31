@@ -1,0 +1,344 @@
+/// What the panels and overlays show: pure functions of the state, and the small steps that change it.
+namespace lab_app
+
+/// One line of the scene list.
+pub struct Line {
+    /// The part, or 0 for a table.
+    node: u64
+    table: u64 = 0
+    name: str
+    glyph: str
+    depth: u64
+    locked: bool = false
+    laser: bool = false
+    on: bool = true
+    hidden: bool = false
+    level: u64 = 0
+    room: bool = false
+}
+
+pub fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn has(name: str, filter: str) -> bool { filter == "" || std.text.lower(name).contains(filter) }
+
+/// The scene list: each table with its parts, then what stands in the room. The filter looks at the names.
+pub fn scene_lines(s: State) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let want = std.text.lower(s.filter.trim())
+    let homes: Vec<(u64, str)> = [(p.id, p.name.clone()) for p in s.project.doc.platforms]
+    homes.push((0, ""))
+    for home in homes {
+        let below: Vec<Line> = []
+        for r in s.rows {
+            if r.platform == home.0 && has(r.name, want) { below.push(Line { node: r.node, name: r.name.clone(), glyph: r.glyph.clone(), depth: if home.0 == 0 { 0 } else { 1 }, locked: r.locked, laser: r.laser, on: r.on, hidden: s.veil.hidden.contains(r.node), level: r.level }) }
+        }
+        if home.0 != 0 && (below.len() > 0 || has(home.1, want)) { out.push(Line { node: 0, table: home.0, name: home.1.clone(), glyph: "▭", depth: 0 }) }
+        out.append_move(move below)
+    }
+    // LabSetup has no row for the room; without one its panel could not be opened again.
+    if s.project.doc.room.walls && has("Room", want) { out.push(Line { node: 0, name: "Room", glyph: "□", depth: 0, room: true }) }
+    move out
+}
+
+/// Selects the next or the previous line of the scene list, and moves the list so that the line is seen.
+pub fn State.walk(mut s: State, down: bool) {
+    let lines = scene_lines(s)
+    let ids: Vec<u64> = [l.node for l in lines if l.node != 0]
+    if ids.len() == 0 { return }
+    let id = if ids.find_index({ n => n == s.selected() }) is .Some(i) {
+        if down { ids[least(i + 1, ids.len() - 1)] } else { ids[if i > 0 { i - 1 } else { 0 }] }
+    } else { ids[0] }
+    select(mut s, id)
+    let high = s.pane_size("scene").1 - 71.0
+    if lines.find_index({ l => l.node == id }) is .Some(k) && high > 28.0 { let y = k.to_f32() * 28.0; s.slid[3] = s.slid[3].min(y).max(y + 28.0 - high) }
+}
+
+/// The ids of the open menu, with "-" for a line.
+pub fn layer_rows(s: State) -> Vec<str> {
+    match s.layer {
+        .Menu(m) => menu_rows(s.actions, m)
+        .Paper { .. } => [if r.0 == "-" { r.0.clone() } else { "2d:${r.0}" } for r in s.ed.menu()]
+        .Tabs { tab, .. } => ["dock:0:$tab", "dock:1:$tab", "dock:2:$tab", "-", "view.panels_reset"]
+        .Relation { .. } => if can_run(s, "relation.suppress") { ["relation.suppress".clone(), "relation.delete".clone()] } else { ["relation.delete".clone()] }
+        .Kinds { at, .. } => { let all = s.held(); if at < all.len() { ["constraint.$at.kind.${k.name()}" for k in lab_mates.kinds_for(all[at].child)] } else { [] } }
+        .Symbols { .. } => { let out: Vec<str> = ["node.symbol2d.Auto", "node.symbol2d.None"]; for y in s.all { out.push("node.symbol2d.${y.name}") }; move out }
+        .Lasers { .. } => { let all = s.path_lasers(); let out: Vec<str> = ["title:Recalculate the beams of", "beam.recalc.path"]; for l in all { out.push("beam.recalc.$l") }; move out }
+        .Walls { door, .. } => ["room.door.$door.wall.$w" for w in 0..s.project.doc.room.outline.len()]
+        .Context { x: _, y: _, part } => {
+            let want: Vec<str> = if part {
+                ["view.frame_selection", "tool.constrain", "tool.move", "edit.rotate_90", "tool.rotate_left", "tool.rotate_right", "-", "edit.copy", "edit.cut", "edit.duplicate", "edit.group", "edit.ungroup", "-", "view.hide", "view.isolate_selection", "tool.ground", "beam.toggle", "edit.aim_mirror", "selection.delete"]
+            } else if s.shown == .Space {
+                ["view.isolate", "view.walls", "view.show_all", "-", "view.frame_all", "view.3d", "view.top", "workspace.diagram", "-", "view.beams", "view.beams_recalc", "-", "edit.paste", "edit.undo", "edit.redo"]
+            } else {
+                ["view.frame_all", "workspace.layout", "-", "view.beams", "view.beams_recalc", "-", "edit.paste", "edit.undo", "edit.redo"]
+            }
+            // Only what can be done now.
+            let out: Vec<str> = []
+            for id in want { if (id == "-" && out.len() > 0 && out[out.len() - 1] != "-") || can_run(s, id) { out.push(id.clone()) } }
+            if out.len() > 0 && out[out.len() - 1] == "-" { let _ = out.pop() ?? "" }
+            move out
+        }
+        _ => []
+    }
+}
+
+/// The words and the keys of a row of the page's own menu.
+pub fn page_words(s: State, id: str) -> (str, str) {
+    if id.starts_with("2d:") { for r in s.ed.menu() { if r.0 == id[3..] { return (r.1.clone(), r.2.clone()) } } }
+    ("", "")
+}
+
+/// The words of a menu row. Some say what the next click does.
+pub fn label_of(s: State, id: str) -> str {
+    if id.starts_with("2d:") { return page_words(s, id).0 }
+    if id.starts_with("dock:") { return "Move to the ${["left", "bottom", "right"][(id.byte(5) - '0').to_u64()]}" }
+    if s.layer is .Tabs { .. } { return "Reset panel layout" }
+    if id.starts_with("room.door.") && id.contains(".wall.") { let parts = std.text.split(id, "."); return s.wall_name((try std.num.parse_u64(parts[parts.len() - 1])).ok() ?? 0) }
+    if id.starts_with("constraint.") { let w = std.text.split(id, "."); return w[w.len() - 1].clone() }
+    if id.starts_with("title:") { return id[6..].clone() }
+    if id.starts_with("node.symbol2d.") { return id[14..].clone() }
+    if s.layer is .Lasers { .. } && id == "beam.recalc.path" { return "All ${s.path_lasers().len()}" }
+    if id.starts_with("beam.recalc.") && action(s.actions, id).is_none() { return s.name_of((try std.num.parse_u64(id[12..])).ok() ?? 0) }
+    if id == "relation.delete" { return "Delete" }
+    if id == "relation.suppress" { for r in lab_mates.relations(s.project.doc, s.selected()) { if r.node == s.selected() && r.off { return "Unsuppress" } }; return "Suppress" }
+    if id == "tool.ground" { return if s.selected() == 0 { "Lock or Unlock" } else if is_on(s, id) { "Unlock" } else { "Lock" } }
+    if id == "view.hide" { return if is_on(s, id) { "Show" } else if s.selected() != 0 { "Hide" } else { "Show Hidden Parts" } }
+    if id == "view.walls" { return if s.veil.no_walls { "Show Room Walls" } else { "Hide Room Walls" } }
+    if (id == "view.isolate" || id == "view.isolate_selection") && is_on(s, id) { return "End Isolation" }
+    if id == "beam.toggle" { return if s.laser_on(s.selected()) { "Turn Laser Off" } else { "Turn Laser On" } }
+    if id == "view.beams" { return if s.beams { "Hide Beams" } else { "Show Beams" } }
+    if action(s.actions, id) is .Some(a) { a.label.clone() } else { "" }
+}
+
+/// The rows for the toolkit's own menu steps (next, previous, first letter).
+pub fn menu_entries(s: State) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    for id in layer_rows(s) {
+        if id == "-" { out.push(.Separator) } else { out.push(.Action { id: id.clone(), label: label_of(s, id), disabled: !can_run(s, id) }) }
+    }
+    move out
+}
+
+pub fn State.open_layer(mut s: State, move layer: Layer) {
+    s.layer = move layer
+    s.menu = ui.kit.MenuState { open: true }
+}
+
+/// Fills the palette. An empty text finds every action.
+pub fn State.look_up(mut s: State, text: str) {
+    s.query = text.clone()
+    // What can run now comes first, so that Enter always does something when it can.
+    let all = lab_live.search(text)
+    let found: Vec<lab_live.Feature> = []
+    for f in all { if can_run(s, f.id) { found.push(f.clone()) } }
+    for f in all { if !can_run(s, f.id) { found.push(f.clone()) } }
+    s.found = move found
+    s.row = 0
+}
+
+/// How many rows of the palette are shown.
+pub const PALETTE_ROWS: u64 = 10
+
+// ---- the fields of the properties panel ----
+
+/// Why the place of a part cannot be typed; empty when it can.
+pub fn why_fixed(s: State, id: u64) -> str {
+    let d = s.project.doc
+    let .Some(n) = d.node(id) else { return "" }
+    let why = lab_mates.held_by(d, id)
+    if why != "" { return why }
+    if n.attach is .Mate { .. } && n.parent is .Node(up) { return if d.node(up) is .Some(m) { "Held by ${m.name}. It moves with its slide and rotation." } else { "Held by another part." } }
+    ""
+}
+
+/// Why the angle of a part cannot be typed; empty when it can.
+pub fn why_not_turned(s: State, id: u64) -> str { lab_mates.held_by(s.project.doc, id) }
+
+/// How far a mated part slides in its holder: where it is, and its travel.
+pub fn slide_of(s: State, id: u64) -> Option<(f64, (f64, f64))> {
+    let .Some(n) = s.project.doc.node(id) else { return .None }
+    let .Mate { slide, .. } = n.attach else { return .None }
+    .Some((slide, if lab_mates.mate_frames(s.project.doc, s.parts, n) is .Some(f) { f.2 } else { (0.0, 0.0) }))
+}
+
+/// The sizes of a part that can be changed: name and value.
+pub fn part_sizes(s: State, id: u64) -> Vec<(str, f64)> {
+    let .Some(n) = s.project.doc.node(id) else { return [] }
+    let .Some(def) = s.parts.get(n.part) else { return [] }
+    let .Parametric { generator, params } = def.geometry else { return [] }
+    [(p.0.clone(), n.params.number(p.0) ?? params.number(p.0) ?? p.1) for p in lab_parts.size_names(generator)]
+}
+
+/// The numbers of an optic that the beams depend on: key, name, unit and usual value.
+pub fn light_fields(s: State, id: u64) -> Vec<(str, str, str, f64)> {
+    let .Some(n) = s.project.doc.node(id) else { return [] }
+    let .Some(def) = s.parts.get(n.part) else { return [] }
+    let kinds: Vec<lab_optics.PortKind> = [lab_optics.PortKind.of(p.kind, def) for p in def.optical_ports]
+    if kinds.contains(.Source) { return [("beam_wavelength_nm", "Wavelength", "nm", 780.0), ("beam_waist_mm", "Waist (1/e²)", "mm", 0.5), ("beam_m2", "M²", "", 1.0), ("beam_pol_angle_deg", "Polarization angle", "°", 0.0), ("beam_pol_ellipticity_deg", "Ellipticity", "°", 0.0)] }
+    if kinds.contains(.Hwp) || kinds.contains(.Qwp) { return [("wp_angle_deg", "Fast axis", "°", 0.0)] }
+    if kinds.contains(.Isolator) { return [("iso_angle_deg", "Input polarizer", "°", 0.0)] }
+    if kinds.contains(.Lens) { return [("focal_length_mm", "Focal length", "mm", lab_optics.DEFAULT_FOCAL_LENGTH)] }
+    if kinds.contains(.Bs) { return [("bs_reflect", "Reflects", "0-1", 0.5)] }
+    if kinds.contains(.Polarizer) { return [("pol_angle_deg", "Pass axis", "°", 0.0)] }
+    if kinds.contains(.Dichroic) { return [("dichroic_cutoff_nm", "Cutoff", "nm", 650.0), ("dichroic_reflect_above", "Reflects above cutoff", "1 = yes", 0.0)] }
+    if kinds.contains(.Aom) { return [("aom_deflection_deg", "Deflection", "°", 2.0), ("aom_efficiency", "1st-order efficiency", "0-1", 0.8)] }
+    if (def.optical_ports.any { p => p.kind == "fiber" }) { return [("linked_to", "Fiber output", "", 0.0), ("fiber_mfd_mm", "Mode field Ø", "mm", 1.0)] }
+    if (def.optical_ports.any { p => p.kind == "detector" }) { return [("detector_efficiency", "Efficiency", "0-1", 1.0)] }
+    []
+}
+
+priv fn number_of(s: State, n: lab_core.Node, key: str, usual: f64) -> f64 {
+    let own = n.params.number(key)
+    if own is .Some(x) { return x }
+    if key == "dichroic_reflect_above" { return if n.params.flag_is(key, true) { 1.0 } else { 0.0 } }
+    if key == "fiber_mfd_mm" && s.parts.get(n.part) is .Some(def) { return lab_optics.fiber_mfd_mm(n, def) }
+    if key == "focal_length_mm" && s.parts.get(n.part) is .Some(def) && (try std.num.parse_f64(def.meta_text(key).trim())).ok() is .Some(f) && f.is_finite() && f != 0.0 { return f }
+    if s.parts.get(n.part) is .Some(def) && def.geometry is .Parametric { generator: _, params } && params.number(key) is .Some(x) { x } else { usual }
+}
+
+/// The saved text of a field.
+pub fn saved_text(s: State, e: Edit) -> str {
+    if e == .Ratio { return ratio_text(s.ed.draft.ratio) }
+    if e is .Page(f) { return s.page_text(f) }
+    if e is .Table(f) { return if s.project.doc.platform(s.table()) is .Some(p) { p.shows(f, s.unit) ?? "" } else { "" } }
+    if e is .Room(f) { return s.project.doc.room.shows(f, s.unit) ?? "" }
+    if e is .Pin(i) { return if i < s.project.doc.beam_pins.len() { s.project.doc.beam_pins[i].name.clone() } else { "" } }
+    if e is .Stock(i) { return if i < s.bom.len() { "${s.stock.get(s.bom[i].stock_key()).on_hand}" } else { "" } }
+    if e is .Price(i) { return if i < s.bom.len() && s.stock.get(s.bom[i].stock_key()).unit_price is .Some(p) { std.text.fmt_f64_fixed_ties_even(p, 2) } else { "" } }
+    let .Some(n) = s.project.doc.node(s.selected()) else { return "" }
+    match e {
+        .Name => n.name.clone()
+        .Note => n.note.clone()
+        .X => s.num(n.position.x)
+        .Y => s.num(n.position.y)
+        .Z => s.num(n.position.z)
+        .Turn => lab_core.format_angle_deg(lab_mates.yaw(n))
+        .Slide => if n.attach is .Mate { slide, .. } { s.num(slide) } else { "" }
+        .Size(i) => { let all = part_sizes(s, n.id); if i >= all.len() { "" } else if all[i].0 == "units" { lab_core.format_decimal(all[i].1, 2) } else { s.num(all[i].1) } }
+        .Offset(i) => { let all = s.held(); if i < all.len() { s.num(all[i].offset) } else { "" } }
+        .Angle(i) => { let all = s.held(); if i < all.len() { lab_core.format_angle_deg(all[i].angle) } else { "" } }
+        .Laser(i) => { let all = light_fields(s, n.id); if i < all.len() && all[i].0 == "linked_to" { if n.params.number("linked_to") is .Some(to) && to >= 0.0 { s.name_of(to.to_u64()) } else { "" } } else if i < all.len() { lab_draw.plain(number_of(s, n, all[i].0, all[i].3)) } else { "" } }
+        _ => ""
+    }
+}
+
+/// The text a field shows: what is being typed, or what is saved.
+pub fn field_text(s: State, e: Edit) -> str { if s.draft is .Some(d) && d.edit == e { d.text.clone() } else { saved_text(s, e) } }
+
+/// A length as the user wants to see it, without its unit.
+pub fn State.num(s: State, mm: f64) -> str { lab_core.format_length(mm, s.unit) }
+
+/// A typed length in millimetres, or none with a message.
+priv fn State.length(mut s: State, text: str) -> Option<f64> {
+    try { .Some(lab_core.parse_length(text, s.unit)?) } catch { lab_core.ParseError { text: why } => { s.trouble(why); .None } }
+}
+
+priv fn State.number(mut s: State, text: str) -> Option<f64> {
+    let x = (try std.num.parse_f64(text.replace("°", "").replace("×", "").trim())).ok() ?? std.f64.NAN
+    if x.is_finite() { return .Some(x) }
+    s.trouble("“$text” is not a number")
+    .None
+}
+
+/// Makes the typed text one edit. A text that cannot be used leaves an error, and the old value stays.
+pub fn State.commit(mut s: State) {
+    let .Some(d) = std.mem.replace(mut s.draft, .None) else { return }
+    if d.fresh || d.text == saved_text(s, d.edit) { return }
+    if d.edit == .Ratio {
+        if s.number(d.text) is .Some(x) { let _ = s.page_run("beam-ratio:$x") }
+        return
+    }
+    if d.edit is .Page(f) { s.page_type(f, d.text); return }
+    if d.edit is .Pin(i) { s.rename_pin(i, d.text); return }
+    if d.edit is .Stock(i) { if !s.set_stock(i, false, d.text) { s.trouble("“${d.text}” is not a whole number.") }; return }
+    if d.edit is .Price(i) { if !s.set_stock(i, true, d.text) { s.trouble("“${d.text}” is not a price.") }; return }
+    if d.edit is .Table(_) || d.edit is .Room(_) { s.commit_shape(d.edit, d.text); return }
+    let id = s.selected()
+    if s.project.doc.node(id).is_none() { return }
+    match d.edit {
+        .Name => s.type_in(id, "name", d.text)
+        .Note => s.type_in(id, "note", d.text)
+        .X => s.type_in(id, "x", d.text)
+        .Y => s.type_in(id, "y", d.text)
+        .Z => s.type_in(id, "z", d.text)
+        .Turn => s.type_in(id, "rotation", d.text)
+        .Slide => s.type_in(id, "slide", d.text)
+        .Offset(i) => if s.length(d.text) is .Some(to) { let _ = s.refit(i, .Offset(to)) }
+        .Angle(i) => if s.number(d.text) is .Some(to) { let _ = s.refit(i, .Angle(lab_core.to_radians(to))) }
+        .Size(i) => { let all = part_sizes(s, id); if i < all.len() { let key = all[i].0.clone(); s.type_in(id, "param.$key", d.text) } }
+        .Laser(i) => {
+            let all = light_fields(s, id)
+            if i >= all.len() { return }
+            s.set_light(id, all[i].0, all[i].1, d.text)
+        }
+        _ => {}
+    }
+}
+
+/// Makes the edit for a text typed into a field of a part, or tells why it cannot be.
+priv fn State.type_in(mut s: State, id: u64, field: str, text: str) {
+    try {
+        let .Some(c) = lab_mates.edit_field(s.project.doc, s.parts, id, field, text, s.unit)? else { return }
+        let name = s.name_of(id)
+        let _ = s.edit_as(move c, "Edit $name")
+    } catch { lab_mates.CannotEdit { text: why } => s.trouble(why) }
+}
+
+/// Changes one number of a laser or an optic, with LabSetup's rules for each.
+priv fn State.set_light(mut s: State, id: u64, key: str, label: str, typed: str) {
+    let .Some(n) = s.project.doc.node(id) else { return }
+    if key == "linked_to" { s.link_fiber(id, typed); return }
+    let signed = key == "focal_length_mm" || key == "aom_deflection_deg"
+    let angle = key.ends_with("_deg") && !signed
+    let share = key == "bs_reflect" || key == "aom_efficiency" || key == "detector_efficiency"
+    let flag = key == "dichroic_reflect_above"
+    let x = (try std.num.parse_f64(typed.replace("°", "").trim())).ok() ?? std.f64.NAN
+    let good = x.is_finite() && (if signed { key != "focal_length_mm" || x != 0.0 } else if angle || flag { true } else if share { x >= 0.0 && x <= 1.0 } else { x > 0.0 })
+    if !good {
+        s.trouble(if key == "focal_length_mm" { "$label must be a number other than 0 (negative = diverging)." } else if signed || angle || flag { "$label must be a number." } else if share { "$label must be a number from 0 to 1." } else { "$label must be a positive number." })
+        return
+    }
+    if key == "beam_pol_ellipticity_deg" || key == "aom_deflection_deg" { x = x.clamp(-45.0, 45.0) } else if angle { x = x.rem_euclid(180.0) }
+    let params = n.params.clone()
+    if flag { params.set(key, .Flag(x != 0.0)) } else { params.set(key, .Number(x)) }
+    if params == n.params { return }
+    let _ = s.edit_as(.SetParams { id, params: move params }, "Edit optic")
+}
+
+/// The collimator that a fiber coupler feeds, by its name; an empty text takes the fiber away.
+priv fn State.link_fiber(mut s: State, id: u64, typed: str) {
+    let .Some(n) = s.project.doc.node(id) else { return }
+    let text = typed.trim()
+    let params = n.params.clone()
+    if text == "" { params.drop("linked_to") } else {
+        let want = std.text.lower(text)
+        let to: u64 = 0
+        for k in s.project.doc.nodes { if k.id != id && std.text.lower(k.name) == want { to = k.id; break } }
+        if to == 0 && (try std.num.parse_u64(text)).ok() is .Some(i) && i != id && s.project.doc.node(i).is_some() { to = i }
+        if to == 0 { s.trouble("No other part is named \"$text\"."); return }
+        params.set("linked_to", .Number(to.to_f64()))
+    }
+    if params == n.params { return }
+    let _ = s.edit_as(.SetParams { id, params: move params }, "Link fiber")
+}
+
+/// A text typed into a field of the selected table or the room.
+priv fn State.commit_shape(mut s: State, e: Edit, text: str) {
+    try {
+        let made = match e {
+            .Table(f) => if s.table() == 0 { return } else { lab_core.edit_table(s.project.doc, s.table(), f, text, s.unit)? }
+            .Room(f) => lab_core.edit_room(s.project.doc, f, text, s.unit)?
+            _ => return
+        }
+        if made is .Some(c) { let _ = s.change(move c) }
+    } catch { lab_core.CommandError { text: why } => s.trouble(why) }
+}
+
+/// The name of the project: that of its file, when it has one.
+pub fn project_name(s: State) -> str {
+    let path = lab_system.plain(s.project.path)
+    if path == "" { return s.project.doc.name.clone() }
+    let parts = std.text.split(path, "/")
+    let last = parts[parts.len() - 1]
+    if last.ends_with(".labsetup") { last[0..last.len() - 9].clone() } else { last.clone() }
+}

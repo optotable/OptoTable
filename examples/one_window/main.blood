@@ -1,0 +1,50 @@
+/// A window with a counter, a button and a theme switch.
+namespace one_window
+
+pub enum Msg { Add, Theme(str), Point { text: str, x: f32, y: f32 }, Unpoint }
+
+/// Buttons send these two when the pointer rests on them and leaves them.
+impl lab_widgets.Tips for Msg {
+    fn point(text: str, x: f32, y: f32) -> Msg { .Point { text: text.clone(), x, y } }
+    fn unpoint() -> Msg { .Unpoint }
+}
+
+pub struct State { count: u64 = 0, mode: lab_widgets.Mode = .Dark, tip: Option<(str, f32, f32)> = .None }
+
+pub fn on(mut s: State, move m: Msg) {
+    match m {
+        .Add => s.count += 1
+        .Theme(id) => s.mode = if id == "light" { .Light } else { .Dark }
+        .Point { text, x, y } => s.tip = .Some((move text, x, y))
+        .Unpoint => s.tip = .None
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = lab_widgets.look(s.mode)
+    v.stack("root", ui.Box { style: v.style(ui.Style { bg: .Some(t.dock) }), w: .Fill, h: .Fill }) { mut v =>
+        v.col("all", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+            lab_widgets.ink_text(mut v, "count", "${s.count}", 40.0, lab_widgets.BOLD, t.text)
+            lab_widgets.pill_w(mut v, "add", "Add one", t, true, 1, .Hug, "Counts up", .Add)
+            lab_widgets.choice(mut v, "theme", t, [("dark", "Dark"), ("light", "Light")], if s.mode == .Light { "light" } else { "dark" }, 64.0) { id => .Theme(id.clone()) }
+        }
+        if s.tip is .Some(p) { lab_widgets.tip_bubble(mut v, t, p.0, p.1, p.2, v.width(), v.height()) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = State {}
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let font = match std.os.target() { .Windows => "${std.sys.Env.var_non_empty("WINDIR") ?? "C:/Windows"}/Fonts/segoeui.ttf", .MacOs => "/System/Library/Fonts/SFNS.ttf", _ => "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" }
+        for f in lab_widgets.FACES { r.font(f.0, font, f.1) }
+        while r.next(mut s, { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "One window", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 420.0, h: 300.0 }, min: .None }
+                theme: if s.mode == .Light { .Light } else { .Dark }
+            })
+        }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut _c => on(mut s, move m) }) {}
+        0
+    }
+}

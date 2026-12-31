@@ -1,0 +1,291 @@
+namespace lab_view
+
+const SIZE: lab_render.PageSize = lab_render.PageSize { width: 800.0, height: 600.0 }
+
+priv fn demo() -> Scene3 { let d = lab_core.demo_document(); build_scene(d, lab_core.Parts {}, lab_optics.Trace {}) }
+
+/// The demo with the first part as a plain block of 60 mm, because the part library is not read here.
+priv fn with_block() -> (Scene3, u64) {
+    let d = lab_core.demo_document()
+    d.nodes[0].shape = .Box { size: math.DVec3.new(60.0, 60.0, 60.0) }
+    (build_scene(d, lab_core.Parts {}, lab_optics.Trace {}), d.nodes[0].id)
+}
+
+test "framing puts every corner on the page" {
+    let s = with_block()
+    for id in [0u64, s.1] {
+        let ids: Vec<u64> = [id]
+        if id == 0 { ids.clear() }
+        let b = s.0.view.bounds_of(ids)
+        assert b.1.x > b.0.x
+        for c in [lab_render.Camera.orbit_view(), lab_render.Camera.top_view()] {
+            let d = c
+            d.frame(b.0, b.1, SIZE)
+            for i in 0..8u64 {
+                let q = d.place(math.DVec3.new(if i % 2 == 0 { b.0.x } else { b.1.x }, if i / 2 % 2 == 0 { b.0.y } else { b.1.y }, if i / 4 == 0 { b.0.z } else { b.1.z }), SIZE) ?? math.DVec2.new(-1.0, -1.0)
+                assert q.x >= 0.0 && q.x <= 800.0 && q.y >= 0.0 && q.y <= 600.0
+            }
+        }
+    }
+}
+
+test "a click finds the part under the pointer" {
+    let s = with_block()
+    let c = lab_render.Camera.top_view()
+    c.frame(s.0.view.lo, s.0.view.hi, SIZE)
+    let b = s.0.view.bounds_of([s.1])
+    let at = c.place(b.0.lerp(b.1, 0.5), SIZE) ?? math.DVec2.ZERO
+    assert lab_render.pick(s.0.view, c, SIZE, at).0 == .Part(s.1)
+    let corner = c.place(s.0.view.lo.lerp(s.0.view.hi, 0.02), SIZE) ?? math.DVec2.ZERO
+    assert lab_render.pick(s.0.view, c, SIZE, corner).0 is .Table(_)
+    assert lab_render.pick(s.0.view, c, SIZE, math.DVec2.new(1.0, 1.0)).0 == .Nothing
+}
+
+test "a wall that stands before the table is hidden" {
+    let s = demo()
+    assert s.view.walls.len() > 0
+    let far = [math.DVec3.new(0.0, 0.0, 800.0)]
+    for w in s.view.walls {
+        let out = math.DVec3.new(w.outward.x, w.outward.y, 0.0)
+        assert lab_render.wall_hides(w, out.scale(9000.0).add(math.DVec3.new(0.0, 0.0, 1500.0)), far)
+        assert !lab_render.wall_hides(w, out.scale(-1000.0).add(math.DVec3.new(0.0, 0.0, 1500.0)), far)
+    }
+}
+
+test "the picture shows the table, its holes and a selected part" {
+    provide { std.tasks.PoolTasks } {
+        let s = with_block()
+        let c = lab_render.Camera.orbit_view()
+        let shot = lab_render.Shot { wide: 400, high: 300, sky: [math.Vec3.splat(70.0), math.Vec3.splat(50.0), math.Vec3.splat(30.0)] }
+        let p = lab_render.Painter {}
+        p.draw(s.0.view, c, shot, 1, [], [])
+        assert p.pixels.len() == 400 * 300 * 4
+        let plain = p.pixels.clone()
+        // Every pixel is solid, and the table is lighter than the floor.
+        for i in 0..400u64 * 300 { assert plain[4 * i + 3] == 255 }
+        let on = c.place(math.DVec3.new(0.0, 0.0, 800.0), lab_render.PageSize { width: 400.0, height: 300.0 }) ?? math.DVec2.ZERO
+        let top = on.y.to_u64() * 400 + on.x.to_u64()
+        assert plain[4 * top].to_u64() > plain[4 * (290 * 400 + 200)].to_u64() + 40
+        // A selected part turns blue, and only its own pixels change.
+        p.draw(s.0.view, c, shot, 1, [s.1], [])
+        let changed: u64 = 0
+        for i in 0..400u64 * 300 { if p.pixels[4 * i] != plain[4 * i] || p.pixels[4 * i + 2] != plain[4 * i + 2] { changed += 1; assert p.pixels[4 * i + 2].to_u64() + 8 > p.pixels[4 * i].to_u64() } }
+        assert changed > 50 && changed < 5000
+        // A mark is drawn around the part, also when the quick picture is asked for.
+        p.draw(s.0.view, c, lab_render.Shot { quick: true, ..shot }, 1, [], [s.1])
+        let orange: u64 = 0
+        for i in 0..400u64 * 300 { if p.pixels[4 * i].to_u64() > 200 && p.pixels[4 * i + 2].to_u64() < 60 { orange += 1 } }
+        assert orange > 20
+    }
+}
+
+priv fn who(s: Scene3, id: u64) -> bool { s.view.faces.any({ f => f.node.to_u64() == id }) }
+
+test "hidden and isolated parts leave the picture, and come back" {
+    let d = lab_core.demo_document()
+    let parts = lab_core.Parts {}
+    let a = d.nodes[1].id
+    let b = d.nodes[2].id
+    assert toggle_hidden([], [a, b]) == [a, b] && toggle_hidden([a, b], [a]) == [b] && toggle_hidden([a], [a, b]) == [a, b] && toggle_hidden([a], []).len() == 0
+    let t = lab_optics.Trace {}
+    let all = build_scene(d, parts, t)
+    let seen: Vec<u64> = [n.id for n in d.nodes if who(all, n.id)]
+    assert seen.len() > 1 && all.view.walls.len() > 0
+    let one = seen[0]
+    let two = seen[1]
+    let v = Veil { hidden: [one] }
+    assert !who(build_part_of(d, parts, t, v, Shelf {}), one) && who(build_part_of(d, parts, t, v, Shelf {}), two)
+    v.only = [two]
+    let alone = build_part_of(d, parts, t, v, Shelf {})
+    assert who(alone, two) && alone.view.walls.len() == 0 && !who(alone, one) && alone.view.tops.len() == 1
+    show_all(mut v)
+    v.plate = d.platforms[0].id
+    let plate = build_part_of(d, parts, t, v, Shelf {})
+    assert who(plate, one) && plate.view.walls.len() == 0 && isolate_platform(d, v.plate) == [v.plate]
+    show_all(mut v)
+    hide_walls(mut v, true)
+    let bare = build_part_of(d, parts, t, v, Shelf {})
+    assert bare.view.walls.len() == 0 && who(bare, one)
+    // What is deleted is forgotten.
+    v.hidden = [999]
+    v.plate = 999
+    v.tidy(d)
+    assert v.hidden.len() == 0 && v.plate == 0 && isolate_nodes(d, [one]).contains(one)
+}
+
+test "the handles of a part are shown, taken hold of, and carry it" {
+    let s = with_block()
+    let d = lab_core.demo_document()
+    d.nodes[0].shape = .Box { size: math.DVec3.new(60.0, 60.0, 60.0) }
+    let parts = lab_core.Parts {}
+    let g = gizmo(d, parts, s.1, .Select).get()?
+    assert (g.radius - 1.2 * 30.0 * std.f64.sqrt(2.0)).abs() < 1e-9 && g.handles == [.Plane]
+    let turn = gizmo(d, parts, s.1, .Rotate).get()?
+    assert turn.handles == [.Ring] && gizmo(d, parts, s.1, .Measure).is_none()
+    // A near miss still takes the ring, far away does not.
+    let c = g.centre
+    for k in [(1.0f64, true), (1.55, true), (0.5, false), (1.7, false)] {
+        let ray = lab_mates.Ray { from: c.add(math.DVec3.new(k.0 * g.radius, 0.0, 900.0)), dir: math.DVec3.new(0.0, 0.0, -1.0) }
+        assert turn.grab(ray).is_some() == k.1
+    }
+    let whole = s.0.view.faces.len()
+    let paints = s.0.view.stuffs.len()
+    s.0.show_gizmo(g, .None)
+    s.0.show_gizmo(turn, .Some(.Ring))
+    assert s.0.view.faces.len() == whole + 96 + 768 && s.0.view.stuffs.len() == paints + 2
+    s.0.clear_tools()
+    assert s.0.view.faces.len() == whole && s.0.view.stuffs.len() == paints
+    let box = s.0.view.bounds_of([s.1])
+    let carry = Carry.take(s.0, d, [s.1])
+    d.nodes[0].position.x += 75.0
+    carry.put(mut s.0, d)
+    let there = s.0.view.bounds_of([s.1])
+    let root = lab_mates.root_frame(d, s.1)
+    assert (there.1.x - box.1.x - 75.0 * std.f64.cos(root.1)).abs() < 0.01 && s.0.view.faces.len() == whole
+    d.nodes[0].position.x -= 75.0
+    carry.put(mut s.0, d)
+    assert (s.0.view.bounds_of([s.1]).0.x - box.0.x).abs() < 0.01
+}
+
+test "the Measure tool finds parts, holes and the floor" {
+    let d = lab_core.demo_document()
+    let s = build_scene(d, lab_core.Parts {}, lab_optics.Trace {})
+    let c = lab_render.Camera.top_view()
+    let table = d.platforms[0].id
+    let pose = d.platform_pose(table).get()?
+    let hole = hole_near(d, table, pose.0.add(math.DVec3.new(11.0, 9.0, 0.0))).get()?
+    let at = c.place(hole, SIZE).get()?
+    let near = measure_point(s, d, c, SIZE, at).get()?
+    // A part may stand closer to this place than the hole.
+    assert near.distance(hole) < 30.0
+    let corner = measure_point(s, d, c, SIZE, math.DVec2.new(1.0, 1.0)).get()?
+    assert corner.z.abs() < 1e-6
+    let m = Measure {}
+    for p in [hole, corner] { m.click(.Some(p)) }
+    assert m.a == .Some(hole) && m.b == .Some(corner)
+    m.click(.Some(hole))
+    assert m.a.is_none() && m.b.is_none()
+}
+
+/// Two generated parts of a small library of our own.
+priv fn stand(id: u64, part: str, at: math.DVec3, parent: lab_core.Parent) -> lab_core.Node {
+    let n = lab_core.demo_document().nodes[0].clone()
+    n.id = id
+    n.part = part.clone()
+    n.position = at
+    n.rotation = math.DQuat.IDENTITY
+    n.parent = parent
+    n.shape = .Part
+    n
+}
+
+test "parts that overlap by more than half a millimetre collide, and a carried part never does" {
+    let parts = lab_core.Parts {}
+    parts.defs.push(lab_core.PartDef { id: "cad", name: "Box", category: "x", geometry: .Mesh { asset: "box" } })
+    let shelf = Shelf {}
+    let mesh = lab_geom.Mesh {}
+    let b = lab_geom.box_mesh(math.DVec3.new(20.0, 20.0, 20.0))
+    for i in 0..b.points.len() { mesh.points.push(b.points[i]); mesh.normals.push(b.corners[i]); mesh.corners.push(i.to_u32()) }
+    let m = lab_render.Model { levels: [] }
+    m.levels.push([(lab_render.Stuff { color: math.Vec3.splat(0.5) }, move mesh)])
+    let d = lab_core.Document.new("t")
+    d.nodes = [stand(1, "cad", math.DVec3.new(0.0, 0.0, 10.0), .Room), stand(2, "cad", math.DVec3.new(20.0, 3.0, 12.0), .Room)]
+    let near = Nearby {}
+    // Without its model a part takes part in nothing.
+    near.update(d, parts, shelf)
+    assert near.looked == 0
+    shelf.models.push(("box", move m))
+    for x in [(20.0f64, false), (19.7, false), (19.3, false), (18.8, true), (5.0, true), (40.0, false)] {
+        d.nodes[1].position.x = x.0
+        near.update(d, parts, shelf)
+        assert (near.pairs.len() == 1) == x.1
+    }
+    d.nodes[1].position.x = 5.0
+    d.nodes[1].parent = .Node(1)
+    near.update(d, parts, shelf)
+    assert near.pairs.len() == 0
+    // A beam along X stops at the first part, unless that carries the optic where the beam ends.
+    d.nodes[1].parent = .Room
+    d.nodes[1].position = math.DVec3.new(60.0, 0.0, 10.0)
+    near.update(d, parts, shelf)
+    let from = math.DVec3.new(-100.0, 0.0, 10.0)
+    let way = math.DVec3.new(1.0, 0.0, 0.0)
+    assert near.first_hit(d, parts, from, way, 1000.0, [.None, .None]) is .Some(h) && h.0 == 1 && (h.1 - 90.0).abs() < 1e-3
+    assert near.first_hit(d, parts, from, way, 1000.0, [.Some(1), .None]) is .Some(k) && k.0 == 2 && (k.1 - 150.0).abs() < 1e-3
+    assert near.first_hit(d, parts, from, way, 80.0, [.None, .None]).is_none()
+    parts.defs[0].optical_ports.push(lab_core.OpticalPort { name: "x", kind: "mirror", clear_aperture: .None, frame: lab_core.Frame { origin: math.DVec3.ZERO, x: way, z: way } })
+    assert near.first_hit(d, parts, from, way, 1000.0, [.None, .None]).is_none()
+}
+
+test "a part alone is drawn on a clear ground and can be clicked" {
+    provide { std.tasks.PoolTasks } {
+        let def = lab_core.PartDef { id: "x:post", name: "Post", category: "posts", geometry: .Parametric { generator: "post", params: lab_core.Params {} } }
+        let marks = [lab_core.Frame { origin: math.DVec3.ZERO, z: math.DVec3.Z.neg(), x: math.DVec3.X }]
+        let bare = inspect_part(def, lab_core.Params {}, .None, [])
+        let pic = lab_render.thumbnail(bare.view, 64)
+        assert pic.len() == 64 * 64 * 4 && pic[3] == 0 && pic[4 * (32 * 64 + 32) + 3] == 255
+        let solid = [i for i in 0..64u64 * 64 if pic[4 * i + 3] > 128].len()
+        assert solid > 100 && solid < 3500
+        // The marks lie over the part, and the part is what a click finds.
+        let s = inspect_part(def, lab_core.Params {}, .None, marks)
+        assert s.view.faces.len() > bare.view.faces.len() && s.view.lo == bare.view.lo && s.view.hi == bare.view.hi
+        let c = s.view.portrait()
+        let size = lab_render.PageSize { width: 400.0, height: 300.0 }
+        assert lab_render.pick_point(s.view, c, size, math.DVec2.new(200.0, 150.0)) is .Some(hit) && hit.1.dot(c.axes().2) < 0.0 && hit.0.distance(c.target) < s.view.hi.sub(s.view.lo).length()
+        assert lab_render.pick_point(s.view, c, size, math.DVec2.new(2.0, 2.0)).is_none()
+        // A CAD part shows its own mesh.
+        let m = lab_geom.Mesh { points: [math.DVec3.ZERO, math.DVec3.new(30.0, 0.0, 0.0), math.DVec3.new(0.0, 30.0, 0.0)], normals: [math.DVec3.Z, math.DVec3.Z, math.DVec3.Z], corners: [0, 1, 2] }
+        let look = Shelf { models: [("a", lab_render.Model { levels: [[(lab_render.Stuff { color: math.Vec3.new(0.5, 0.0, 0.0) }, move m)]] })] }
+        assert inspect_part(def, lab_core.Params {}, .Some(look.models[0].1), []).view.hi == math.DVec3.new(30.0, 30.0, 0.0)
+    }
+}
+
+test "the Beam Camera finds the beam under the pointer" {
+    let c = lab_render.Camera.top_view()
+    let from = math.DVec3.new(-200.0, 0.0, 900.0)
+    let to = math.DVec3.new(200.0, 0.0, 900.0)
+    let seg = lab_optics.Segment { start: from, end: to, w_start: 0.5, w_end: 0.5, power: 1.0, wavelength_nm: 780.0, source: 2, waist: .None, hit: .None, depth: 0, field: lab_optics.Field { re: math.DVec3.new(0.0, 1.0, 0.0), im: math.DVec3.ZERO }, q_re: 0.0, q_im: 1000.0, lm2: 7.8e-4, frame_x: math.DVec3.new(0.0, 1.0, 0.0), path_start: 0.0 }
+    let t = lab_optics.Trace { segments: [seg] }
+    let p = c.place(from.lerp(to, 0.25), SIZE) ?? math.DVec2.ZERO
+    let .Some(hit) = beam_camera_probe(t, c, SIZE, math.DVec2.new(p.x, p.y + 20.0), SNAP) else { assert false; return }
+    assert hit.distance(from.lerp(to, 0.25)) < 1e-6
+    assert beam_camera_probe(t, c, SIZE, math.DVec2.new(p.x, p.y + 30.0), SNAP).is_none()
+    // Past the end the end counts.
+    let e = c.place(to, SIZE) ?? math.DVec2.ZERO
+    assert beam_camera_probe(t, c, SIZE, math.DVec2.new(e.x + 5.0, e.y), TOUCHES) is .Some(q) && q.distance(to) < 1e-6
+}
+
+test "a part wholly inside another one collides with it, and one inside a hollow part does not" {
+    let parts = lab_core.Parts {}
+    let shelf = Shelf {}
+    // A block of 60 mm, a block of 10 mm, and a hollow block: its inner side looks inwards.
+    for k in 0..3u64 {
+        let mesh = lab_geom.Mesh {}
+        let sides: Vec<f64> = if k == 0 { [60.0] } else if k == 1 { [10.0] } else { [60.0, -40.0] }
+        for side in sides {
+            let b = lab_geom.box_mesh(math.DVec3.splat(side.abs()))
+            for i in 0..b.points.len() {
+                let j = if side < 0.0 { i / 3 * 3 + 2 - i % 3 } else { i }
+                mesh.corners.push(mesh.points.len().to_u32())
+                mesh.points.push(b.points[j])
+                mesh.normals.push(b.corners[j])
+            }
+        }
+        let m = lab_render.Model { levels: [] }
+        m.levels.push([(lab_render.Stuff { color: math.Vec3.splat(0.5) }, move mesh)])
+        shelf.models.push(("m$k", move m))
+        parts.defs.push(lab_core.PartDef { id: "p$k", name: "Box", category: "x", geometry: .Mesh { asset: "m$k" } })
+    }
+    for x in [("p0", 1u64), ("p2", 0)] {
+        let d = lab_core.Document.new("t")
+        d.nodes = [stand(1, x.0, math.DVec3.new(0.0, 0.0, 40.0), .Room), stand(2, "p1", math.DVec3.new(3.0, 2.0, 41.0), .Room)]
+        let near = Nearby {}
+        near.update(d, parts, shelf)
+        assert near.pairs.len() == x.1
+        // The other way round, and turned.
+        d.nodes[0].rotation = math.DQuat.from_axis_angle(math.DVec3.Z, 0.3)
+        d.nodes.reverse()
+        near.update(d, parts, shelf)
+        assert near.pairs.len() == x.1
+    }
+}

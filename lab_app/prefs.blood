@@ -1,0 +1,192 @@
+/// The user's settings: their file, and the sheet that changes them.
+namespace lab_app
+
+/// What the open sheet has chosen, and what it tells about AI agents.
+pub struct Prefs {
+    quality: lab_file.Quality = .Auto
+    smooth: lab_file.Smooth = .Auto
+    shadows: Option<bool> = .None
+    painter: lab_file.Painter = .Auto
+    agents: bool = false
+    result: str = ""
+    status: str = ""
+    copied: str = ""
+}
+
+priv fn settings_file(s: State) -> str { s.folders.settings_file("settings.json") }
+
+/// The settings as the window is now.
+fn settings_now(s: State) -> lab_file.Settings {
+    let p = s.settings.clone()
+    p.inch = s.unit == .Inch
+    p.walls = match s.veil.walls { .Auto => "Auto", .Always => "Always", .Hidden => "Hidden" }
+    p.theme = match s.mode { .Dark => "dark", .Light => "light", .Contrast => "high_contrast" }
+    p.show_beams = s.beams
+    p.show_builtin = s.lib.builtin
+    move p
+}
+
+pub fn State.read_settings(mut s: State) needs { std.sys.Fs } {
+    s.settings = lab_file.load_settings(settings_file(s))
+    s.settings_saved = s.settings.clone()
+    s.show_settings()
+}
+
+/// Brings the window to its settings.
+priv fn State.show_settings(mut s: State) {
+    let p = s.settings
+    s.unit = if p.inch { .Inch } else { .Millimetre }
+    s.veil.walls = match p.walls { "Always" => .Always, "Hidden" => .Hidden, _ => .Auto }
+    s.mode = match p.theme { "light" => .Light, "high_contrast" => .Contrast, _ => .Dark }
+    s.lib.builtin = p.show_builtin
+    s.beams = p.show_beams
+}
+
+/// Once: what the user chose and made in LabSetup 0.0.27, where there is nothing yet here. Its files are only read, and one
+/// that is missing or damaged changes nothing. Its imported parts and catalogs need no copy: they are shown from where they are.
+pub fn State.take_over(mut s: State) needs { std.sys.Fs } {
+    if s.settings.taken_over || s.folders.theirs == "" || settings_file(s) == "" { return }
+    let home = std.path.parent(s.folders.theirs) ?? s.folders.theirs
+    s.settings = settings_now(s)
+    s.settings.taken_over = true
+    let text = (try std.sys.Fs.read_text("$home/settings.json")).ok() ?? ""
+    if text.starts_with("\u{feff}") { text = text[3..].clone() }
+    if lab_file.settings_from(text) is .Some(old) {
+        s.settings.take_over(old)
+        let docks = docks_file(s)
+        if !there(docks) && (try std.json.Value.parse(text)).ok() is .Some(v) && v.get_view("panels").is_some() { s.docks = docks_from_json(text); s.write_docks() }
+        // Bundles, own lists and hidden parts are in the settings there, and in a file of their own here.
+        if !there("${s.folders.library}/library.json") && (try lab_catalog.own_from_json(text)).ok() is .Some(own) {
+            s.own = own.0.clone()
+            if (try std.sys.Fs.read_text("$home/catalog-list.json")).ok() is .Some(list) && (try std.json.decode<Vec<str>>(list)).ok() is .Some(picks) { s.own.picks = picks.clone() }
+            let _ = try lab_catalog.save_own(s.folders.library, s.own)
+        }
+    }
+    if !there(stock_file(s)) && (try std.sys.Fs.read_text("$home/stock.json")).ok() is .Some(stock) && lab_draw.stock_is_whole(stock) {
+        s.stock = lab_draw.stock_from_json(stock)
+        let _ = try lab_catalog.put_file(stock_file(s), std.bytes.of_str(s.stock.to_json()))
+    }
+    s.show_settings()
+    s.keep_settings()
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// Writes the settings when something changed. They are the user's, so no project is changed by them.
+pub fn State.keep_settings(mut s: State) needs { std.sys.Fs } {
+    s.settings = settings_now(s)
+    if s.settings == s.settings_saved { return }
+    let was = std.mem.replace(mut s.settings_saved, s.settings.clone())
+    let f = settings_file(s)
+    if f == "" { return }
+    try { lab_file.save_changes(f, was, s.settings)? } catch { lab_file.FileError { text } => s.trouble("Settings could not be saved: $text") }
+}
+
+pub fn State.open_settings(mut s: State) needs { std.sys.Fs } {
+    s.prefs = Prefs { quality: s.settings.quality, smooth: s.settings.smooth, shadows: s.settings.shadows, painter: s.settings.painter, agents: s.settings.allow_agents }
+    s.agents_status()
+    s.layer = .Settings
+}
+
+/// Agents run `optotable-cli`, the program beside this one; `State.cli` has its path.
+fn no_cli() -> str { "${lab_system.program(lab_system.CLI)} wasn't found next to OptoTable; reinstall OptoTable." }
+
+fn State.agents_status(mut s: State) needs { std.sys.Fs } {
+    s.prefs.status = if s.cli != "" { lab_agent.agents_line(lab_agent.agent_states(s.agents_known, s.cli)) } else { no_cli() }
+}
+
+/// "Connect AI Agents": enters `optotable-cli` with every agent found on this PC. Only this action does it.
+pub fn State.connect_agents(mut s: State) needs { std.sys.Fs } {
+    if s.layer != .Settings { s.open_settings() }
+    s.prefs.result = if s.cli != "" { lab_agent.agents_summary(lab_agent.change_agents(s.agents_known, .Some(s.cli.clone())), s.settings.allow_agents) } else { no_cli() }
+    s.agents_status()
+}
+
+/// The buttons of the sheet.
+pub fn State.settings_step(mut s: State, id: str) needs { std.sys.Fs } {
+    s.prefs.copied = ""
+    match id {
+        "set.quality.0" => s.prefs.quality = .Auto
+        "set.quality.1" => s.prefs.quality = .High
+        "set.quality.2" => s.prefs.quality = .Balanced
+        "set.quality.3" => s.prefs.quality = .Low
+        "set.smooth.0" => s.prefs.smooth = .Auto
+        "set.smooth.1" => s.prefs.smooth = .Off
+        "set.smooth.2" => s.prefs.smooth = .X4
+        "set.shadows.0" => s.prefs.shadows = .None
+        "set.shadows.1" => s.prefs.shadows = .Some(true)
+        "set.shadows.2" => s.prefs.shadows = .Some(false)
+        "set.painter.0" => s.prefs.painter = .Auto
+        "set.painter.1" => s.prefs.painter = .Processor
+        "set.painter.2" => s.prefs.painter = .Cuda
+        "set.agents.0" | "set.agents.1" => s.prefs.agents = id.ends_with("1")
+        "set.agents.connect" => s.connect_agents()
+        "set.agents.setup" => if s.cli != "" { s.to_clip = lab_agent.setup_text(s.cli); s.prefs.copied = "Setup copied: paste it into your AI agent." }
+        "set.agents.mcp" => if s.cli != "" { s.to_clip = lab_agent.snippet(s.cli); s.prefs.copied = "MCP config copied." }
+        "set.settings.apply" => {
+            s.layer = .None
+            s.settings.quality = s.prefs.quality
+            s.settings.smooth = s.prefs.smooth
+            s.settings.shadows = s.prefs.shadows
+            s.settings.painter = s.prefs.painter
+            s.ask_again()
+            s.settings.allow_agents = s.prefs.agents
+            s.rev += 1
+        }
+        _ => {}
+    }
+}
+
+/// One look per pixel in place of four.
+pub fn one_look(s: lab_file.Settings, moving: bool) -> bool { match s.smooth { .Off => true, .X4 => false, .Auto => moving || s.quality == .Low } }
+
+/// Low leaves the shadows out, unless they are asked for.
+pub fn with_shadows(s: lab_file.Settings) -> bool { s.shadows ?? (s.quality != .Low) }
+
+/// How fine a picture is drawn: the part of the screen's pixels while it moves and when it stands still. None lets the time decide.
+pub fn fineness(q: lab_file.Quality, moving: bool) -> Option<f32> { match q { .Auto => if moving { .None } else { .Some(1.0) }, .High => .Some(1.0), .Balanced => .Some(if moving { 0.6 } else { 1.0 }), .Low => .Some(if moving { 0.5 } else { 0.7 }) } }
+
+pub fn settings_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
+    let p = s.prefs
+    let room: f32 = 400.0
+    sheet(mut v, t, 440.0) { mut v =>
+        lab_widgets.ink_text(mut v, "title", "Settings", 15.0, lab_widgets.SEMIBOLD, t.text)
+        v.col("body", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            lab_widgets.ink_text(mut v, "graphics", "Graphics", 13.0, lab_widgets.BOLD, t.text)
+            named_row(mut v, t, "Render quality", "set.quality", ["Auto", "High", "Balanced", "Low"], match p.quality { .Auto => 0, .High => 1, .Balanced => 2, .Low => 3 }, room)
+            named_row(mut v, t, "Anti-aliasing", "set.smooth", ["Auto", "Off", "4×"], match p.smooth { .Auto => 0, .Off => 1, .X4 => 2 }, room)
+            named_row(mut v, t, "Shadows", "set.shadows", ["Auto", "On", "Off"], if p.shadows is .Some(on) { if on { 1 } else { 2 } } else { 0 }, room)
+            if lab_cuda.is_offered() { named_row(mut v, t, "3D view drawn by", "set.painter", ["Automatic", "Processor", "NVIDIA card (CUDA)"], match p.painter { .Auto => 0, .Processor => 1, .Cuda => 2 }, room) }
+            lab_widgets.wrapped(mut v, "in use", s.in_use(), room, t.soft)
+            lab_widgets.ink_text(mut v, "agents", "AI agents", 13.0, lab_widgets.BOLD, t.text)
+            named_row(mut v, t, "Allow AI agents to control OptoTable", "set.agents", ["Off", "On"], if p.agents { 1 } else { 0 }, room)
+            lab_widgets.wrapped(mut v, "what", "Agents on this PC can read and edit the open project through lab_cli.", room, t.soft)
+            v.row("connect", ui.Box { h: .Hug }) { mut v => lab_widgets.pill(mut v, "go", "Connect AI agents…", t, true, 0, .Run("set.agents.connect")) }
+            if p.result != "" { lab_widgets.wrapped(mut v, "result", p.result, room, t.soft) }
+            if p.status != "" { lab_widgets.wrapped(mut v, "status", p.status, room, t.soft) }
+            v.row("copies", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                let there = p.status != no_cli()
+                lab_widgets.pill(mut v, "setup", "Copy setup for AI agent", t, there, 0, .Run("set.agents.setup"))
+                lab_widgets.pill(mut v, "mcp", "Copy MCP config (JSON)", t, there, 0, .Run("set.agents.mcp"))
+            }
+            if p.copied != "" { lab_widgets.wrapped(mut v, "copied", p.copied, room, t.soft) }
+            lab_widgets.ink_text(mut v, "updates", "Updates", 13.0, lab_widgets.BOLD, t.text)
+            v.row("version", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                lab_widgets.ink_text(mut v, "now", "OptoTable ${lab_system.VERSION}${if s.newest.version != "" { " · v${s.newest.version} is available" } else { "" }}", 11.0, lab_widgets.REGULAR, t.soft)
+                v.spacer("free", .Fill, .Fixed(1.0))
+                if s.newest.version != "" { lab_widgets.pill(mut v, "show", "Update", t, true, 1, .Run("update.show")) } else { lab_widgets.pill(mut v, "check", "Check for Updates", t, true, 0, .Run("app.check_updates")) }
+            }
+        }
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            lab_widgets.pill(mut v, "cancel", "Cancel", t, true, 0, .Dismiss)
+            lab_widgets.pill(mut v, "apply", "Apply", t, true, 1, .Run("set.settings.apply"))
+        }
+        v.key(.Enter, ui.Mods {}, .Run("set.settings.apply"))
+    }
+}
+
+priv fn named_row(mut v: ui.View<Msg>, t: lab_widgets.Look, label: str, id: str, names: [str], now: u64, room: f32) {
+    lab_widgets.ink_text(mut v, "$id label", label, 11.0, lab_widgets.REGULAR, t.soft)
+    let all: Vec<(str, str)> = [("$id.$i", names[i].clone()) for i in 0..names.len()]
+    lab_widgets.choice(mut v, id, t, all, "$id.$now", (room - 4.0) / names.len().to_f32()) { x => .Run(x.clone()) }
+}

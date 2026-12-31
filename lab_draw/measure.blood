@@ -1,0 +1,14 @@
+namespace lab_draw
+
+/// What the Measure tool tells: the distance, and its three parts.
+pub fn measure_text(a: math.DVec3, b: math.DVec3, unit: lab_core.LengthUnit) -> str {
+    let d = b.sub(a)
+    "${lab_core.format_length_with_unit(d.length(), unit)}  (Δx ${lab_core.format_length(d.x, unit)}, Δy ${lab_core.format_length(d.y, unit)}, Δz ${lab_core.format_length(d.z, unit)})"
+}
+
+test "a measured distance is told in millimetres and inches" {
+    let a = math.DVec3.new(10.0, 0.0, 0.0)
+    let b = math.DVec3.new(40.0, 40.0, 0.0)
+    assert measure_text(a, b, .Millimetre) == "50 mm  (Δx 30, Δy 40, Δz 0)"
+    assert measure_text(a, math.DVec3.new(10.0, 0.0, -25.4), .Inch) == "1 in  (Δx 0, Δy 0, Δz -1)"
+}

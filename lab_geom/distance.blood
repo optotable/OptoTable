@@ -1,0 +1,44 @@
+namespace lab_geom
+
+/// Non-zero winding rule; points exactly on the boundary may go either way.
+pub fn point_in_polygon(points: [math.DVec2], p: math.DVec2) -> bool {
+    let n = points.len()
+    let winding: i64 = 0
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if a.y <= p.y {
+            if b.y > p.y && orient(a, b, p) > 0.0 { winding += 1 }
+        } else if b.y <= p.y && orient(a, b, p) < 0.0 {
+            winding -= 1
+        }
+    }
+    winding != 0
+}
+
+pub fn distance_to_segment(a: math.DVec2, b: math.DVec2, p: math.DVec2) -> f64 {
+    let ab = b.sub(a)
+    let len2 = ab.length_sq()
+    if len2 == 0.0 { return a.distance(p) }
+    let t = (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0)
+    a.add(ab.scale(t)).distance(p)
+}
+
+/// Distance to the nearest edge of the closed loop; infinity for no points.
+pub fn distance_to_boundary(points: [math.DVec2], p: math.DVec2) -> f64 {
+    let n = points.len()
+    let best: f64 = std.f64.INFINITY
+    for i in 0..n { best = best.min(distance_to_segment(points[i], points[(i + 1) % n], p)) }
+    best
+}
+
+/// 0 inside the polygon, otherwise the distance to its boundary.
+pub fn distance_to_region(points: [math.DVec2], p: math.DVec2) -> f64 {
+    if point_in_polygon(points, p) { 0.0 } else { distance_to_boundary(points, p) }
+}
+
+/// Into (-π, π].
+pub fn normalize_angle(radians: f64) -> f64 {
+    let a = radians.rem_euclid(2.0 * std.f64.PI)
+    if a > std.f64.PI { a - 2.0 * std.f64.PI } else { a }
+}

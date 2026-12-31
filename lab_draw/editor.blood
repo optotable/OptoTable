@@ -1,0 +1,844 @@
+/// The 2D diagram as it is worked on: what is selected, what the pointer does and what each button means. It
+/// follows LabSetup's rules. The 3D layout is never changed here; the settings go into the project by `settings`.
+namespace lab_draw
+
+/// Something on the page that can be selected: a part, or a note by its place in the list.
+@derive(Copy, Eq)
+pub enum Item { Part(u64), Note(u64) }
+
+@derive(Copy, Eq)
+priv enum Grab {
+    /// Moves everything that is selected.
+    Move
+    /// Moves the name of the part.
+    Label
+    /// Moves an end or a corner of the note: which of `x` and `x2`, `y` and `y2`. `new`: it is being drawn, so
+    /// a click without a drag gives it a size.
+    End { x2: bool, y2: bool, new: bool }
+}
+
+/// A drag of what is selected.
+priv struct Pulling {
+    item: Item, grab: Grab, start: math.DVec2
+    /// What is selected, as it was before.
+    parts: Vec<lab_core.PartEdit>, notes: Vec<(u64, lab_core.PageNote)>
+    /// The press itself selected it.
+    fresh: bool
+    /// The pointer left the place where it went down: not a click any more.
+    moved: bool = false
+}
+
+/// The page is pulled along: what is under the pointer stays there.
+@derive(Copy)
+priv struct Panning { start: math.DVec2, centre: math.DVec2, lo: math.DVec2, size: math.DVec2, moved: bool = false }
+
+/// One finding of the check: what it is, the action that mends it, and 1 for a warning or 2 for an error.
+@derive(Eq)
+pub struct PageIssue { text: str, fix: str, level: u64 }
+
+/// How many pixels a click may shake, or miss something thin.
+const CLICK_SLOP: f64 = 4.0
+pub const MAX_ZOOM: f64 = 16.0
+/// One notch of the wheel.
+const WHEEL_STEP: f64 = 1.25
+
+pub struct Editor {
+    /// The settings of the project, with what is not finished yet.
+    draft: lab_core.PageSettings = lab_core.PageSettings {}
+    /// What is selected, each once.
+    sel: Vec<Item> = []
+    /// Ctrl and Shift, as the last movement had them.
+    ctrl: bool = false, shift: bool = false
+    /// The page that is shown, for finding what is under the pointer.
+    page: Page = Page {}
+    /// 1 is the whole drawing; and the point in the middle.
+    zoom: f64 = 1.0, centre: math.DVec2 = math.DVec2.ZERO
+    /// Width through height of the canvas.
+    aspect: f64 = 0.0
+    beams: bool = true
+    /// The drawing tool; empty selects and moves.
+    tool: str = ""
+    /// A text was just put down: its field wants the keyboard.
+    new_text: bool = false
+    drag: Option<Pulling> = .None
+    /// Where a frame started that is dragged on empty paper, and whether the pointer left that place.
+    frame: Option<(math.DVec2, bool)> = .None
+    frame_end: math.DVec2 = math.DVec2.ZERO
+    /// The piece of the page that stays while something is dragged.
+    frozen: Option<(math.DVec2, math.DVec2)> = .None
+    pan: Option<Panning> = .None
+    /// A drag on empty paper pulls a frame; without it, it moves a zoomed page, as in the export sheet.
+    frames: bool = true
+}
+
+/// What the next press on the page draws, or none for a tool that nobody knows.
+priv fn tool_note(all: Vec<Symbol>, tool: str) -> Option<lab_core.PageNote> {
+    if tool.starts_with("symbol:") { return if symbol_at(all, tool[7..]).is_some() { .Some(lab_core.PageNote { shape: .Symbol, symbol: tool[7..].clone() }) } else { .None } }
+    // As thick as a beam, so that it stands out as much.
+    let n = lab_core.PageNote { width: 2.0 }
+    match tool {
+        "text" => n.text = "Text"
+        "arrow" => n.kind = .Arrow
+        "dimension" => n.kind = .Dimension
+        "line" => n.shape = .Line
+        "rect" => n.shape = .Rect
+        "ellipse" => n.shape = .Ellipse
+        "beam" => n.shape = .Beam
+        _ => return .None
+    }
+    .Some(move n)
+}
+
+priv fn angle_of(d: math.DVec2) -> f64 { std.f64.atan2(d.y, d.x) }
+/// `to`, turned about `from` onto the nearest step of 45°; when `always` is off, only from less than 4° away.
+priv fn onto_step(from: math.DVec2, to: math.DVec2, always: bool) -> math.DVec2 {
+    let d = to.sub(from)
+    let step = std.f64.PI / 4.0
+    let near = std.f64.round(angle_of(d) / step) * step
+    if !always && (angle_of(d) - near).abs() >= lab_core.to_radians(4.0) { return to }
+    let along = toward(near)
+    from.add(along.scale(d.dot(along)))
+}
+/// `to`, moved so that the box from `from` is as high as it is wide.
+priv fn square(from: math.DVec2, to: math.DVec2) -> math.DVec2 {
+    let d = to.sub(from)
+    let k = d.x.abs().max(d.y.abs())
+    from.add(math.DVec2.new(if d.x < 0.0 { -k } else { k }, if d.y < 0.0 { -k } else { k }))
+}
+
+priv fn within(p: math.DVec2, b: (math.DVec2, math.DVec2)) -> bool { p.x >= b.0.x && p.y >= b.0.y && p.x <= b.1.x && p.y <= b.1.y }
+
+/// How far a point is from the nearest edge of an outline.
+priv fn away(ring: Vec<math.DVec2>, p: math.DVec2) -> f64 {
+    let best: f64 = 1e300
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let d = ring[(i + 1) % ring.len()].sub(a)
+        let t = (p.sub(a).dot(d) / d.dot(d).max(1e-12)).clamp(0.0, 1.0)
+        best = best.min(p.distance(a.add(d.scale(t))))
+    }
+    best
+}
+
+/// Whether a point is inside any outline, also one with dents.
+priv fn inside(ring: Vec<math.DVec2>, p: math.DVec2) -> bool {
+    let odd = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + ring.len() - 1) % ring.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    }
+    odd
+}
+
+/// Puts the note where `was` stood, moved by `by`.
+priv fn shift_note(mut n: lab_core.PageNote, was: lab_core.PageNote, by: math.DVec2) {
+    n.x = was.x + by.x
+    n.y = was.y + by.y
+    n.x2 = was.x2 + by.x
+    n.y2 = was.y2 + by.y
+}
+
+priv fn turned_by(a: f64) -> f64 { a - 360.0 * std.f64.floor(a / 360.0) }
+
+// ---- what is selected ----
+
+/// The part, when it is all that is selected; else 0.
+pub fn Editor.part(e: Editor) -> u64 { if e.sel.len() == 1 && e.sel[0] is .Part(id) { id } else { 0 } }
+/// The note, when it is all that is selected.
+pub fn Editor.note(e: Editor) -> Option<u64> { if e.sel.len() == 1 && e.sel[0] is .Note(i) && i < e.draft.notes.len() { .Some(i) } else { .None } }
+pub fn Editor.has(e: Editor, item: Item) -> bool { e.sel.contains(item) }
+pub fn Editor.parts(e: Editor) -> Vec<u64> { let out: Vec<u64> = []; for i in e.sel { if i is .Part(id) { out.push(id) } }; move out }
+pub fn Editor.notes(e: Editor) -> Vec<u64> { let out: Vec<u64> = []; for i in e.sel { if i is .Note(k) { out.push(k) } }; move out }
+
+priv fn Editor.group(e: Editor, item: Item) -> u64 { match item { .Part(id) => if e.draft.part(id) is .Some(p) { p.group } else { 0 }, .Note(i) => if e.draft.notes.get_view(i) is .Some(n) { n.group } else { 0 } } }
+priv fn Editor.set_group(mut e: Editor, item: Item, group: u64) { match item { .Part(id) => { let i = e.draft.entry(id); e.draft.parts[i].group = group }, .Note(i) => e.draft.notes[i].group = group } }
+
+/// Everything in the group of an item, or just the item.
+priv fn Editor.whole(e: Editor, item: Item) -> Vec<Item> {
+    let group = e.group(item)
+    if group == 0 { return [item] }
+    let out: Vec<Item> = []
+    for p in e.draft.parts { if p.group == group { out.push(.Part(p.id)) } }
+    for i in 0..e.draft.notes.len() { if e.draft.notes[i].group == group { out.push(.Note(i)) } }
+    move out
+}
+
+/// What is selected is the whole group of `item` and no more.
+priv fn Editor.is_whole(e: Editor, item: Item) -> bool {
+    let all = e.whole(item)
+    if all.len() != e.sel.len() { return false }
+    for i in all { if !e.has(i) { return false } }
+    true
+}
+pub fn Editor.is_group(e: Editor) -> bool { e.sel.len() > 1 && e.is_whole(e.sel[0]) }
+/// Something that is selected is in a group.
+pub fn Editor.in_group(e: Editor) -> bool { for i in e.sel { if e.whole(i).len() > 1 { return true } }; false }
+
+/// Adds items with the rest of their groups.
+priv fn Editor.add(mut e: Editor, items: Vec<Item>) { for i in items { for k in e.whole(i) { if !e.has(k) { e.sel.push(k) } } } }
+
+/// The drawn parts and the notes that lie wholly between two corners; without corners, all of them.
+priv fn Editor.drawn_items(e: Editor, g: Diagram, all: Vec<Symbol>, box: Option<(math.DVec2, math.DVec2)>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for h in e.page.hits {
+        if box is .Some(b) { let r = box_of(h.ring); if !(within(r.0, b) && within(r.1, b)) { continue } }
+        let item = Item.Part(g.optic_for(h.node))
+        if !out.contains(item) { out.push(item) }
+    }
+    for i in 0..e.draft.notes.len() {
+        let ring = note_path(all, e.draft.notes[i])
+        // A text is only its text. Of the others the drawing counts, not the text beside it.
+        if ring.len() == 0 { if e.label_of(i) is .Some(l) { ring = [l.0, l.1] } else { continue } }
+        if box is .Some(b) { let r = box_of(ring); if !(within(r.0, b) && within(r.1, b)) { continue } }
+        out.push(.Note(i))
+    }
+    move out
+}
+
+priv fn Editor.label_of(e: Editor, note: u64) -> Option<(math.DVec2, math.DVec2)> { if note < e.page.note_labels.len() { e.page.note_labels[note] } else { .None } }
+
+/// Selects a part, or none of the parts.
+pub fn Editor.select(mut e: Editor, g: Diagram, id: u64) { if id != 0 && g.part(id).is_some() { e.sel = [.Part(id)] } else { e.sel.retain({ i => i is .Note(_) }) } }
+
+/// Takes over what is selected in the rest of the window.
+pub fn Editor.select_parts(mut e: Editor, g: Diagram, ids: Vec<u64>) { e.sel = [.Part(id) for id in ids if g.part(id).is_some()] }
+
+// ---- drawing ----
+
+/// Takes the settings of the project, after an edit, an undo or a change of the 3D layout. What is selected, the
+/// zoom and the place stay where they still make sense.
+pub fn Editor.reload(mut e: Editor, g: Diagram, move draft: lab_core.PageSettings) {
+    // Entries of parts that are gone would only sit in the file.
+    draft.parts.retain({ p => g.part(p.id).is_some() })
+    let notes = draft.notes.len()
+    e.sel.retain({ i => match i { .Part(id) => g.part(id).is_some(), .Note(k) => k < notes } })
+    e.draft = move draft
+    e.drag = .None
+    e.frame = .None
+    e.frozen = .None
+}
+
+/// Something is being dragged, so the settings are not final yet.
+pub fn Editor.dragging(e: Editor) -> bool { e.drag.is_some() || e.frame.is_some() }
+/// The pointer moves the page or something on it.
+pub fn Editor.busy(e: Editor) -> bool { e.dragging() || e.pan.is_some() }
+
+/// The settings without entries that change nothing, ready for the project.
+pub fn Editor.settings(e: Editor) -> lab_core.PageSettings {
+    let s = e.draft.clone()
+    s.parts.retain({ p => !p.is_neutral() })
+    move s
+}
+
+/// The page by itself, grown to the shape of the canvas.
+priv fn Editor.whole_page(e: Editor) -> (math.DVec2, math.DVec2) {
+    let f = e.page.fit_size
+    if e.aspect <= 0.0 { return (e.page.fit_lo, f) }
+    let g = math.DVec2.new(f.x.max(f.y * e.aspect), f.y.max(f.x / e.aspect))
+    (e.page.fit_lo.sub(g.sub(f).scale(0.5)), g)
+}
+
+/// Draws the page as the screen shows it, and keeps it for the pointer.
+pub fn Editor.draw(mut e: Editor, g: Diagram, all: Vec<Symbol>) {
+    let view = e.frozen
+    if view.is_none() && e.zoom > 1.0 { let size = e.whole_page().1.scale(1.0 / e.zoom); view = .Some((e.centre.sub(size.scale(0.5)), size)) }
+    let o = PageOptions { beams: e.beams, dim_old: true, aspect: e.aspect, view, parts: e.parts(), notes: e.notes(), quick: e.drag.is_some() }
+    e.page = g.render(all, e.draft, o)
+}
+
+/// What is wrong on the page, each with the action that mends it.
+pub fn Editor.checks(e: Editor, g: Diagram) -> Vec<PageIssue> {
+    let out: Vec<PageIssue> = []
+    let hits = e.page.hits.view_of()
+    for i in 0..hits.len() {
+        let .Some(a) = hits[i].label else { continue }
+        for j in i + 1..hits.len() {
+            if hits[j].label is .Some(b) && a.0.x <= b.1.x && a.0.y <= b.1.y && b.0.x <= a.1.x && b.0.y <= a.1.y {
+                out.push(PageIssue { text: "Labels of ${g.name_of(hits[i].node)} and ${g.name_of(hits[j].node)} overlap", fix: "fix-label:${hits[j].node}", level: 1 })
+                break
+            }
+        }
+    }
+    if e.draft.shown() is .Some(p) && p.area is .Some(a) {
+        let b = (math.DVec2.new(a[0], a[1]), math.DVec2.new(a[0] + a[2], a[1] + a[3]))
+        for h in hits { let r = box_of(h.ring); if !(within(r.0, b) && within(r.1, b)) { out.push(PageIssue { text: "${g.name_of(h.node)} is outside the page area", fix: "page:fit", level: 1 }) } }
+    }
+    for p in e.draft.parts { if p.hidden && g.beam_touches(p.id) { out.push(PageIssue { text: "${g.name_of(p.id)} is hidden but beams reach it", fix: "show:${p.id}", level: 2 }) } }
+    move out
+}
+
+pub fn Diagram.name_of(g: Diagram, node: u64) -> str { if g.part(node) is .Some(p) { p.name.clone() } else { "?" } }
+
+// ---- the pointer ----
+
+/// The place on the page (mm) of a point of the canvas.
+pub fn Editor.to_page(e: Editor, x: f64, y: f64, w: f64, h: f64) -> math.DVec2 { on_page(e.page.lo, e.page.size, x, y, w, h) }
+
+/// The point of the canvas where a place on the page is drawn.
+pub fn Editor.on_canvas(e: Editor, p: math.DVec2, w: f64, h: f64) -> math.DVec2 { p.sub(e.page.lo.add(e.page.size.scale(0.5))).scale(1.0 / e.pixel(w, h)).add(math.DVec2.new(w / 2.0, h / 2.0)) }
+
+priv fn on_page(lo: math.DVec2, size: math.DVec2, x: f64, y: f64, w: f64, h: f64) -> math.DVec2 {
+    let k = (w / size.x).min(h / size.y).max(1e-9)
+    math.DVec2.new((x - (w - size.x * k) / 2.0) / k + lo.x, (y - (h - size.y * k) / 2.0) / k + lo.y)
+}
+
+/// Turns the wheel by some notches; what is under the pointer stays there. True when the page changed.
+pub fn Editor.wheel(mut e: Editor, notches: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" || e.busy() { return false }
+    let at = e.to_page(x, y, w, h)
+    let middle = e.page.lo.add(e.page.size.scale(0.5))
+    let zoom = (e.zoom * std.f64.pow(WHEEL_STEP, notches)).clamp(1.0, MAX_ZOOM)
+    // Rounding must not leave a page at "100%" that still moves.
+    if zoom < 1.001 { zoom = 1.0 }
+    if zoom == e.zoom { return false }
+    e.centre = at.sub(at.sub(middle).scale(e.zoom / zoom))
+    e.zoom = zoom
+    true
+}
+
+/// Zooms by a step, at the selected part or in the middle.
+pub fn Editor.zoom_by(mut e: Editor, g: Diagram, k: f64) {
+    if e.zoom <= 1.0 { e.centre = if g.part(e.part()) is .Some(p) { p.origin } else { e.page.fit_lo.add(e.page.fit_size.scale(0.5)) } }
+    e.zoom = (e.zoom * k).clamp(1.0, MAX_ZOOM)
+}
+
+/// The topmost note at a place. `above`: the ones that win over a part there, that is the line or the text of a
+/// note in front, and all of a solid box. Else the rest: what lies behind, and the inside of a filled box, so
+/// that the parts in it can still be clicked.
+priv fn Editor.note_at(e: Editor, all: Vec<Symbol>, at: math.DVec2, slop: f64, above: bool) -> Option<u64> {
+    for k in 0..e.draft.notes.len() {
+        let i = e.draft.notes.len() - 1 - k
+        let .Some(n) = e.draft.notes.get_view(i) else { continue }
+        let ring = note_path(all, n)
+        let on_label = if e.label_of(i) is .Some(l) { within(at, l) } else { false }
+        let line = on_label || away(ring, at) <= slop
+        let in_it = (n.is_symbol() || n.is_beam() || (n.is_box() && n.fill != .None)) && inside(ring, at)
+        // A beam passes behind the symbols, so only its text is on top.
+        let wins = !n.behind && (if n.is_beam() { on_label } else { line || (in_it && (n.is_symbol() || n.fill == .Solid)) })
+        if if above { wins } else { line || in_it } { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the end of a beam, or a symbol, goes when it is near the end of another beam or the origin of a symbol,
+/// and the beam that ends there. `skip` is the one that moves.
+priv fn Editor.joint(e: Editor, skip: Option<u64>, at: math.DVec2, reach: f64) -> Option<(math.DVec2, Option<u64>)> {
+    let best: Option<(math.DVec2, Option<u64>)> = .None
+    let far = reach
+    let some = false
+    // The end of a beam comes first where several are at one place.
+    for ends in [true, false] {
+        for i in 0..e.draft.notes.len() {
+            let .Some(n) = e.draft.notes.get_view(i) else { continue }
+            if skip == .Some(i) || !(n.is_beam() || (!ends && n.is_symbol())) { continue }
+            let p = if ends { n.b() } else { n.a() }
+            let d = p.distance(at)
+            if d < far || (!some && d <= far) { far = d; some = true; best = .Some((p, if ends { .Some(i) } else { .None })) }
+        }
+    }
+    best
+}
+
+/// What is at a place, else the nearest part that is no further than `slop`; and what a drag of it does.
+priv fn Editor.pick(e: Editor, g: Diagram, at: math.DVec2, slop: f64) -> Option<(Item, Grab)> {
+    let n = e.page.hits.len()
+    for k in 0..n { let .Some(h) = e.page.hits.get_view(n - 1 - k) else { continue }; if h.label is .Some(l) && within(at, l) { return .Some((.Part(h.node), .Label)) } }
+    // A click on a mount takes the optic that it holds: the stack moves as one.
+    for k in 0..n { let .Some(h) = e.page.hits.get_view(n - 1 - k) else { continue }; if inside(h.ring, at) { return .Some((.Part(g.optic_for(h.node)), .Move)) } }
+    let best: Option<(Item, Grab)> = .None
+    let far = slop
+    for h in e.page.hits { let d = away(h.ring, at); if d < far || (best.is_none() && d <= far) { far = d; best = .Some((.Part(g.optic_for(h.node)), .Move)) } }
+    best
+}
+
+/// What a click takes: a note on top, a part, a note behind.
+priv fn Editor.hit(e: Editor, g: Diagram, all: Vec<Symbol>, at: math.DVec2, slop: f64) -> Option<(Item, Grab)> {
+    if e.note_at(all, at, slop, true) is .Some(i) { return .Some((.Note(i), .Move)) }
+    if e.pick(g, at, slop) is .Some(p) { return .Some(p) }
+    if e.note_at(all, at, slop, false) is .Some(i) { return .Some((.Note(i), .Move)) }
+    .None
+}
+
+/// The part or note under a point of the canvas, for the pointer that only moves over it.
+pub fn Editor.over(e: Editor, g: Diagram, all: Vec<Symbol>, x: f64, y: f64, w: f64, h: f64) -> Option<Item> {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" { return .None }
+    let at = e.to_page(x, y, w, h)
+    if e.hit(g, all, at, CLICK_SLOP * e.pixel(w, h)) is .Some(p) { .Some(p.0) } else { .None }
+}
+
+/// How many millimetres of the page one point of the canvas is.
+pub fn Editor.pixel(e: Editor, w: f64, h: f64) -> f64 { 1.0 / (w / e.page.size.x).min(h / e.page.size.y).max(1e-9) }
+
+/// Which way a handle under the pointer pulls: 0 for none, 1 for an end, 2 and 3 for the corners.
+pub fn Editor.handle_at(e: Editor, x: f64, y: f64, w: f64, h: f64) -> u64 {
+    if e.note() is .Some(i) && w >= 1.0 && e.page.svg != "" {
+        let at = e.to_page(x, y, w, h)
+        for p in note_handles(e.draft.notes[i]) { if p.0.distance(at) <= 2.0 * CLICK_SLOP * e.pixel(w, h) { return if !e.draft.notes[i].is_box() { 1 } else if p.1 == p.2 { 2 } else { 3 } } }
+    }
+    0
+}
+
+/// The right or middle button goes down: it moves a zoomed page, whatever is under it.
+pub fn Editor.pan_down(mut e: Editor, x: f64, y: f64, w: f64, h: f64) {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" || e.dragging() { return }
+    e.pan = .Some(Panning { start: e.to_page(x, y, w, h), centre: e.centre, lo: e.page.lo, size: e.page.size })
+}
+
+/// The left button goes down. True when the page changed.
+pub fn Editor.down(mut e: Editor, g: Diagram, all: Vec<Symbol>, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" { return false }
+    let at = e.to_page(x, y, w, h)
+    let slop = CLICK_SLOP * e.pixel(w, h)
+    if tool_note(all, e.tool) is .Some(made) {
+        e.tool = ""
+        let n = made.clone()
+        let joint: Option<(math.DVec2, Option<u64>)> = if n.is_beam() || n.is_symbol() { e.joint(.None, at, 3.0 * slop) } else { .None }
+        let from = if joint is .Some(j) { j.0 } else { at }
+        // A beam that goes on from another one has its size and colour.
+        if n.is_beam() && joint is .Some(j) && j.1 is .Some(i) { n.d1 = e.draft.notes[i].d2; n.d2 = n.d1; n.wavelength = e.draft.notes[i].wavelength }
+        let to = if n.is_symbol() { from } else { at }
+        n.x = from.x
+        n.y = from.y
+        n.x2 = to.x
+        n.y2 = to.y
+        e.draft.notes.push(move n)
+        let item = Item.Note(e.draft.notes.len() - 1)
+        e.sel = [item]
+        e.grab(item, .End { x2: true, y2: true, new: true }, at, true)
+        return true
+    }
+    // An end or corner of the selected note comes first, then what is on top.
+    if e.note() is .Some(i) {
+        let best: Option<(bool, bool)> = .None
+        let far = 2.0 * slop
+        for p in note_handles(e.draft.notes[i]) { let d = p.0.distance(at); if d < far || (best.is_none() && d <= far) { far = d; best = .Some((p.1, p.2)) } }
+        if best is .Some(k) { e.grab(.Note(i), .End { x2: k.0, y2: k.1, new: false }, at, false); return true }
+    }
+    let .Some(found) = e.hit(g, all, at, slop) else {
+        if e.frames { e.frame = .Some((at, false)); e.frame_end = at; return false }
+        if e.zoom > 1.0 { e.pan_down(x, y, w, h) } else { e.sel = [] }
+        return true
+    }
+    let item = found.0
+    if e.ctrl || e.shift {
+        // Into the selection or out of it, with its group.
+        if e.has(item) { let whole = e.whole(item); e.sel.retain({ i => !whole.contains(i) }) } else { e.add([item]) }
+        return true
+    }
+    let fresh = !e.has(item)
+    if fresh { e.sel = e.whole(item) }
+    // The name of one part can be moved; with several it moves with them.
+    let how = if e.sel.len() > 1 { Grab.Move } else { found.1 }
+    e.grab(item, how, at, fresh)
+    true
+}
+
+priv fn Editor.grab(mut e: Editor, item: Item, grab: Grab, start: math.DVec2, fresh: bool) {
+    e.frozen = .Some((e.page.lo, e.page.size))
+    let parts: Vec<lab_core.PartEdit> = []
+    for id in e.parts() { if e.draft.part(id) is .Some(p) { parts.push(p.to_owned()) } else { parts.push(lab_core.PartEdit { id }) } }
+    let notes: Vec<(u64, lab_core.PageNote)> = [(i, e.draft.notes[i].clone()) for i in e.notes()]
+    e.drag = .Some(Pulling { item, grab, start, parts: move parts, notes: move notes, fresh })
+}
+
+/// The pointer moves with a button down. True when the page changed.
+pub fn Editor.move_to(mut e: Editor, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" { return false }
+    let at = e.to_page(x, y, w, h)
+    let slop = CLICK_SLOP * e.pixel(w, h)
+    if e.frame is .Some(f) { e.frame = .Some((f.0, f.1 || at.distance(f.0) > slop)); e.frame_end = at; return false }
+    if e.pan is .Some(p) {
+        let here = on_page(p.lo, p.size, x, y, w, h)
+        let gone = p.moved || here.distance(p.start) > CLICK_SLOP / (w / p.size.x).min(h / p.size.y).max(1e-9)
+        e.pan = .Some(Panning { start: p.start, centre: p.centre, lo: p.lo, size: p.size, moved: gone })
+        if !gone || e.zoom <= 1.0 { return false }
+        e.centre = p.centre.sub(here.sub(p.start))
+        return true
+    }
+    let .Some(d) = std.mem.replace(mut e.drag, .None) else { return false }
+    let pull = move d
+    if at.distance(pull.start) > slop { pull.moved = true }
+    let by = at.sub(pull.start)
+    let changed = true
+    if pull.grab is .End { x2, y2, new: _ } { e.pull_end(pull, at, x2, y2, 3.0 * slop) }
+    // A click that shakes moves nothing.
+    else if !pull.moved { changed = false } else {
+        for o in pull.parts {
+            let i = e.draft.entry(o.id)
+            if pull.grab == .Label { e.draft.parts[i].label_dx = o.label_dx + by.x; e.draft.parts[i].label_dy = o.label_dy + by.y } else { e.draft.parts[i].dx = o.dx + by.x; e.draft.parts[i].dy = o.dy + by.y }
+        }
+        for o in pull.notes { shift_note(mut e.draft.notes[o.0], o.1, by) }
+    }
+    e.drag = .Some(move pull)
+    changed
+}
+
+/// Moves the end or the corner that is dragged. Ctrl makes a box as high as it is wide and turns a line onto
+/// steps of 45°; Shift moves the other side as much the other way, so that the middle stays.
+priv fn Editor.pull_end(mut e: Editor, d: Pulling, at: math.DVec2, x2: bool, y2: bool, reach: f64) {
+    if d.notes.len() == 0 { return }
+    let i = d.notes[0].0
+    let .Some(first) = d.notes.get_view(0) else { return }
+    let o = first.1.clone()
+    let by = at.sub(d.start)
+    if o.is_text() || o.is_symbol() { shift_note(mut e.draft.notes[i], o, by); return }
+    let from = math.DVec2.new(if x2 { o.x2 } else { o.x }, if y2 { o.y2 } else { o.y })
+    let other = math.DVec2.new(if x2 { o.x } else { o.x2 }, if y2 { o.y } else { o.y2 })
+    let fixed = if e.shift { from.add(other).scale(0.5) } else { other }
+    let to = from.add(by)
+    // Not onto its own fixed end: that would leave no beam.
+    let joint: Option<(math.DVec2, Option<u64>)> = if o.is_beam() { e.joint(.Some(i), to, reach) } else { .None }
+    if joint is .Some(j) && j.0.distance(fixed) > 1e-6 { to = j.0 } else if o.is_box() { if e.ctrl { to = square(fixed, to) } } else { to = onto_step(fixed, to, e.ctrl) }
+    if e.shift { other = fixed.scale(2.0).sub(to) }
+    if x2 { e.draft.notes[i].x = other.x; e.draft.notes[i].x2 = to.x } else { e.draft.notes[i].x = to.x; e.draft.notes[i].x2 = other.x }
+    if y2 { e.draft.notes[i].y = other.y; e.draft.notes[i].y2 = to.y } else { e.draft.notes[i].y = to.y; e.draft.notes[i].y2 = other.y }
+}
+
+/// The left button goes up. True when the page changed.
+pub fn Editor.up(mut e: Editor, g: Diagram, all: Vec<Symbol>, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if w < 1.0 || h < 1.0 || e.page.svg == "" { return false }
+    let at = e.to_page(x, y, w, h)
+    let slop = CLICK_SLOP * e.pixel(w, h)
+    e.frozen = .None
+    if e.frame is .Some(f) {
+        e.frame = .None
+        if !(e.ctrl || e.shift) { e.sel = [] }
+        if f.1 { let found = e.drawn_items(g, all, .Some((f.0.min(at), f.0.max(at)))); e.add(found) }
+        return true
+    }
+    if e.pan is .Some(p) { e.pan = .None; if !p.moved { e.sel = [] }; return true }
+    let .Some(d) = std.mem.replace(mut e.drag, .None) else { return false }
+    if d.grab is .End { x2: _, y2: _, new } && new && d.item is .Note(i) {
+        let wide = e.page.size.x * 0.08
+        let clicked = at.distance(d.start) <= 2.0 * slop
+        let n = e.draft.notes[i].clone()
+        e.new_text = n.is_text()
+        // Just a click: a beam starts where it was, or on the beam that it goes on from; a shape stands around it.
+        if clicked && n.is_beam() { n.x2 = n.x + 2.0 * wide; n.y2 = n.y } else if clicked && !n.is_text() && !n.is_symbol() {
+            let tall = if n.is_box() { wide * (if e.ctrl { 1.0 } else { 0.6 }) } else { 0.0 }
+            n.x = d.start.x - wide
+            n.y = d.start.y - tall
+            n.x2 = d.start.x + wide
+            n.y2 = d.start.y + tall
+        }
+        e.draft.notes[i] = move n
+    } else if d.grab == .Move && !d.fresh && !d.moved && e.sel.len() > 1 {
+        // A click on one of several takes its group, and a click in a group that one.
+        e.sel = if e.is_whole(d.item) { [d.item] } else { e.whole(d.item) }
+    }
+    true
+}
+
+/// The right or middle button goes up. True when it was a click of the right one: what is there is selected now,
+/// for the menu.
+pub fn Editor.menu_at(mut e: Editor, g: Diagram, all: Vec<Symbol>, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let .Some(p) = e.pan else { return false }
+    e.pan = .None
+    if p.moved { return false }
+    e.tool = ""
+    if e.over(g, all, x, y, w, h) is .Some(item) { if !e.has(item) { e.sel = e.whole(item) } } else { e.sel = [] }
+    true
+}
+
+/// Everything goes back to where it was before the drag, and nothing is selected newly.
+pub fn Editor.let_go(mut e: Editor) { e.drag = .None; e.frame = .None; e.frozen = .None; e.pan = .None }
+
+// ---- the buttons ----
+
+/// Turns what is selected by a quarter (90 or -90), or mirrors it from left to right (none), as one picture about
+/// its middle.
+priv fn Editor.arrange(mut e: Editor, g: Diagram, turn: Option<f64>) {
+    let parts: Vec<(u64, math.DVec2, f64)> = []
+    for id in e.parts() {
+        let .Some(p) = g.pivot(id, e.draft.symbols) else { continue }
+        let moved = if e.draft.part(id) is .Some(x) { math.DVec2.new(x.dx, x.dy) } else { math.DVec2.ZERO }
+        parts.push((id, p.0.add(moved), lab_core.to_degrees(p.1)))
+    }
+    let points: Vec<math.DVec2> = [p.1 for p in parts]
+    for i in e.notes() { let .Some(n) = e.draft.notes.get_view(i) else { continue }; points.push(n.a()); points.push(if n.is_text() || n.is_symbol() { n.a() } else { n.b() }) }
+    if points.len() == 0 { return }
+    let b = box_of(points)
+    let middle = b.0.add(b.1).scale(0.5)
+    for p in parts {
+        let by = goes(p.1, middle, turn).sub(p.1)
+        let i = e.draft.entry(p.0)
+        let was = e.draft.parts[i].rotation
+        e.draft.parts[i].dx += by.x
+        e.draft.parts[i].dy += by.y
+        // Mirrored from left to right, a drawing turned by `a` is turned by 180° - `a` and mirrored the other way.
+        if turn is .Some(t) { e.draft.parts[i].rotation = turned_by(was + t) } else { e.draft.parts[i].rotation = turned_by(180.0 - 2.0 * p.2 - was); e.draft.parts[i].flip = !e.draft.parts[i].flip }
+    }
+    for i in e.notes() {
+        let a = goes(e.draft.notes[i].a(), middle, turn)
+        let z = goes(e.draft.notes[i].b(), middle, turn)
+        e.draft.notes[i].x = a.x
+        e.draft.notes[i].y = a.y
+        e.draft.notes[i].x2 = z.x
+        e.draft.notes[i].y2 = z.y
+        if !e.draft.notes[i].is_symbol() { continue }
+        let was = e.draft.notes[i].rotation
+        if turn is .Some(t) { e.draft.notes[i].rotation = turned_by(was + t) } else { e.draft.notes[i].rotation = turned_by(180.0 - was); e.draft.notes[i].flip = !e.draft.notes[i].flip }
+    }
+}
+
+priv fn goes(p: math.DVec2, middle: math.DVec2, turn: Option<f64>) -> math.DVec2 {
+    let d = p.sub(middle)
+    middle.add(if turn is .Some(t) { if t > 0.0 { perp(d) } else { perp(d).scale(-1.0) } } else { math.DVec2.new(-d.x, d.y) })
+}
+
+/// The place of the page in the list; a first one is made when the diagram has none yet.
+priv fn Editor.page_entry(mut e: Editor) -> u64 {
+    if e.draft.pages.len() == 0 { e.draft.pages.push(lab_core.SheetPage {}) }
+    if e.draft.page >= e.draft.pages.len() { e.draft.page = e.draft.pages.len() - 1 }
+    e.draft.page
+}
+
+/// A number for a group that is not in use.
+priv fn Editor.free_group(e: Editor) -> u64 {
+    let top: u64 = 0
+    for p in e.draft.parts { if p.group > top { top = p.group } }
+    for n in e.draft.notes { if n.group > top { top = n.group } }
+    top + 1
+}
+
+priv fn number(s: str) -> Option<f64> { if (try std.num.parse_f64(s.trim())).ok() is .Some(x) && x.is_finite() { .Some(x) } else { .None } }
+priv fn whole_number(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// A button of the page, of its panels or of the ribbon, such as "note-style:width:2". True when something changed.
+pub fn Editor.action(mut e: Editor, g: Diagram, all: Vec<Symbol>, action: str) -> bool {
+    let cut = (try action.find(":")).ok() ?? action.len()
+    let name = action[0..cut].clone()
+    let arg = if cut < action.len() { action[cut + 1..].clone() } else { "" }
+    let several = e.sel.len() > 1
+    match name {
+        "mode" => e.draft.symbols = arg == "symbols"
+        "holes" => e.draft.holes = !e.draft.holes
+        "labels" => e.draft.labels = !e.draft.labels
+        "theme" => e.draft.theme = match e.draft.theme { .Light => .Dark, .Dark => .BlackWhite, .BlackWhite => .Light }
+        "bw" => e.draft.theme = if e.draft.theme == .BlackWhite { .Light } else { .BlackWhite }
+        "crop" => { e.draft.crop = !e.draft.crop; e.zoom = 1.0 }
+        "arrows" => e.draft.arrows = !e.draft.arrows
+        "beam-style" => e.draft.wide = if arg == "" { !e.draft.wide } else { arg == "width" }
+        "beam-ratio" => { let .Some(x) = number(arg.replace("×", "").replace("x", "")) else { return false }; e.draft.ratio = x.clamp(1.0, 200.0) }
+        "beam-auto" => { if e.page.auto_ratio <= 0.0 { return false }; e.draft.wide = true; e.draft.ratio = e.page.auto_ratio }
+        "margin" => e.draft.margin = (e.draft.margin + (number(arg) ?? 0.0)).clamp(0.0, 20.0)
+        "zoom" => match arg { "in" => e.zoom_by(g, 2.0), "out" => e.zoom_by(g, 0.5), _ => e.zoom = 1.0 }
+        // Back to the 3D layout; the groups stay.
+        "reset-all" => e.draft.parts = [lab_core.PartEdit { id: p.id, group: p.group } for p in e.draft.parts if p.group != 0]
+        "select-id" => { e.tool = ""; let id = whole_number(arg) ?? 0; e.select(g, id); if id == 0 { e.sel = [] } }
+        "select-note" => { let i = whole_number(arg) ?? e.draft.notes.len(); e.sel = if i < e.draft.notes.len() { [.Note(i)] } else { [] } }
+        // Ctrl and a click in the list: in or out, without the rest of its group.
+        "toggle-id" | "toggle-note" => {
+            let .Some(i) = whole_number(arg) else { return false }
+            if if name == "toggle-id" { g.part(i).is_none() } else { i >= e.draft.notes.len() } { return false }
+            let item = if name == "toggle-id" { Item.Part(i) } else { Item.Note(i) }
+            if e.has(item) { e.sel.retain({ x => x != item }) } else { e.sel.push(item) }
+        }
+        "select-all" => { e.tool = ""; e.sel = e.drawn_items(g, all, .None) }
+        "group" => {
+            if e.sel.len() < 2 || e.is_group() { return false }
+            let k = e.free_group()
+            for i in e.sel.clone() { e.set_group(i, k) }
+        }
+        "ungroup" => {
+            if !e.in_group() { return false }
+            for i in e.sel.clone() { for x in e.whole(i) { e.set_group(x, 0) } }
+        }
+        // The same tool again puts it away.
+        "tool" => { e.tool = if e.tool == arg || tool_note(all, arg).is_none() { "" } else { move arg }; e.sel = [] }
+        "note-style" => return e.style(arg)
+        "note-copy" => {
+            let ids = e.notes()
+            if ids.len() == 0 { return false }
+            let by = math.DVec2.new(e.page.size.x * 0.02, e.page.size.x * 0.02)
+            let first = e.draft.notes.len()
+            // Copies of a group are a group of their own.
+            let groups: Vec<(u64, u64)> = []
+            for i in ids {
+                let n = e.draft.notes[i].clone()
+                shift_note(mut n, e.draft.notes[i], by)
+                if n.group != 0 {
+                    let was = n.group
+                    if groups.find_index({ q => q.0 == was }) is .Some(k) { n.group = groups[k].1 } else { n.group = e.free_group(); groups.push((was, n.group)) }
+                }
+                e.draft.notes.push(move n)
+            }
+            e.sel = [.Note(i) for i in first..e.draft.notes.len()]
+        }
+        "move" => {
+            let c = std.text.split(arg, ",")
+            if c.len() != 2 || e.sel.len() == 0 { return false }
+            let .Some(x) = number(c[0]) else { return false }
+            let .Some(y) = number(c[1]) else { return false }
+            for id in e.parts() { let i = e.draft.entry(id); e.draft.parts[i].dx += x; e.draft.parts[i].dy += y }
+            for i in e.notes() { let n = e.draft.notes[i].clone(); shift_note(mut e.draft.notes[i], n, math.DVec2.new(x, y)) }
+        }
+        "note-text" => { let .Some(i) = e.note() else { return false }; e.draft.notes[i].text = move arg }
+        // Notes are deleted, parts are hidden: they are still in the 3D layout. The same again shows a single part.
+        "delete" => {
+            if e.part() != 0 { return e.action(g, all, "hide") }
+            if e.sel.len() == 0 { return false }
+            for id in e.parts() { let i = e.draft.entry(id); e.draft.parts[i].hidden = true }
+            let gone = e.notes()
+            let left: Vec<lab_core.PageNote> = []
+            for i in 0..e.draft.notes.len() { if !gone.contains(i) { left.push(e.draft.notes[i].clone()) } }
+            e.draft.notes = move left
+            e.sel = []
+        }
+        "show-all" => { for p in mut e.draft.parts { p.hidden = false } }
+        "order" => { for i in e.notes() { e.draft.notes[i].behind = arg == "behind" } }
+        "hide" => {
+            let ids = e.parts()
+            if ids.len() == 0 { return false }
+            let hidden = false
+            for id in ids { hidden = hidden || (if e.draft.part(id) is .Some(p) { !p.hidden } else { true }) }
+            for id in ids { let i = e.draft.entry(id); e.draft.parts[i].hidden = hidden }
+        }
+        // To where the 3D layout puts them; the texts and sides of the names stay.
+        "back3d" => {
+            let ids = e.parts()
+            for id in ids {
+                let i = e.draft.entry(id)
+                e.draft.parts[i].dx = 0.0
+                e.draft.parts[i].dy = 0.0
+                e.draft.parts[i].rotation = 0.0
+                e.draft.parts[i].scale = 1.0
+                e.draft.parts[i].flip = false
+            }
+            return ids.len() > 0
+        }
+        "show" => { let .Some(id) = whole_number(arg) else { return false }; let i = e.draft.entry(id); e.draft.parts[i].hidden = false }
+        "fix-label" => { let .Some(id) = whole_number(arg) else { return false }; let i = e.draft.entry(id); e.draft.parts[i].label_dx = 0.0; e.draft.parts[i].label_dy = 0.0; e.draft.parts[i].label_place = .Below }
+        "rotate" | "flip" | "rot" => {
+            let turn = number(arg.replace("°", ""))
+            if several {
+                if name == "rot" || (name == "rotate" && !(turn == .Some(90.0) || turn == .Some(-90.0))) { return false }
+                e.arrange(g, if name == "flip" { .None } else { turn })
+                return true
+            }
+            if e.note() is .Some(i) {
+                if !e.draft.notes[i].is_symbol() { return false }
+                if name == "flip" { e.draft.notes[i].flip = !e.draft.notes[i].flip; return true }
+                let .Some(t) = turn else { return false }
+                e.draft.notes[i].rotation = turned_by(t + (if name == "rotate" { e.draft.notes[i].rotation } else { 0.0 }))
+                return true
+            }
+            let id = e.part()
+            if id == 0 { return false }
+            let i = e.draft.entry(id)
+            if name == "flip" { e.draft.parts[i].flip = !e.draft.parts[i].flip } else { e.draft.parts[i].rotation = turned_by((turn ?? 0.0) + (if name == "rotate" { e.draft.parts[i].rotation } else { 0.0 })) }
+        }
+        "label" | "labelpos" => {
+            let id = e.part()
+            if id == 0 { return false }
+            let i = e.draft.entry(id)
+            if name == "label" { e.draft.parts[i].label = arg.trim().clone() } else { e.draft.parts[i].label_place = match arg { "above" => .Above, "below" => .Below, "left" => .Left, "right" => .Right, "hidden" => .Hidden, _ => .Auto } }
+        }
+        "page" => return e.page_step(arg)
+        _ => return false
+    }
+    true
+}
+
+priv fn Editor.page_step(mut e: Editor, arg: str) -> bool {
+    let cut = (try arg.find(":")).ok() ?? arg.len()
+    let value = if cut < arg.len() { arg[cut + 1..].clone() } else { "" }
+    match arg[0..cut] {
+        "add" => { let _ = e.page_entry(); e.draft.pages.push(lab_core.SheetPage { name: "Page ${e.draft.pages.len() + 1}" }); e.draft.page = e.draft.pages.len() - 1 }
+        "select" => { let .Some(i) = whole_number(value) else { return false }; if i >= e.draft.pages.len() && i > 0 { return false }; e.draft.page = i }
+        "area" => { let i = e.page_entry(); e.draft.pages[i].area = .Some([e.page.lo.x, e.page.lo.y, e.page.size.x, e.page.size.y]) }
+        "fit" => { let i = e.page_entry(); e.draft.pages[i].area = .None }
+        "rename" => { if value.trim() == "" { return false }; let i = e.page_entry(); e.draft.pages[i].name = value.trim().clone() }
+        "scale" => { let i = e.page_entry(); e.draft.pages[i].scale = (number(value) ?? 0.0).max(0.0) }
+        "delete" => {
+            if e.draft.pages.len() < 2 { return false }
+            let i = e.page_entry()
+            let left: Vec<lab_core.SheetPage> = []
+            for k in 0..e.draft.pages.len() { if k != i { left.push(e.draft.pages[k].clone()) } }
+            e.draft.pages = move left
+            e.draft.page = if i > 0 { i - 1 } else { 0 }
+        }
+        _ => return false
+    }
+    e.zoom = 1.0
+    true
+}
+
+/// Changes how the selected note looks, by "what:value".
+priv fn Editor.style(mut e: Editor, arg: str) -> bool {
+    let .Some(i) = e.note() else { return false }
+    let cut = (try arg.find(":")).ok() ?? arg.len()
+    let what = arg[0..cut].clone()
+    let value = if cut < arg.len() { arg[cut + 1..].clone() } else { "" }
+    let n = e.draft.notes[i].clone()
+    let x = number(value)
+    match what {
+        "color" => { if value != "" && !lab_core.is_hex_color(value) { return false }; n.color = std.text.lower(value) }
+        "fill" => n.fill = match value { "light" => .Light, "solid" => .Solid, _ => .None }
+        "width" => n.width = (x ?? 1.0).clamp(0.25, 10.0)
+        "size" => n.size = (x ?? 1.0).clamp(if n.is_symbol() { 0.1 } else { 0.25 }, 10.0)
+        "dash" => n.dash = !n.dash
+        "behind" => n.behind = !n.behind
+        "nm" | "d1" | "d2" | "focus" | "focus-d" => {
+            let .Some(v) = x else { return false }
+            match what {
+                "nm" => n.wavelength = v.clamp(100.0, 20000.0)
+                "d1" => n.d1 = v.clamp(0.0, 1000.0)
+                "d2" => n.d2 = v.clamp(0.0, 1000.0)
+                // Shown as a percentage of the way.
+                "focus" => n.focus = .Some(v.clamp(0.0, 100.0) / 100.0)
+                _ => n.focus_d = v.clamp(0.0, 1000.0)
+            }
+        }
+        "profile" => {
+            let wide = n.d1.max(n.d2).max(1.0)
+            n.focus = .None
+            n.d1 = if value == "diverging" { wide / 5.0 } else { wide }
+            n.d2 = if value == "converging" { wide / 5.0 } else { wide }
+            if value == "focus" { n.focus = .Some(0.5); n.focus_d = wide / 8.0 }
+        }
+        _ => return false
+    }
+    e.draft.notes[i] = move n
+    true
+}
+
+/// The right-click menu for what is selected: action, title and keys. A row "-" is a line.
+pub fn Editor.menu(e: Editor) -> Vec<(str, str, str)> {
+    let rows: Vec<(str, str, str)> = []
+    let parts = e.parts().len()
+    let ids = e.notes()
+    if e.sel.len() == 0 {
+        rows = [("select-all", "Select all", "Ctrl+A"), ("-", "", ""), ("tool:text", "Add text", ""), ("tool:rect", "Add rectangle", ""), ("tool:ellipse", "Add ellipse", ""), ("tool:line", "Add line", ""), ("tool:beam", "Add beam", ""), ("-", "", "")]
+        if e.draft.parts.any({ p => p.hidden }) { rows.push(("show-all", "Show hidden parts", "")) }
+        rows.push(("zoom:fit", "Fit the page", ""))
+        rows.push(("export", "Export…", ""))
+        return move rows
+    }
+    let note = e.note()
+    let plain = if note is .Some(i) { !e.draft.notes[i].is_symbol() } else { false }
+    if !plain { rows.push(("rotate:90", "Rotate 90°", "R")); rows.push(("flip", "Flip", "F")) }
+    if e.sel.len() == 1 { rows.push(("edit-label", if plain { "Edit text" } else { "Edit label" }, "F2")) }
+    if ids.len() > 0 { rows.push(("note-copy", "Duplicate", "Ctrl+D")) }
+    if parts > 0 { rows.push(("back3d", "Back to 3D position", "")) }
+    rows.push(("-", "", ""))
+    let before = rows.len()
+    if e.sel.len() > 1 && !e.is_group() { rows.push(("group", "Group", "Ctrl+G")) }
+    if e.in_group() { rows.push(("ungroup", "Ungroup", "Ctrl+Shift+G")) }
+    if rows.len() > before { rows.push(("-", "", "")) }
+    if ids.any({ i => e.draft.notes[i].behind }) { rows.push(("order:front", "Bring in front of the parts", "")) }
+    if ids.any({ i => !e.draft.notes[i].behind }) { rows.push(("order:behind", "Send behind the parts", "")) }
+    rows.push(("delete", if ids.len() == 0 { "Hide" } else if parts == 0 { "Delete" } else { "Delete, and hide the parts" }, "Del"))
+    move rows
+}
+
+/// What a note is called, with its text.
+pub fn note_title(all: Vec<Symbol>, n: lab_core.PageNote, text: str) -> str {
+    let name = match n.shape {
+        .Rect => "Rectangle", .Ellipse => "Ellipse", .Line => "Line", .Beam => "Beam"
+        .Symbol => if symbol_at(all, n.symbol) is .Some(i) { all[i].name.clone() } else { "Unknown symbol" }
+        .None => match n.kind { .Text => "Text", .Arrow => "Arrow", .Dimension => "Dimension" }
+    }
+    if text == "" { move name } else { "$name: $text" }
+}
