@@ -99,6 +99,16 @@ pub fn ask_shop(f: lab_catalog.Folders, body: str, stop: || -> bool) -> (Vec<u8>
     (b, why)
 }
 
+/// Asks the shop where the picture of a part is.
+pub fn shop_picture(part: str, file: str, stop: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let to = "$file.json"
+    if (try std.path.parent(file)).ok() is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+    let _ = try fetch_file(lab_catalog.SHOP, to, lab_catalog.part_question(part), 20000000, stop)
+    let b = (try std.sys.Fs.read(to)).ok() ?? []
+    let _ = try std.sys.Fs.remove(to)
+    lab_catalog.picture_link(b, part)
+}
+
 /// The picture of a product, `THUMB` pixels wide and high on white, from its file or from the shop. Empty without one.
 pub fn product_picture(url: str, file: str, stop: || -> bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
     let raw = (try std.sys.Fs.read(file)).ok() ?? []

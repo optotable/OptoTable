@@ -27,7 +27,7 @@ pub fn shop_question(query: str, offset: u64, page: u64) -> str {
 
 /// The question for the files of one part.
 pub fn part_question(part: str) -> str {
-    let ask = "{ products(storeId:\"Thorlabs-Website\", cultureName:\"en-US\", query:${lab_core.json_text(part)}, first:5){ items { code assets { name url group } } } }"
+    let ask = "{ products(storeId:\"Thorlabs-Website\", cultureName:\"en-US\", query:${lab_core.json_text(part)}, first:5){ items { code assets { name url group } imgSrc images { url name } } } }"
     "{\"query\":${lab_core.json_text(ask)}}"
 }
 
@@ -133,6 +133,16 @@ pub fn read_shop_page(json: [u8], section: str) -> ShopPage fails { StoreError }
     }
     if list.len() > 0 && paths == 0 { fail changed }
     ShopPage { total, raw: list.len(), items: move out }
+}
+
+/// The link to the picture of a part in the answer to `part_question`; empty when the shop shows none.
+pub fn picture_link(json: [u8], part: str) -> str {
+    let .Some(v) = (try std.json.Value.parse_bytes(json)).ok() else { return "" }
+    let .Some(data) = v.get_view("data") else { return "" }
+    let .Some(products) = data.get_view("products") else { return "" }
+    let .Some(list) = products.get_view("items") else { return "" }
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) && text_at(item, "code") == part { return picture_of(item) } }
+    ""
 }
 
 /// The link to the STEP file of a part in the answer to `part_question`.

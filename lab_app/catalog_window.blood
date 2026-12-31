@@ -38,6 +38,7 @@ pub struct Shelves {
 
 pub fn open_catalog(mut s: State) {
     s.layer = .Catalog
+    s.retry_shots()
     if !s.shelves.asked { s.shelves.asked = true; s.jobs.push(.Books(s.folders.clone())) }
 }
 
@@ -75,12 +76,8 @@ pub fn book_step(mut s: State, move m: BookStep) needs { std.sys.Fs, lab_dialogs
         .Rows(on) => { s.shelves.rows = on; s.slid[2] = 0.0 }
         .Pick(part) => {
             s.shelves.picked = part.clone()
-            let key = "shot:$part"
-            if s.books.find(part) is .Some(i) && i.image != "" && s.folders.cache != "" && !s.pics_asked.contains(key) {
-                let job: Job = .Shot { part: part.clone(), url: i.image.clone(), file: "${s.folders.cache}/pictures/${lab_catalog.safe_name(part)}" }
-                s.pics_asked.push(key)
-                s.jobs.push(move job)
-            }
+            // The picture of a part whose list has no link to one is looked up; the others come with `want_shots`.
+            if s.books.find(part) is .Some(i) && i.image == "" && s.folders.cache != "" && s.picture_of("$SHOT$part").is_none() { s.want_shot(part, "", true) }
         }
         .Add(part) => {
             let .Some(i) = s.books.find(part) else { return }
@@ -119,12 +116,40 @@ pub fn day_text(seconds: i64) -> str {
 
 priv fn status_of(s: State) -> str {
     if s.shelves.words != "" { return s.shelves.words.clone() }
-    if s.books.updated == 0 { "Thorlabs parts never updated" } else { "Thorlabs parts updated ${day_text(s.books.updated)} · A full update takes about 20 min." }
+    if s.books.updated == 0 { "Update fetches the newest parts and missing pictures · about 20 min." } else { "Thorlabs parts updated ${day_text(s.books.updated)} · A full update takes about 20 min." }
+}
+
+/// How high a row of the list and a line of tiles are, and what the scroll bar takes on the right.
+const ROW_LINE: f32 = 56.0
+const TILE_LINE: f32 = 156.0
+const STRIP_ROOM: f32 = 14.0
+
+/// The window of the catalog grows with that of the program.
+priv fn catalog_size(s: State) -> (f32, f32) { ((s.window_w - 80.0).min(1600.0), (s.window_h - 80.0).min(1100.0)) }
+
+/// The size of the list in it.
+fn list_room(s: State) -> (f32, f32) {
+    let (w, h) = catalog_size(s)
+    (w - 40.0 - 312.0, h - 40.0 - 28.0 - 28.0 - 24.0 - (if s.shelves.hint != "" { 26.0 } else { 0.0 }))
+}
+
+priv fn tiles_across(wide: f32) -> u64 { let n = ((wide - STRIP_ROOM + 8.0) / 148.0).to_u64(); if n == 0 { 1 } else { n } }
+
+/// The parts that can be seen in the list now, by their place in the books.
+pub fn State.seen_items(s: State) -> Vec<u64> {
+    let (wide, high) = list_room(s)
+    let (n, line) = if s.shelves.rows { (1u64, ROW_LINE) } else { (tiles_across(wide), TILE_LINE) }
+    let all = s.shelves.found
+    // As far down as the list lets it go.
+    let far = (((all.len() + n - 1) / n).to_f32() * line - high).max(0.0)
+    let up = s.slid[2].clamp(0.0, far)
+    let first = (up / line).to_u64() * n
+    let end = least(((up + high) / line).to_u64() * n + n, all.len())
+    [all[i] for i in first..end]
 }
 
 pub fn catalog_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
-    let w = (s.window_w - 80.0).min(980.0)
-    let h = (s.window_h - 80.0).min(660.0)
+    let w = catalog_size(s).0
     let k = s.shelves
     sheet(mut v, t, w) { mut v =>
         let room = w - 40.0
@@ -143,8 +168,7 @@ pub fn catalog_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
             lab_widgets.choice(mut v, "view", t, [("set.catalog.list", "List"), ("set.catalog.grid", "Grid")], if k.rows { "set.catalog.list" } else { "set.catalog.grid" }, 48.0) { x => .Run(x.clone()) }
         }
         if k.hint != "" { lab_widgets.ink_text(mut v, "hint", k.hint, 11.0, lab_widgets.REGULAR, t.warning) }
-        let high = h - 40.0 - 28.0 - 28.0 - 24.0 - (if k.hint != "" { 26.0 } else { 0.0 })
-        let wide = room - 312.0
+        let (wide, high) = list_room(s)
         v.row("body", ui.Box { h: .Fixed(high), gap: 12.0 }) { mut v =>
             v.col("parts", ui.Box { w: .Fixed(wide), h: .Fill, gap: 8.0 }) { mut v =>
                 if !k.ready { lab_widgets.ink_text(mut v, "loading", "Loading catalog…", 13.0, lab_widgets.REGULAR, t.soft) }
@@ -154,10 +178,11 @@ pub fn catalog_sheet(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look) {
                 } else if k.found.len() == 0 {
                     lab_widgets.ink_text(mut v, "nothing", "No parts match", 13.0, lab_widgets.REGULAR, t.soft)
                     lab_widgets.ink_text(mut v, "tip", "Tip: a comma means “or”, a plus means “and”.", 11.0, lab_widgets.REGULAR, t.faint)
-                } else if k.rows { lab_widgets.long_list(mut v, "rows", t, wide, high, Vec.filled(k.found.len(), 44.0f32), s.slid[2], { y => .Slid(2, y) }) { mut v, i => book_row(s, mut v, t, s.books.items[k.found[i]], wide - 8.0) } } else {
-                    let n = columns_of(wide)
-                    lab_widgets.long_list(mut v, "tiles", t, wide, high, Vec.filled((k.found.len() + n - 1) / n, 104.0f32), s.slid[2], { y => .Slid(2, y) }) { mut v, i =>
-                        v.row("line $i", ui.Box { w: .Fixed(wide), h: .Fixed(104.0), gap: 8.0 }) { mut v => for j in i * n..least((i + 1) * n, k.found.len()) { book_tile(s, mut v, t, s.books.items[k.found[j]]) } }
+                } else if k.rows { lab_widgets.long_list(mut v, "rows", t, wide, high, Vec.filled(k.found.len(), ROW_LINE), s.slid[2], { y => .Slid(2, y) }) { mut v, i => book_row(s, mut v, t, s.books.items[k.found[i]], wide - STRIP_ROOM) } } else {
+                    let n = tiles_across(wide)
+                    let each = (wide - STRIP_ROOM + 8.0) / n.to_f32() - 8.0
+                    lab_widgets.long_list(mut v, "tiles", t, wide, high, Vec.filled((k.found.len() + n - 1) / n, TILE_LINE), s.slid[2], { y => .Slid(2, y) }) { mut v, i =>
+                        v.row("line $i", ui.Box { w: .Fixed(wide), h: .Fixed(TILE_LINE), gap: 8.0 }) { mut v => for j in i * n..least((i + 1) * n, k.found.len()) { book_tile(s, mut v, t, s.books.items[k.found[j]], each) } }
                     }
                 }
             }
@@ -175,8 +200,8 @@ priv fn chip_of(mut v: ui.View<Msg>, t: lab_widgets.Look, text: str) {
 
 priv fn book_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem, w: f32) {
     let on = s.shelves.picked == i.part
-    v.row("b ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(w), h: .Fixed(44.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        product(s, mut v, t, i, 32.0)
+    v.row("b ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { lab_widgets.clear() }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(w), h: .Fixed(ROW_LINE), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        product(s, mut v, t, i, 48.0)
         v.col("words", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
             lab_widgets.ink_text(mut v, "part", i.part, 13.0, lab_widgets.SEMIBOLD, t.text)
             lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, i.name, lab_widgets.caption(), w - 190.0), 11.0, lab_widgets.REGULAR, t.soft)
@@ -189,12 +214,12 @@ priv fn book_row(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_cata
     v.on_click(.Book(.Pick(i.part.clone())))
 }
 
-priv fn book_tile(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem) {
+priv fn book_tile(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem, w: f32) {
     let on = s.shelves.picked == i.part
-    v.col("t ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { t.control }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(120.0), h: .Fixed(96.0), align: .Center, gap: 2.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
-        product(s, mut v, t, i, 48.0)
-        lab_widgets.ink_text(mut v, "part", lab_widgets.cut(mut v, i.part, ui.Font.sized(11.0, lab_widgets.SEMIBOLD), 108.0), 11.0, lab_widgets.SEMIBOLD, t.text)
-        lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, i.name, ui.Font.sized(10.0, lab_widgets.REGULAR), 108.0), 10.0, lab_widgets.REGULAR, t.soft)
+    v.col("t ${i.vendor} ${i.part}", ui.Box { style: v.style(ui.Style { bg: .Some(if on { t.accent_soft } else { t.control }), hover_bg: if on { .None } else { .Some(t.control_hover) }, radius: 6.0 }), w: .Fixed(w), h: .Fixed(TILE_LINE - 8.0), align: .Center, gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        product(s, mut v, t, i, 100.0)
+        lab_widgets.ink_text(mut v, "part", lab_widgets.cut(mut v, i.part, ui.Font.sized(11.0, lab_widgets.SEMIBOLD), w - 12.0), 11.0, lab_widgets.SEMIBOLD, t.text)
+        lab_widgets.ink_text(mut v, "name", lab_widgets.cut(mut v, i.name, ui.Font.sized(10.0, lab_widgets.REGULAR), w - 12.0), 10.0, lab_widgets.REGULAR, t.soft)
     }
     v.describe_label("${i.part}, ${i.name}")
     v.on_click(.Book(.Pick(i.part.clone())))
@@ -202,7 +227,7 @@ priv fn book_tile(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_cat
 
 /// The picture of a product when it was fetched, else a sign.
 priv fn product(s: State, mut v: ui.View<Msg>, t: lab_widgets.Look, i: lab_catalog.BookItem, size: f32) {
-    if s.picture_of("shot:${i.part}") is .Some(pic) { v.image("picture", ui.Size { w: size, h: size }, pic); return }
+    if s.picture_of("$SHOT${i.part}") is .Some(pic) { v.image("picture", ui.Size { w: size, h: size }, pic); return }
     v.row("picture", ui.Box { style: v.style(ui.Style { bg: .Some(t.control), radius: 6.0 }), w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => lab_widgets.icon(mut v, "sign", "catalog", size * 0.5, t.faint) }
 }
 

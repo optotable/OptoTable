@@ -5,7 +5,11 @@ namespace lab_app
 /// So many pictures are asked for at once, so that a CAD part of the project never waits long.
 const AT_ONCE: u64 = 3
 /// The toolkit holds 1024 pictures.
-const MOST_PICTURES: u64 = 900
+const MOST_PICTURES: u64 = 750
+/// Pictures of the catalog: so many are kept, and so many are fetched at once. The ones seen longest ago make room.
+const MOST_SHOTS: u64 = 220
+const SHOTS_AT_ONCE: u64 = 8
+const SHOT: str = "shot:"
 
 /// The parts of a library row with their places: one, or all those of a bundle that the library has.
 pub fn State.pieces_of(s: State, key: str) -> Vec<Piece> {
@@ -65,7 +69,7 @@ pub fn State.forget_picture(mut s: State, key: str) {
 
 /// Asks for pictures that the library shows and that are not there, some at a time.
 pub fn State.want_pictures(mut s: State) {
-    if !(s.layer == .Library || s.in_front("library")) || s.pics_waiting >= AT_ONCE || s.pics_asked.len() >= MOST_PICTURES { return }
+    if !(s.layer == .Library || s.in_front("library")) || s.pics_waiting >= AT_ONCE || s.pics_asked.count({ k => !k.starts_with(SHOT) }) >= MOST_PICTURES { return }
     let list = s.library_rows()
     for r in list.0 {
         if r.title || s.pics_asked.contains(r.id) { continue }
@@ -76,4 +80,44 @@ pub fn State.want_pictures(mut s: State) {
         s.jobs.push(.Thumb { key: r.id.clone(), parts: s.pieces_of(r.id), file: thumb_file(s.folders.library, r.id), fresh })
         if s.pics_waiting >= AT_ONCE { return }
     }
+}
+
+/// Asks for the pictures of the parts that the catalog window shows now, the one with the details first.
+pub fn State.want_shots(mut s: State) {
+    if s.layer != .Catalog || !s.shelves.ready || s.folders.cache == "" { return }
+    let parts: Vec<u64> = s.seen_items()
+    if s.shelves.picked != "" && s.books.items.find_index({ i => i.part == s.shelves.picked }) is .Some(k) { let _ = try parts.insert(0, k) }
+    for k in parts {
+        if s.shots_waiting >= SHOTS_AT_ONCE { return }
+        let part = s.books.items[k].part.clone()
+        let url = s.books.items[k].image.clone()
+        s.want_shot(part, url, false)
+    }
+}
+
+/// Asks for the picture of one part. With `ask` the shop is asked where it is; that is for a part that the user chose.
+pub fn State.want_shot(mut s: State, part: str, url: str, ask: bool) {
+    let key = "${if ask { "ask:" } else { SHOT }}$part"
+    if s.pics_asked.contains(key) { return }
+    s.pics_asked.push(key)
+    s.shots_waiting += 1
+    s.jobs.push(.Shot { part: part.clone(), url: url.clone(), file: "${s.folders.cache}/pictures/${lab_catalog.safe_name(part)}", ask })
+}
+
+/// The room of the oldest picture of the catalog, when there are enough of them and `key` is one more.
+pub fn State.free_shot(mut s: State, key: str) -> Option<ui.ImageId> {
+    if !key.starts_with(SHOT) || s.pics.count({ p => p.0.starts_with(SHOT) }) < MOST_SHOTS { return .None }
+    let .Some(i) = s.pics.find_index({ p => p.0.starts_with(SHOT) }) else { return .None }
+    let old = s.pics[i].0.clone()
+    let id = s.pics[i].1
+    s.pics.retain({ p => p.0 != old })
+    s.pics_asked.retain({ k => k != old })
+    .Some(id)
+}
+
+/// Pictures that did not come are tried again.
+pub fn State.retry_shots(mut s: State) {
+    if s.shots_waiting > 0 { return }
+    let have: Vec<str> = [p.0.clone() for p in s.pics]
+    s.pics_asked.retain({ k => !(k.starts_with(SHOT) || k.starts_with("ask:")) || have.contains(k) })
 }

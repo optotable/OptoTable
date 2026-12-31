@@ -223,8 +223,20 @@ pub fn text_at<Msg>(mut v: ui.View<Msg>, key: str, text: str, x: f32, y: f32, si
     v.col(key, ui.Box { w: .Fixed(x + wide), h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v => v.text_box("t", text, .Fixed(wide), .Hug, v.style(ui.Style { color: .Some(ink), font })) }
 }
 
+/// How wide the strip at the right of a list is that takes the scroll bar.
+const STRIP: f32 = 12.0
+
+/// Where a list goes when its scroll bar is pressed or dragged. The pressed box begins at the top of the strip; with
+/// `ends_with_bar` it ends at the lower end of the bar. The bar stays under the pointer where it was taken, and a press beside it brings its middle there.
+priv fn bar_goes(ev: ui.DragEvent, ends_with_bar: bool, bar: f32, h: f32, far: f32) -> f32 {
+    let at = ev.start_y - ev.rect.y
+    let head = ev.rect.h - bar
+    let grip = if ends_with_bar && at >= head { at - head } else { bar / 2.0 }
+    ((ev.y - ev.rect.y - grip) / (h - bar).max(1.0) * far).clamp(0.0, far)
+}
+
 /// A list of any length: only the rows that are seen are made. `off` is how far it is moved up, and
-/// `slide` gets the new number when the wheel turns over it.
+/// `slide` gets the new number when the wheel turns over it or the scroll bar is used.
 pub fn long_list<Msg>(mut v: ui.View<Msg>, key: str, t: Look, w: f32, h: f32, heights: Vec<f32>, off: f32, slide: |f32| -> Msg, body: |mut ui.View<Msg>, u64| -> ()) {
     let all: f32 = 0.0
     for x in heights { all += x }
@@ -239,8 +251,18 @@ pub fn long_list<Msg>(mut v: ui.View<Msg>, key: str, t: Look, w: f32, h: f32, he
     v.stack(key, ui.Box { style: v.style(ui.Style { clip_children: true }), w: .Fixed(w), h: .Fixed(h) }) { mut v =>
         v.list("rows", ui.Box { w: .Fixed(w), h: .Fixed(h) }, ui.ListAt { first, end, anchor: first, top: top - up, sticky: .None, count: heights.len() }) { mut v => for i in first..end { body(mut v, i) } }
         if far > 0.0 {
-            let bar = (h * h / all).max(24.0)
-            v.col("bar place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: w - 5.0, top: (h - bar) * up / far } }) { mut v => v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fixed(bar), style: v.style(ui.Style { bg: .Some(t.faint.with_alpha(0.5)), radius: 2.0 }) }) }
+            let bar = (h * h / all).max(24.0).min(h)
+            let top = (h - bar) * up / far
+            v.col("bar place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: w - STRIP } }) { mut v =>
+                v.stack("bar strip", ui.Box { w: .Fixed(STRIP), h: .Fixed(h) }) { mut v =>
+                    v.rect("under", ui.Box { w: .Fixed(STRIP), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(clear()) }) })
+                    v.on_drag { ev => if ev.kind == .Start || ev.kind == .Move { .Some(slide(bar_goes(ev, false, bar, h, far))) } else { .None } }
+                    v.decorative()
+                    v.col("to bar", ui.Box { w: .Fixed(STRIP), h: .Fixed(top + bar), pad: ui.Insets { left: STRIP - 7.0, top } }) { mut v => v.rect("bar", ui.Box { w: .Fixed(6.0), h: .Fixed(bar), style: v.style(ui.Style { bg: .Some(t.faint.with_alpha(0.6)), radius: 3.0 }) }) }
+                    v.on_drag { ev => if ev.kind == .Start || ev.kind == .Move { .Some(slide(bar_goes(ev, true, bar, h, far))) } else { .None } }
+                    v.decorative()
+                }
+            }
         }
     }
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => if e.kind is .Wheel { dx: _, dy, precise: _ } { .Send(slide((up + dy).clamp(0.0, far))) } else { .Pass } }

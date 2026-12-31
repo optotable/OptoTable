@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.2
+
+- **The Catalog shows product pictures.** They load for the parts you see, in List and Grid, and stay on your PC. Before, a picture came only after a click on the part. Some older part lists, above all for fiber parts, have no links to pictures: *Update* fetches them, or click a part to get only its picture.
+- **A larger Catalog window.** It grows with the OptoTable window, with larger pictures and more parts side by side.
+- **Scroll bars can be dragged and clicked** in the Catalog, the Library and the Scene list. Before, only the mouse wheel moved them.
+
 ## v0.1.1
 
 - **No more freeze when a project with large CAD parts opens.** The window stopped answering until every CAD part was drawn, for example 8 seconds for 22 detailed parts. Now the parts appear one after the other, all are there sooner, and you can work in the meantime.

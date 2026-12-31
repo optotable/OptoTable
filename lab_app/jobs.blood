@@ -34,7 +34,7 @@ pub enum Job {
     Download { ticket: u64, url: str, folder: str }
     Books(lab_catalog.Folders)
     /// The picture of a product in the catalog.
-    Shot { part: str, url: str, file: str }
+    Shot { part: str, url: str, file: str, ask: bool }
     /// Shows a folder in the program of the system for files.
     Folder(str)
     /// Asks whether there is a newer LabSetup, and fetches its installer.
@@ -65,7 +65,7 @@ pub enum News {
 
 /// Which worker does a job: 0 reads and draws, 1 converts, 2 uses the internet and the catalog, 3 fetches the installer,
 /// which can take hours.
-pub fn Job.worker(j: Job) -> u64 { match j { .Mesh(_) | .Thumb { .. } => 0, .Import(_) | .Download { .. } => 1, .Installer { .. } => 3, _ => 2 } }
+pub fn Job.worker(j: Job) -> u64 { match j { .Mesh(_) | .Thumb { .. } => 0, .Import(_) | .Download { .. } => 1, .Installer { .. } => 3, .Shot { .. } => 4, _ => 2 } }
 
 /// The number of a job that only the end of the program stops.
 pub const ALWAYS: u64 = 1000000000000
@@ -146,7 +146,10 @@ pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<News>, dead: std
                 let _ = done.try_send(.Downloaded { ticket, path, trouble })
             }
             .Books(f) => { let b = lab_catalog.load_books(f); let _ = done.try_send(.Books { books: move b.0, warnings: move b.1 }) }
-            .Shot { part, url, file } => { let _ = done.try_send(.Thumb { key: "shot:$part", pixels: product_picture(url, file, { => !goes(dead, ALWAYS) }) }) }
+            .Shot { part, url, file, ask } => {
+                let from = if ask { shop_picture(part, file, { => !goes(dead, ALWAYS) }) } else { url.clone() }
+                let _ = done.try_send(.Thumb { key: "$SHOT$part", pixels: product_picture(from, file, { => !goes(dead, ALWAYS) }) })
+            }
             .Folder(path) => { lab_dialogs.show_folder(path); let _ = done.try_send(.Updating { ticket: 0, words: "" }) }
             .Release { asked, folder, from } => { let got = ask_release(folder, from, { => !goes(dead, ALWAYS) }); let _ = done.try_send(.Released { asked, found: got.0.clone(), trouble: got.1.clone() }) }
             .Installer { ticket, release, cache, from } => {

@@ -31,6 +31,7 @@ pub struct State {
     pics_asked: Vec<str> = []
     pics_old: Vec<str> = []
     pics_waiting: u64 = 0
+    shots_waiting: u64 = 0
     pics_new: Vec<(str, Vec<u8>)> = []
     /// The connector wizard, its fields, the camera of the room, and the part whose mesh it waits for.
     wizard: Option<lab_import.Wizard> = .None

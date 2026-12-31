@@ -80,7 +80,7 @@ pub fn State.take_news(mut s: State, move n: News) needs { std.sys.Fs, std.sys.C
         .Mesh(f) => { s.receive(move f); s.busy = if s.busy > 0 { s.busy - 1 } else { 0 } }
         .Thumb { key, pixels } => {
             s.busy = if s.busy > 0 { s.busy - 1 } else { 0 }
-            if !key.starts_with("shot:") { s.pics_waiting = if s.pics_waiting > 0 { s.pics_waiting - 1 } else { 0 } }
+            if key.starts_with(SHOT) { s.shots_waiting = if s.shots_waiting > 0 { s.shots_waiting - 1 } else { 0 } } else { s.pics_waiting = if s.pics_waiting > 0 { s.pics_waiting - 1 } else { 0 } }
             if pixels.len() > 0 { s.pics_new.push((key, pixels)) }
         }
         .Progress { ticket, words, part } => {

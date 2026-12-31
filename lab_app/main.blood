@@ -578,11 +578,18 @@ pub fn main() -> u8 {
         // One more only for the installer of a newer version, which can take hours.
         let fetching: std.sync.Channel<Job> = std.sync.Channel.new(0)
         let stop_fetching = std.sync.Shared.new_atomic(0u64)
+        // Four for the pictures of the catalog: each waits for the internet most of the time.
+        let showing: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let stop_showing = std.sync.Shared.new_atomic(0u64)
         scope {
         let first = fork { work(reading, done, stop_reading) }
         let second = fork { work(making, done, stop_making) }
         let third = fork { work(asking, done, stop_asking) }
         let seventh = fork { work(fetching, done, stop_fetching) }
+        let showa = fork { work(showing, done, stop_showing) }
+        let showb = fork { work(showing, done, stop_showing) }
+        let showc = fork { work(showing, done, stop_showing) }
+        let showd = fork { work(showing, done, stop_showing) }
         let fourth = fork { keep_files(sessions, pid, filing, done) }
         let fonts = page_fonts()
         let fifth = fork { make_pages(fonts, paging, paged_done) }
@@ -675,19 +682,20 @@ pub fn main() -> u8 {
             if s.toasts.tick(least((clock - ticked) / 1000000, 500).to_u32()) > 0 { r.invalidate_all(); r.wake_now() }
             ticked = clock
             s.want_pictures()
+            s.want_shots()
             if s.png_to.is_some() { s.write_png(); r.invalidate_all(); r.wake_now() }
             if s.wants_clipboard { s.wants_clipboard = false; r.with_window(ui.app.MAIN, { mut w => { s.pasted = w.clipboard_read() ?? "" } }); r.invalidate_all(); r.wake_now() }
             if s.to_clip != "" { let text = std.mem.replace(mut s.to_clip, ""); r.with_window(ui.app.MAIN, { mut w => { let _ = w.clipboard_write(text) } }) }
             for e in std.mem.replace(mut s.errands, []) { s.waiting += 1; s.jobs.push(.Mesh(e.clone())) }
             let work = std.mem.replace(mut s.jobs, [])
-            while work.len() > 0 { let .Some(j) = (try work.remove(0)).ok() else { break }; s.busy += 1; let to = j.worker(); if to == 0 { let _ = reading.try_send(move j) } else if to == 1 { let _ = making.try_send(move j) } else if to == 3 { let _ = fetching.try_send(move j) } else { let _ = asking.try_send(move j) } }
+            while work.len() > 0 { let .Some(j) = (try work.remove(0)).ok() else { break }; s.busy += 1; let to = j.worker(); if to == 0 { let _ = reading.try_send(move j) } else if to == 1 { let _ = making.try_send(move j) } else if to == 3 { let _ = fetching.try_send(move j) } else if to == 4 { let _ = showing.try_send(move j) } else { let _ = asking.try_send(move j) } }
             stop_up_to(stop_making, s.dead[1])
             stop_up_to(stop_asking, s.dead[2])
             stop_up_to(stop_fetching, s.dead[3])
             if s.upgrade.start != "" { s.run_installer(INSTALLER); let c = ui.Cmds.new<Msg>(); follow_up(mut s, mut c); r.invalidate_all(); r.wake_now() }
             if s.pics_new.len() > 0 {
                 for p in std.mem.replace(mut s.pics_new, []) {
-                    let old = s.picture_of(p.0) ?? ui.ImageId.none()
+                    let old = s.picture_of(p.0) ?? s.free_shot(p.0) ?? ui.ImageId.none()
                     let id = old
                     r.with_window(ui.app.MAIN, { mut w => { id = w.replace_image(old, p.1.view_of(), THUMB, THUMB) } })
                     s.pics.retain({ q => q.0 != p.0 })
@@ -853,10 +861,12 @@ pub fn main() -> u8 {
         stop_up_to(stop_making, 0xFFFFFFFFFFFFFFFF)
         stop_up_to(stop_asking, 0xFFFFFFFFFFFFFFFF)
         stop_up_to(stop_fetching, 0xFFFFFFFFFFFFFFFF)
+        stop_up_to(stop_showing, 0xFFFFFFFFFFFFFFFF)
         std.sync.Channel.close(reading)
         std.sync.Channel.close(making)
         std.sync.Channel.close(asking)
         std.sync.Channel.close(fetching)
+        std.sync.Channel.close(showing)
         // The last file is written before the program ends.
         std.sync.Channel.close(filing)
         std.sync.Channel.close(paging)
@@ -868,6 +878,10 @@ pub fn main() -> u8 {
         let _ = fifth.join()
         let _ = sixth.join()
         let _ = seventh.join()
+        let _ = showa.join()
+        let _ = showb.join()
+        let _ = showc.join()
+        let _ = showd.join()
         // Also a card that came too late is given back.
         while (card_news.try_recv()).ok() is .Some(n) { if std.mem.replace(mut n.card, .None) is .Some(c) { c.close() } }
         painters.let_go()
@@ -878,6 +892,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move making)
         std.sync.Channel.release(move asking)
         std.sync.Channel.release(move fetching)
+        std.sync.Channel.release(move showing)
         std.sync.Channel.release(move filing)
         std.sync.Channel.release(move done)
         std.sync.Channel.release(move paging)
@@ -886,6 +901,7 @@ pub fn main() -> u8 {
         std.sync.Shared.release_atomic(move stop_making)
         std.sync.Shared.release_atomic(move stop_asking)
         std.sync.Shared.release_atomic(move stop_fetching)
+        std.sync.Shared.release_atomic(move stop_showing)
         0
     } }
 }

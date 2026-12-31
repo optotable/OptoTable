@@ -455,3 +455,84 @@ test "what is wrong with the library stays to be read, also with a project" {
         assert s.toasts.items()[0].title.contains("damaged") && !s.toasts.items().any({ i => i.title.contains("none") })
     }
 }
+
+priv fn many_books(n: u64) -> lab_catalog.Books { lab_catalog.Books.of([[lab_catalog.BookItem { vendor: "V", part: "P${10000 + i}", name: "Part $i", url: "", image: if i % 10 == 9 { "" } else { "https://example.org/$i.webp" } } for i in 0..n]], 0) }
+
+test "the catalog is as large as the window lets it, and asks for the pictures that can be seen" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        s.resized(1920.0, 1030.0)
+        press(mut s, .Run("catalog.open"))
+        s.jobs.clear()
+        s.take_news(.Books { books: many_books(600), warnings: [] })
+        assert list_room(s) == (1600.0 - 352.0, 950.0 - 120.0)
+        for rows in [true, false] {
+            press(mut s, .Book(.Rows(rows)))
+            s.jobs.clear()
+            s.pics_asked.clear()
+            s.shots_waiting = 0
+            let seen = s.seen_items()
+            assert seen[0] == 0 && seen.len() > 10 && seen.len() < 80
+            // Some at a time, until all that can be seen are asked for; none that cannot.
+            let asked: u64 = 0
+            for _ in 0..40 {
+                s.want_shots()
+                assert s.jobs.len() <= 8
+                asked += s.jobs.len()
+                for j in std.mem.replace(mut s.jobs, []) { if j is .Shot { part, .. } { s.take_news(.Thumb { key: "shot:$part", pixels: [] }) } }
+            }
+            assert asked == seen.len() && s.shots_waiting == 0
+            // Further down there are others, and the end is the end.
+            s.slid[2] = 1e9
+            assert s.seen_items()[s.seen_items().len() - 1] == 499
+            s.slid[2] = 0.0
+        }
+        // A part without a link is looked up in the shop, once and only when it is chosen.
+        press(mut s, .Book(.Pick("P10009")))
+        press(mut s, .Book(.Pick("P10009")))
+        assert s.jobs.len() == 1 && (if s.jobs[0] is .Shot { part, ask, .. } { ask && part == "P10009" } else { false })
+        // What did not come is tried again when the window opens the next time.
+        s.jobs.clear()
+        s.shots_waiting = 0
+        press(mut s, .Run("catalog.open"))
+        assert s.pics_asked.len() == 0
+        // The oldest picture makes room for a new one, and is asked for again when it is seen.
+        for i in 0..220u64 { s.pics.push(("shot:Q$i", ui.ImageId.none())); s.pics_asked.push("shot:Q$i") }
+        assert s.free_shot("thorlabs:X").is_none() && s.free_shot("shot:new").is_some() && s.pics.len() == 219 && !s.pics_asked.contains("shot:Q0") && s.pics_asked.contains("shot:Q1") && s.free_shot("shot:new").is_none()
+    }
+}
+
+test "the scroll bar of a long list is dragged, and a press beside it goes there" {
+    provide { std.sys.Host, lab_dialogs.Host.Memory, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = window_in(dir.path())
+        s.resized(1920.0, 1030.0)
+        press(mut s, .Run("catalog.open"))
+        s.take_news(.Books { books: many_books(600), warnings: [] })
+        let w = ui.Scene.open<Msg>(4096, s.window_w, s.window_h)
+        let sh = ui.FakeShell {}
+        w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        // 160 to 1760 is the window of the catalog, the list ends 372 before that, and it is 830 high from y = 140 on.
+        let x: f32 = 160.0 + 20.0 + 1248.0 - 5.0
+        let far: f32 = 500.0 * 56.0 - 830.0
+        // The bar is taken near its top and pulled down: it stays under the pointer.
+        for e in [ui.Input.Move { x, y: 150.0 }, .Down { x, y: 150.0 }] { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.slid[2] == 0.0
+        for e in [ui.Input.Move { x, y: 300.0 }, .Move { x: x + 200.0, y: 550.0 }] { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        let at = s.slid[2]
+        assert (at - 400.0 / (830.0 - 24.6) * far).abs() < 60.0
+        for e in [ui.Input.Up { x: x + 200.0, y: 550.0 }] { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.slid[2] == at && s.shelves.picked == ""
+        // A press far below, and one far above.
+        for y in [900.0f32, 160.0] {
+            for e in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+            assert (s.slid[2] - ((y - 140.0 - 12.3) / (830.0 - 24.6)).max(0.0) * far).abs() < 60.0
+        }
+        // Past the ends it stops.
+        for e in [ui.Input.Down { x, y: 165.0 }, .Move { x, y: 5000.0 }, .Up { x, y: 5000.0 }] { w.input_with(mut s, e, draw) { mut s, move m, move c => on(mut s, move m, mut c); c }; w.step_with(s, mut sh, ui.OutlineText {}, draw) }
+        assert s.slid[2] == far
+    }
+}
