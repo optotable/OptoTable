@@ -1,7 +1,8 @@
-# Draft: how OptoTable 0.1.0 would be published
+# How OptoTable 0.1.0 is published
 
-**Nothing here has been done.** The owner decides about each step that others can see: pushing, tags, releases, the website.
-Steps 1 and 2 stay on this PC.
+**State on 2026-12-31:** the repository is public, and release `v0.1.0` (commit `5a2687e`) has the `.zip` and the `.tar.gz`. The `.msi` is held back until step 2
+was done on a spare PC, so step 2, the `.msi` and the release in the old repository are still open. The owner decides about each step that others can see: pushing, tags, releases, the website.
+Steps 1 and 2 publish nothing.
 
 ## Before: decisions of the owner
 
@@ -50,7 +51,7 @@ On a PC or virtual machine with Windows 10 or 11 that is not needed for work:
 
 ## 3. The repository
 
-OptoTable has a new repository, `optotable/OptoTable`, private at first. It begins with one commit: the owner wants no older history in it (2026-12-31). `QOR-Quantum-Optics-Room` keeps its code, tags and releases:
+OptoTable has a new repository, `optotable/OptoTable`, public since 2026-12-31. It begins with one commit: the owner wants no older history in it (2026-12-31). `QOR-Quantum-Optics-Room` keeps its code, tags and releases:
 LabSetup 0.0.x looks for updates only there. It is private since 2026-12-31, so nobody is offered anything until it is public again.
 
 ```powershell
@@ -59,15 +60,15 @@ gh auth login -s workflow
 gh repo create optotable/OptoTable --private --description "Plan optical tables and photonics setups in 3D and 2D"
 git remote set-url origin https://github.com/optotable/OptoTable.git
 git push -u origin main
-# later, to show it to everybody:
+# to show it to everybody (done on 2026-12-31):
 gh repo edit optotable/OptoTable --visibility public --accept-visibility-change-consequences
 ```
 
-- While it is private, *Check for Updates* says that it could not check, because the program asks without an account.
-- Everything that is committed becomes public with the last command. On 2026-12-31 a search of all files found no private address, key or path.
+- If it is ever private again, *Check for Updates* says that it could not check, because the program asks without an account.
+- Everything that is pushed is public at once. Before that, on 2026-12-31 a search of all files found no private address, key or path.
 - `.github/workflows/macos.yml` starts by hand only. A push does not start it.
 - `docs/logo/social-preview.png` is for *Settings > Social preview* of the new repository.
-- The website is on the branch `gh-pages` of the old repository. Its texts and pictures still show the Rust version.
+- The website is https://optotable.github.io/. Its download section names the files, so it changes with every release.
 
 ## 4. The release
 

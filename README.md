@@ -19,9 +19,11 @@ rougher, and on a slower PC it is less smooth. AMD and Intel graphics are not us
 
 ## Install
 
+The files are on the [releases page](https://github.com/optotable/OptoTable/releases). The `.msi` follows when it has been tried on a spare PC; until then take the `.zip`.
+
 | | File | What it does |
 |---|---|---|
-| Windows 10, 11 | `OptoTable-0.1.0.msi` | Installs for all users and removes an older LabSetup. Start menu, file type `.labsetup`, `optotable-cli` on the `PATH`, updates from inside the program |
+| Windows 10, 11 | `OptoTable-0.1.0.msi`, **not published yet** | Installs for all users and removes an older LabSetup. Start menu, file type `.labsetup`, `optotable-cli` on the `PATH`, updates from inside the program |
 | Windows 10, 11 | `OptoTable-v0.1.0-windows-x64.zip` | Unpack and start `optotable.exe`. Nothing is installed |
 | Linux (Ubuntu 22.04, Debian 12, Fedora 36 or newer) | `OptoTable-v0.1.0-linux-x64.tar.gz` | Unpack and start `./optotable`. `INSTALL.txt` in it tells what the PC needs |
 | macOS | none yet | The source passes the compiler, but nobody has started it on a Mac |

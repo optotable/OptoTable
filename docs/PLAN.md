@@ -35,7 +35,7 @@ Nobody has checked yet whether the name is free as a trademark or a web address.
 - **AI agents have to be connected again once.** The old entry starts `labsetup-cli` in a folder that the installer removes. *Connect AI agents* writes
   `optotable` and takes out `labsetup` and `labsetup-blood`, but only when they start our own command line. An entry that starts another program is left alone.
 - **The logo.** A red beam that a beam splitter turns into a T; the owner chose it on 2026-12-31. The icons are in `packaging/`, the full logo and the picture for GitHub in `docs/logo/`.
-- **The repository** is `optotable/OptoTable`, in the organization `optotable`, private at first. The program looks for updates, bug reports and its source there. LabSetup 0.0.x looks only in
+- **The repository** is `optotable/OptoTable`, in the organization `optotable`, public since 2026-12-31. The program looks for updates, bug reports and its source there. LabSetup 0.0.x looks only in
   `QOR-Quantum-Optics-Room`; [RELEASE.md](RELEASE.md) tells how it gets the update.
 - **The licence** is the GNU Affero General Public License, version 3 (`LICENSE`). `lab_dialogs` stays MIT.
 
